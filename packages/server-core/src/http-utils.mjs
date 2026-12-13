@@ -3,8 +3,9 @@
 
 import { sha256Hex } from './crypto.mjs';
 
-export const SERVER_VERSION = '0.7.6';
+export const SERVER_VERSION = '0.7.7';
 export const RECENT_CLIENT_VERSIONS = [
+  '0.7.7',
   '0.7.6',
   '0.7.5',
   '0.7.4',

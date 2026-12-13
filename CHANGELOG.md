@@ -2,6 +2,20 @@
 
 All notable changes to **agy-family** are documented in this file.
 
+## [0.7.7] - 2026-12-13
+
+### Added
+- **Per-pool member shares in subscription mode (`#20`, PR `#23` by `@LemonYangZW`)** (`packages/worker/migrations/0017_member_pool_quota.sql`, `packages/server-core/`, `packages/cli/`):
+  - Added optional `quota_pct_gemini` and `quota_pct_3p` member share overrides (`NULL` inherits `quota_pct`, explicit `0` disables that pool), with independent ≤ 100% validation per scope, per-pool coverage exemption, per-pool auto-lock scoping, Admin Console edit fields, dashboard/detail/`/family` per-pool display, and CLI `agy-family invite --quota-gemini <pct> --quota-claude <pct>`.
+- **Family-level unlimited subscription pools (PR `#24` by `@LemonYangZW`)** (`packages/server-core/`, `packages/cli/src/hook.mjs`):
+  - Added `settings.unlimitedQuotaPools` (`['gemini' | 'thirdParty']`) and Admin Console toggles so a weekly pool can continue tracking usage while never triggering over-quota, alerts, pending banners, or auto-locks (explicit per-member USD caps still apply).
+- **Opt-in full-sync verification before auto-locking (`#22` Step 1, PR `#25` by `@moprodna`)** (`packages/server-core/`, `packages/cli/src/hook.mjs`):
+  - Added `settings.autoLockRequireFullSync` (default `false`) under **Quotas & rules → Auto-lock** to defer all provisional subscription overages per pool until peers sync, sending dedicated `quota.subscription.provisional` alerts while keeping confirmed pool locks, manual locks, manager exemptions, and USD caps unchanged.
+
+### Fixed
+- **Cross-feature interactions & edge cases (`670155c`)** (`packages/server-core/`, `packages/cli/src/hook.mjs`):
+  - Scoped per-pool `quotaPct` onto expanded `autoLockRequireFullSync` alerts, rendered `不限量 / ∞` cleanly when all available pools are unlimited, skipped pending reconciliation banners for unlimited pools, passed `subDetailMember.quotaPct` in `buildMemberDetailPayload`, and preserved stored `quota_pct` on pool-only `PUT /api/admin/members/quotas` updates.
+
 ## [0.7.6] - 2026-12-13
 
 ### Fixed

@@ -527,7 +527,7 @@ function applyI18n() {
   if (typeof syncRulesControlsUi === 'function') syncRulesControlsUi();
   updateRangeTriggerLabel(lastBoardData?.window || null);
   updateAdminHeaderTitle();
-  syncDisplayedVersion(boardServerVersion || adminServerVersion || '0.7.6');
+  syncDisplayedVersion(boardServerVersion || adminServerVersion || '0.7.7');
   renderGuideBody();
   if (document.getElementById('upgradeOverlay')?.classList.contains('open')) {
     renderUpgradeModal();
@@ -553,7 +553,7 @@ function getEffectiveUpdateState(cleanCur) {
 }
 
 function syncDisplayedVersion(ver) {
-  const clean = String(ver || '').replace(/^v/i, '').trim() || '0.7.6';
+  const clean = String(ver || '').replace(/^v/i, '').trim() || '0.7.7';
   const { latest, hasUpdate } = getEffectiveUpdateState(clean);
   const badge = document.getElementById('boardVersionBadge');
   if (badge) {
@@ -596,7 +596,7 @@ async function fetchLatestReleaseInfo(opts) {
     if (!res.ok) return null;
     const data = await res.json();
     releaseCheckInfo = data;
-    syncDisplayedVersion(data.currentVersion || boardServerVersion || adminServerVersion || '0.7.6');
+    syncDisplayedVersion(data.currentVersion || boardServerVersion || adminServerVersion || '0.7.7');
     if (document.getElementById('upgradeOverlay')?.classList.contains('open')) {
       renderUpgradeModal();
     }
@@ -664,7 +664,7 @@ function startUpgradeHealthPoll(prevVer) {
 function renderUpgradeModal() {
   const el = document.getElementById('upgradeBody');
   if (!el) return;
-  const curVer = String(boardServerVersion || adminServerVersion || releaseCheckInfo?.currentVersion || '0.7.6').replace(/^v/i, '').trim();
+  const curVer = String(boardServerVersion || adminServerVersion || releaseCheckInfo?.currentVersion || '0.7.7').replace(/^v/i, '').trim();
   const { latest, hasUpdate } = getEffectiveUpdateState(curVer);
   const relUrl = String(releaseCheckInfo?.releaseUrl || 'https://github.com/xy-tuoren/agy-family/releases');
   const safeRelUrl = relUrl.startsWith('https://github.com/') ? relUrl : 'https://github.com/xy-tuoren/agy-family/releases';
@@ -786,7 +786,7 @@ function renderUpgradeModal() {
 function renderGuideBody() {
   const el = document.getElementById('guideBody');
   if (!el) return;
-  const curVer = String(boardServerVersion || adminServerVersion || '0.7.6').replace(/^v/i, '').trim();
+  const curVer = String(boardServerVersion || adminServerVersion || '0.7.7').replace(/^v/i, '').trim();
   const upgradeCmd = 'agy-family update';
   if (lang === 'zh') {
     el.innerHTML =

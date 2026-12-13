@@ -2479,3 +2479,107 @@ test('Antigravity 2.x standalone IDE state.vscdb detection, Desktop App coexiste
   assert.equal(coexDesktopFamily.bySource.desktopApp, personalHash);
   assert.equal(coexDesktopFamily.bySource.ide, familyHash);
 });
+
+test('t3code and acp forked conversation DBs deduplicate inherited steps, generate fingerprints, and survive parent removal (#26)', async (t) => {
+  const { SCAN_CACHE_VERSION } = await import('../packages/core/src/scanner.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'agy-t3-fork-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+
+  const slot = 'a'.repeat(64);
+  const t3Dir = join(home, '.t3', 'userdata', 'providers', 'antigravity', slot, 'antigravity-acp', 'conversations');
+  const acpDir = join(home, '.gemini', 'antigravity-acp', 'conversations');
+  mkdirSync(t3Dir, { recursive: true });
+  mkdirSync(acpDir, { recursive: true });
+
+  const now = Date.now() - 60_000;
+  let seq = 1;
+  const appendSteps = (dbPath, count, startOffsetMs = 0) => {
+    const db = new DatabaseSync(dbPath);
+    db.exec('CREATE TABLE IF NOT EXISTS steps (step_type INTEGER, status INTEGER, metadata BLOB)');
+    const stmt = db.prepare('INSERT INTO steps VALUES (15, 3, ?)');
+    for (let i = 0; i < count; i++) {
+      stmt.run(makeStepMetadata({ tsMs: now + startOffsetMs + i * 1000, input: 1000 + seq++, output: 200, cacheRead: 5000 }));
+    }
+    db.close();
+  };
+
+  // Multi-level T3 Code fork chain mirroring #26:
+  //   parent (3 steps) -> fork1 (+1 = 4)
+  //                    -> fork2 (+2 = 5) -> fork3 (+2 = 7)
+  // Raw sum across 4 DBs = 19 steps; deduplicated real usage = 3 + 1 + 2 + 2 = 8 steps.
+  const parent = join(t3Dir, 'z-parent.db');
+  const fork1 = join(t3Dir, 'm-fork1.db');
+  const fork2 = join(t3Dir, 'b-fork2.db');
+  const fork3 = join(t3Dir, 'a-fork3.db');
+
+  appendSteps(parent, 3, 0);
+  writeFileSync(fork1, readFileSync(parent));
+  appendSteps(fork1, 1, 10_000);
+  writeFileSync(fork2, readFileSync(parent));
+  appendSteps(fork2, 2, 20_000);
+  writeFileSync(fork3, readFileSync(fork2));
+  appendSteps(fork3, 2, 30_000);
+
+  // Also test standalone ACP fork: parent (2) -> fork (+1 = 3), deduplicated = 3 steps.
+  const acpParent = join(acpDir, 'parent.db');
+  const acpFork = join(acpDir, 'fork.db');
+  appendSteps(acpParent, 2, 40_000);
+  writeFileSync(acpFork, readFileSync(acpParent));
+  appendSteps(acpFork, 1, 50_000);
+
+  const roots = [
+    { source: 't3code', rootId: 'userdata/' + slot, dir: t3Dir },
+    { source: 'acp', rootId: 'default', dir: acpDir },
+  ];
+
+  // 1. Cold scan deduplicates both t3code (19 -> 8) and acp (5 -> 3), with 22-char fingerprints on every DB.
+  const cold = await scanLocalUsage({ home, roots });
+  assert.equal(cold.entries.filter((e) => e.source === 't3code').length, 8);
+  assert.equal(cold.entries.filter((e) => e.source === 'acp').length, 3);
+  assert.equal(cold.odometer.allTimeSteps, 11);
+  for (const fp of [parent, fork1, fork2, fork3, acpParent, acpFork]) {
+    assert.equal(cold.nextCache[fp].v, SCAN_CACHE_VERSION);
+    assert.equal(cold.nextCache[fp].fingerprints.length, cold.nextCache[fp].entries.length);
+    assert.equal(cold.nextCache[fp].fingerprints[0].length, 22);
+  }
+  const visitedDigests = [];
+  cold.visitCountedSteps((_entry, _session, _file, digest) => visitedDigests.push(digest));
+  assert.equal(visitedDigests.length, 11);
+  assert.ok(visitedDigests.every((d) => typeof d === 'string' && d.length === 22));
+
+  // 2. Cached rescan stays deduplicated without mutating previous cache records.
+  const cachedRes = await scanLocalUsage({ home, roots, fileCache: cold.nextCache });
+  assert.equal(cachedRes.cachedDbs, 6);
+  assert.equal(cachedRes.entries.filter((e) => e.source === 't3code').length, 8);
+  assert.equal(cachedRes.entries.filter((e) => e.source === 'acp').length, 3);
+
+  // 3. Upgrade from v6 cache (missing t3code/acp fingerprints) rebuilds fingerprints and deduplicates cleanly.
+  const v6Cache = JSON.parse(JSON.stringify(cold.nextCache));
+  for (const item of Object.values(v6Cache)) {
+    item.v = 6;
+    delete item.fingerprints;
+  }
+  const upgraded = await scanLocalUsage({ home, roots, fileCache: v6Cache });
+  assert.equal(upgraded.scannedDbs, 6);
+  assert.equal(upgraded.entries.filter((e) => e.source === 't3code').length, 8);
+  assert.equal(upgraded.entries.filter((e) => e.source === 'acp').length, 3);
+
+  // 4. Deleting the parent DB while forked copies survive keeps all 8 unique t3code steps intact.
+  rmSync(parent);
+  const afterParentRemoved = await scanLocalUsage({ home, roots, fileCache: upgraded.nextCache });
+  assert.equal(afterParentRemoved.entries.filter((e) => e.source === 't3code').length, 8);
+
+  // 5. buildSyncPayload reports the deduplicated hourly bucket step totals (t3code=8, acp=3).
+  const built = await buildSyncPayload({
+    home,
+    roots,
+    now: now + 60_000,
+    fileCache: afterParentRemoved.nextCache,
+    refreshPersonalQuota: false,
+    activeEmailHash: 'c'.repeat(64),
+  });
+  assert.deepEqual(
+    built.payload.buckets.map((b) => [b.source, b.steps]),
+    [['acp', 3], ['t3code', 8]],
+  );
+});

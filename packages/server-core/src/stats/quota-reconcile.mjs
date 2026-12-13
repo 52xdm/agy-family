@@ -3,6 +3,7 @@
 
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
 import { assessQuotaWindows } from '../usage-coverage.mjs';
+import { normalizeUnlimitedQuotaPools } from './caps-lock.mjs';
 import { computeBucketCostParts, DAY_MS, HOUR_MS, roundPct, roundQuotaDisplayPct, roundUsd } from './pricing-format.mjs';
 
 const QUOTA_EPOCH_SENTINEL_MS = 86_400_000;
@@ -686,6 +687,9 @@ export function computeSubscriptionQuotaAllocation({
   const members = membersRaw.filter((m) => m && (m.active === undefined || m.active));
   // Each weekly pool may carry its own member shares (`resolveFamilyPoolQuotas`); fall back to the shared `quotasMap`.
   const poolQuotas = { gemini: quotasByPool?.gemini || quotasMap, thirdParty: quotasByPool?.thirdParty || quotasMap };
+  // Unlimited pools still report usage but never judge a member over / warn, so they never limit, alert or lock.
+  const unlimitedPools = new Set(normalizeUnlimitedQuotaPools(settings.unlimitedQuotaPools));
+  const poolKeyByWindow = { 'gemini-weekly': 'gemini', '3p-weekly': 'thirdParty' };
   const costOf = (b) => {
     const parts = computeBucketCostParts(b, settings);
     return parts.inputUsd + parts.outputUsd + parts.cacheReadUsd;
@@ -695,7 +699,8 @@ export function computeSubscriptionQuotaAllocation({
   const quotaWindows = Object.values(windows).map((w) => w.info);
   const active = members.length > 0 && quotaWindows.length > 0;
   const weekly = ['gemini-weekly', '3p-weekly'].map((key) => windows[key]?.info).filter(Boolean);
-  const weeklyWaitingForDevices = weekly.some((w) => w.reason === 'coverage');
+  const limitedWeekly = weekly.filter((w) => !unlimitedPools.has(poolKeyByWindow[w.pool]));
+  const weeklyWaitingForDevices = limitedWeekly.some((w) => w.reason === 'coverage');
   const primary = [...weekly].sort((a, b) => a.remainingPct - b.remainingPct || a.resetAt - b.resetAt)[0];
   const poolSummary = (info) => info ? { ...info, available: true, consumedPct: roundPct(100 - info.remainingPct),
     resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null } : { available: false };
@@ -713,8 +718,9 @@ export function computeSubscriptionQuotaAllocation({
           : 100 / members.length;
       // Exact share drives the maths; the reported share is display-rounded like the top-level `quotaPct`.
       const quotaPct = roundQuotaDisplayPct(quota);
+      const unlimited = unlimitedPools.has(poolKey);
       const w = windows[key];
-      if (!w) return { available: false, poolKey, quotaPct, isAutoQuota };
+      if (!w) return { available: false, poolKey, quotaPct, isAutoQuota, unlimited };
       const { info, totals, usage } = w;
       const consumed = roundPct(100 - info.remainingPct);
       const denom = totals || info;
@@ -733,7 +739,9 @@ export function computeSubscriptionQuotaAllocation({
           : (rawMemberPoolPct / quota) * 100;
       const quotaUsedPct = unattributedEmpty ? null : roundPct(rawQuotaUsedPct);
       const warnThreshold = Number(settings.warnPct) || 80;
-      const status = unattributedEmpty
+      const status = unlimited
+        ? 'ok'
+        : unattributedEmpty
         ? 'pending'
         : isZeroQuota
           ? (rawMemberPoolPct > 0 ? 'over' : 'ok')
@@ -742,10 +750,10 @@ export function computeSubscriptionQuotaAllocation({
             : rawQuotaUsedPct >= warnThreshold - 1e-9
               ? 'warn'
               : 'ok';
-      const pendingMembers = provisional && Array.isArray(info.uncoveredMembers) ? info.uncoveredMembers : [];
-      return { available: true, poolKey, quotaPct, isAutoQuota, poolRemainingPct: info.remainingPct, poolConsumedPct: consumed,
+      const pendingMembers = !unlimited && provisional && Array.isArray(info.uncoveredMembers) ? info.uncoveredMembers : [];
+      return { available: true, poolKey, quotaPct, isAutoQuota, unlimited, poolRemainingPct: info.remainingPct, poolConsumedPct: consumed,
         cycleStartMs: info.cycleStartMs, resetAt: info.resetAt, resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null,
-        memberPoolPct, quotaUsedPct, status, provisional, basis,
+        memberPoolPct, quotaUsedPct: unlimited ? null : quotaUsedPct, status, provisional: unlimited ? false : provisional, basis,
         memberUsd: roundUsd(memberUsage.usd), memberTokens: memberUsage.tokens, memberSteps: memberUsage.steps,
         pendingMembers };
     };
@@ -753,10 +761,12 @@ export function computeSubscriptionQuotaAllocation({
     const thirdParty = evaluatePool('thirdParty', '3p-weekly');
     // Ties (e.g. no usage yet) favour the pool with the larger share, so a single disabled (0%) pool never
     // makes the member look like a web-only 0% member at the top level.
-    const ranked = [gemini, thirdParty].filter((p) => p.available)
+    const ranked = [gemini, thirdParty].filter((p) => p.available && !p.unlimited)
       .sort((a, b) => (b.quotaUsedPct ?? -1) - (a.quotaUsedPct ?? -1) || b.quotaPct - a.quotaPct);
     const limiting = ranked.find((p) => p.status === 'over' || p.status === 'warn') || ranked.find((p) => p.status === 'pending') || ranked[0];
-    const isPending = !limiting || limiting.status === 'pending';
+    // Every available pool unlimited: nothing to judge, the member is simply ok.
+    const allUnlimited = !limiting && [gemini, thirdParty].some((p) => p.available);
+    const isPending = !allUnlimited && (!limiting || limiting.status === 'pending');
     const isProvisional = Boolean(isPending || limiting?.provisional || weeklyWaitingForDevices);
     const pendingMemberSet = new Set();
     for (const p of [gemini, thirdParty]) {
@@ -765,7 +775,7 @@ export function computeSubscriptionQuotaAllocation({
       }
     }
     if (pendingMemberSet.size === 0 && weeklyWaitingForDevices) {
-      for (const w of weekly) {
+      for (const w of limitedWeekly) {
         if (w.reason === 'coverage' && Array.isArray(w.uncoveredMembers)) {
           for (const name of w.uncoveredMembers) pendingMemberSet.add(name);
         }
@@ -776,8 +786,9 @@ export function computeSubscriptionQuotaAllocation({
     const sharePool = limiting || gemini;
     byMemberId.set(m.id, { gemini, thirdParty, limitingPool: limiting?.poolKey ?? null,
       quotaPct: sharePool.quotaPct, isAutoQuota: sharePool.isAutoQuota,
-      poolUsedPct: isPending ? null : limiting.memberPoolPct, quotaUsedPct: isPending ? null : limiting.quotaUsedPct,
-      quotaStatus: isPending ? 'pending' : limiting.status, provisional: isProvisional, pendingMembers,
+      poolUsedPct: isPending || allUnlimited ? null : limiting.memberPoolPct,
+      quotaUsedPct: isPending ? null : allUnlimited ? 0 : limiting.quotaUsedPct,
+      quotaStatus: isPending ? 'pending' : allUnlimited ? 'ok' : limiting.status, provisional: isProvisional, pendingMembers,
       resetAt: limiting?.resetAt ?? null, resetInMs: limiting?.resetInMs ?? null });
   }
   return { active, quotaWindows, pools: { gemini: poolSummary(windows['gemini-weekly']?.info), thirdParty: poolSummary(windows['3p-weekly']?.info) },

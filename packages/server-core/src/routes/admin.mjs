@@ -43,6 +43,7 @@ import {
   memberPinnedQuotaPct,
   normalizeMemberLockMode,
   normalizeSubscriptionQuotaPayload,
+  normalizeUnlimitedQuotaPools,
   resolveFamilyPoolQuotas,
   resolveFamilyQuotas,
   roundQuotaDisplayPct,
@@ -850,6 +851,12 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         );
       }
       body.minClientVersion = normalizedMin;
+    }
+    if (body && body.unlimitedQuotaPools !== undefined) {
+      if (!Array.isArray(body.unlimitedQuotaPools)) {
+        return adminJsonRes({ error: 'Invalid unlimitedQuotaPools (expected an array of "gemini" / "thirdParty").' }, 400);
+      }
+      body.unlimitedQuotaPools = normalizeUnlimitedQuotaPools(body.unlimitedQuotaPools);
     }
     if (body && body.overQuotaAction !== undefined) {
       const rawAct = String(body.overQuotaAction || '').trim().toLowerCase();

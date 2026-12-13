@@ -439,6 +439,33 @@ export function renderBodyMarkup({ safeTitle, faviconSvg }) {
           </section>
 
           <section class="settings-section">
+            <div class="settings-section-head" data-i18n="unlimitedPoolsLbl">不限量周池（仅订阅模式）</div>
+            <div class="settings-group settings-group-list">
+              <label class="setting-row setting-switch-row" for="setUnlimitedGemini">
+                <span class="setting-row-copy">
+                  <span class="setting-row-title" data-i18n="unlimitedGeminiLbl">Gemini 周池不限量</span>
+                  <span class="setting-row-desc" data-i18n="unlimitedPoolDesc">照常统计用量，但不判超额、不提醒、不自动锁（独立费用上限仍生效）</span>
+                </span>
+                <span class="agf-switch">
+                  <input type="checkbox" role="switch" id="setUnlimitedGemini" class="agf-switch-input" />
+                  <span class="agf-switch-track" aria-hidden="true"><span class="agf-switch-thumb"></span></span>
+                </span>
+              </label>
+
+              <label class="setting-row setting-switch-row" for="setUnlimitedClaude">
+                <span class="setting-row-copy">
+                  <span class="setting-row-title" data-i18n="unlimitedClaudeLbl">Claude / 第三方周池不限量</span>
+                  <span class="setting-row-desc" data-i18n="unlimitedPoolDesc">照常统计用量，但不判超额、不提醒、不自动锁（独立费用上限仍生效）</span>
+                </span>
+                <span class="agf-switch">
+                  <input type="checkbox" role="switch" id="setUnlimitedClaude" class="agf-switch-input" />
+                  <span class="agf-switch-track" aria-hidden="true"><span class="agf-switch-thumb"></span></span>
+                </span>
+              </label>
+            </div>
+          </section>
+
+          <section class="settings-section">
             <div class="settings-section-head" data-i18n="secAccessPrivacy">访问与隐私</div>
             <div class="settings-group settings-group-list">
               <div class="setting-row setting-row-access">

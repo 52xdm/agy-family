@@ -108,6 +108,11 @@ async function loadAdmin() {
   if (meChk) meChk.checked = Boolean(data.settings.maskPublicEmail);
   const miChk = document.getElementById('setMaskIp');
   if (miChk) miChk.checked = Boolean(data.settings.maskPublicIp);
+  const unlimitedPools = Array.isArray(data.settings.unlimitedQuotaPools) ? data.settings.unlimitedQuotaPools : [];
+  const ugChk = document.getElementById('setUnlimitedGemini');
+  if (ugChk) ugChk.checked = unlimitedPools.includes('gemini');
+  const ucChk = document.getElementById('setUnlimitedClaude');
+  if (ucChk) ucChk.checked = unlimitedPools.includes('thirdParty');
   if (typeof syncRulesControlsUi === 'function') syncRulesControlsUi();
   const settingsMsgEl = document.getElementById('settingsMsg');
   if (settingsMsgEl) settingsMsgEl.textContent = '';

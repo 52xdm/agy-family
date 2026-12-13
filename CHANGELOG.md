@@ -2,6 +2,27 @@
 
 All notable changes to **agy-family** are documented in this file.
 
+## [0.7.8] - 2026-12-13
+
+### Fixed
+- **Cloudflare Workers Free Tier `1101` on `OPTIONS` preflight & cold-start schema migration (PR `#28` by `@hanminggui`, hardened in `ca6a61d` & `3f46e39`)** (`packages/worker/src/index.mjs`, `packages/server-core/src/schema.mjs`, `packages/server-core/src/http-utils.mjs`, `packages/server-core/src/index.mjs`, `packages/server-node/src/server.mjs`):
+  - Dropped response bodies and `Content-Type` on Fetch null-body statuses (`101`/`204`/`205`/`304`) and handled `OPTIONS` preflight ahead of `env.DB` binding so CORS preflights never throw `1101` even when D1 is unavailable.
+  - Added a `schema_version` sentinel (`ensureSchemaVersioned`) reducing steady-state Worker cold starts from ~45 D1 queries to 1, removed cross-request migration promise sharing, batched `SCHEMA_STATEMENTS` + missing legacy `ALTER TABLE` statements via `db.batch()`, added `PRAGMA table_info(...)` pre-checks, restricted swallowed errors strictly to `duplicate column name` / `no such table` so transient DB glitches never poison the sentinel or trigger DDL storms, hid `schema_version` from `loadSettings()`, and switched Node background jobs to `ensureSchemaVersioned()`.
+  - Wrapped Worker and `createApp()` init prologues in retryable `503` + `Retry-After: 5` responses honoring same-origin CORS boundaries (`/api/admin*`, `/api/auth*`, `/api/member/status`, including `/api/member/status` `401`/`429`) and structured error logging.
+- **Cross-DB fork deduplication for `t3code` & `acp` + smooth upgrade transition (`#26`, PR `#27` by `@WenChao22`, `3f46e39`)** (`packages/core/src/scanner.mjs`, `packages/core/src/sync.mjs`, `packages/server-core/src/routes/sync.mjs`):
+  - Extended hosted step fingerprinting and fork deduplication to `t3code` and `acp` (`SCAN_CACHE_VERSION = 7`) and made parent-vs-fork ordering deterministic on Linux (`birthtimeMs === 0`) using earliest step timestamp, entry count, and session key tie-breakers.
+  - Added a one-time verified `<= 0.7.7` → `>= 0.7.8` re-baseline for devices with `t3code`/`acp` history (requiring unchanged `dbFiles` and no prior version downgrade) so upgrading users automatically correct previously inflated buckets/watermarks without false `session.wipe`/`odometer.shrink`/`bucket.rollback` alerts or 15-minute coverage backoff.
+- **IEEE-754 order-sensitive float residue in `resolveFamilyQuotas` (`#21` follow-up, `80fdd64`)** (`packages/server-core/src/stats/quota-reconcile.mjs`):
+  - Rounded `pinnedSum` before the `<= 100` branch so exact `100%` splits (e.g. `[33.2, 33.6, 33.2, null]`) stay permutation-invariant while preserving normalization for genuine over-allocations.
+- **Dual-pool coverage, alerts, auto-lock & display consistency (`3f46e39`)** (`packages/server-core/`, `packages/cli/`):
+  - Scoped `0%`-share coverage skips to usage within the evaluated pool so Gemini-only members with `0%` Claude never stall Claude reconciliation or defer peers' auto-locks.
+  - Evaluated subscription threshold alerts per pool and scoped top-level provisionality to the limiting pool so coverage lag on one pool never swallows confirmed locks or alerts on the other; prioritized `over` strictly before `warn` on rounded `100%` ties; kept explicitly unlimited pools unlocked even before their weekly gauge arrives; isolated per-pool `pendingMembers`.
+  - Attached `lock.poolQuota` on single-pool locks, persisted `limitingQuotaPool` in `lock-state.json`, fixed `PreInvocation` block messages / board tooltips / personal banner pool limits, and fixed `agy-family status`/`sync` and board display for unlimited + `0%` single-pool combinations.
+
+### Improved
+- **Per-pool aware Admin quota budget bar & batch quota editor (`3f46e39`)** (`packages/server-core/src/ui/script-admin.mjs`, `packages/server-core/src/ui/styles-modals.mjs`):
+  - Added **Default / Gemini / Claude** scope tabs, live cross-scope `<= 100%` validation across create/edit/batch flows, inline per-pool override badges, and an optional **"Clear pool overrides"** toggle (auto-enabled on conflicting "Split evenly" actions) so admins can inspect and batch-drag each pool's 100% budget cleanly.
+
 ## [0.7.7] - 2026-12-13
 
 ### Added

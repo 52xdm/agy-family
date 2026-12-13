@@ -1203,7 +1203,7 @@ export async function buildMemberDetailPayload(
     quotaMode: quota.quotaMode,
     quotaStatus: subDetailMember ? subDetailMember.quotaStatus : quota.today.quotaStatus,
     quotaProvisional: Boolean(subDetailMember?.provisional),
-    quotaPct: qAlloc.quotaPct,
+    quotaPct: subDetailMember ? subDetailMember.quotaPct : qAlloc.quotaPct,
     subscriptionUsage: subDetailMember ? { gemini: subDetailMember.gemini, thirdParty: subDetailMember.thirdParty, pendingMembers: subDetailMember.pendingMembers || [] } : null,
     capStatus: caps.capStatus,
     capReason: caps.capReason,

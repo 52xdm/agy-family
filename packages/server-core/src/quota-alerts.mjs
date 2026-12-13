@@ -889,6 +889,7 @@ export async function maybeAlertMemberQuotaThresholds({
         alerts.push({
           ...tm,
           alertPool: pool.poolKey,
+          ...(pool.quotaPct !== undefined ? { quotaPct: pool.quotaPct } : {}),
           poolUsedPct: pool.memberPoolPct,
           quotaUsedPct: pool.quotaUsedPct,
           quotaProvisional: pool.provisional,

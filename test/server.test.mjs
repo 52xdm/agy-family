@@ -6296,3 +6296,132 @@ test('unlimited subscription pools: usage stays visible but never over / alerted
   assert.match(html, /id="setUnlimitedClaude"/);
   assert.match(html, /unlimitedQuotaPools/);
 });
+
+test('combined #23 + #24 + #25 interactions: per-pool alert shares under full-sync, unlimited quotaWindows tag, dual-unlimited ∞ display, and pool-only batch PATCH', async (t) => {
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  await ensureSchema(db);
+  const now = Date.UTC(2026, 11, 14, 15, 0, 0);
+
+  // 1. #23 + #25: per-pool shares (Gemini 50% provisional over, Claude 10% confirmed over) with autoLockRequireFullSync=true
+  //    Each alert must carry its own pool's quotaPct (50% for Gemini, 10% for Claude), not the limiting pool's 10% for both!
+  const settings = { boardTitle: 'Combo', overQuotaAction: 'auto-lock', autoLockRequireFullSync: true };
+  const gemini = {
+    poolKey: 'gemini', available: true, status: 'over', provisional: true, pendingMembers: ['Peer'],
+    quotaPct: 50, isAutoQuota: false, unlimited: false,
+    memberUsd: 25, memberPoolPct: 60, quotaUsedPct: 120, resetAt: now + 3 * 86_400_000,
+  };
+  const thirdParty = {
+    poolKey: 'thirdParty', available: true, status: 'over', provisional: false, pendingMembers: [],
+    quotaPct: 10, isAutoQuota: false, unlimited: false,
+    memberUsd: 15, memberPoolPct: 15, quotaUsedPct: 150, resetAt: now + 2 * 86_400_000,
+  };
+  const lock = evaluateMemberLockState({
+    member: { role: 'member' },
+    settings,
+    quotaMode: 'subscription',
+    quotaStatus: 'over',
+    quotaProvisional: true,
+    quotaPct: 10,
+    subscriptionUsage: { gemini, thirdParty },
+    now,
+  });
+  assert.deepEqual(lock.lockedPools, ['thirdParty']);
+  assert.deepEqual(lock.deferredPools, ['gemini']);
+
+  await maybeAlertMemberQuotaThresholds({
+    db,
+    settings,
+    now,
+    targetMembers: [{
+      id: 'bob', name: 'Bob', quotaStatus: 'over', quotaProvisional: true, quotaPct: 10,
+      limitingQuotaPool: 'thirdParty', poolUsedPct: 15, quotaUsedPct: 150,
+      subscriptionUsage: { gemini, thirdParty }, lock,
+    }],
+    todayBoard: { summary: { quotaMode: 'subscription', subscriptionPools: { gemini, thirdParty } } },
+  });
+  const alerts = await db.all('SELECT alert_key, summary FROM alert_log ORDER BY alert_key');
+  assert.equal(alerts.length, 2);
+  assert.match(alerts[0].summary, /Gemini.*占总池 60% \/ 份额 50%/, 'Gemini provisional alert must use Gemini share 50%, not Claude 10%');
+  assert.match(alerts[1].summary, /Claude.*已消耗总池 15% \/ 限额 10%/, 'Claude confirmed alert must use Claude share 10%');
+
+  // 2. #23 + #24 + #25: Gemini 0% (provisional over) + Claude unlimited under autoLockRequireFullSync=true
+  //    Claude stays open/ok; Gemini defers instead of locking while peers are unsynced.
+  const zeroGemUnlimitedClaude = evaluateMemberLockState({
+    member: { role: 'member' },
+    settings,
+    quotaMode: 'subscription',
+    quotaStatus: 'over',
+    quotaProvisional: true,
+    quotaPct: 0,
+    subscriptionUsage: {
+      gemini: { ...gemini, quotaPct: 0, memberPoolPct: 5, quotaUsedPct: 105 },
+      thirdParty: { ...thirdParty, status: 'ok', unlimited: true, quotaUsedPct: null },
+    },
+    now,
+  });
+  assert.equal(zeroGemUnlimitedClaude.locked, false);
+  assert.equal(zeroGemUnlimitedClaude.deferred, true);
+  assert.deepEqual(zeroGemUnlimitedClaude.deferredPools, ['gemini']);
+
+  // 3. #24 quotaWindows tags unlimited weekly windows so pending banners skip them,
+  //    and #23 PUT /api/admin/members/quotas with only pool overrides preserves existing quota_pct!
+  const appDb = createSqliteAdapter(':memory:');
+  t.after(() => appDb.close());
+  const curHour = Math.floor(now / 3_600_000) * 3_600_000;
+  const app = createApp({ db: appDb, adminKey: 'combo-key', publicBaseUrl: 'https://combo.example.test', nowFn: () => now });
+  const req = (path, { method = 'GET', body, token } = {}) =>
+    app(new Request(`https://combo.example.test${path}`, {
+      method,
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : { 'X-Admin-Key': 'combo-key' }),
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    }));
+
+  const mgr = await (await req('/api/admin/members', { method: 'POST', body: { name: 'Mgr', role: 'manager', quotaPct: 60 } })).json();
+  const peer = await (await req('/api/admin/members', { method: 'POST', body: { name: 'Peer', quotaPct: 40 } })).json();
+
+  // Batch update sending only quotaPctGemini must preserve Mgr's stored quota_pct (60)
+  const poolOnlyBatch = await req('/api/admin/members/quotas', {
+    method: 'PUT',
+    body: { items: [{ id: mgr.member.id, quotaPctGemini: 30 }] },
+  });
+  assert.equal(poolOnlyBatch.status, 200);
+  const ovMembers = (await (await req('/api/admin/overview')).json()).members;
+  const mgrOv = ovMembers.find((m) => m.id === mgr.member.id);
+  assert.equal(mgrOv.quota_pct, 60, 'pool-only batch update must preserve stored total quota_pct');
+  assert.equal(mgrOv.quota_pct_gemini, 30);
+
+  // Unlimited weekly pool marks its quotaWindow with unlimited=true (peer unsynced -> pending window tagged unlimited)
+  await req('/api/admin/settings', { method: 'PATCH', body: { unlimitedQuotaPools: ['gemini', 'thirdParty'] } });
+  await req('/api/sync', {
+    method: 'POST',
+    token: mgr.token,
+    body: {
+      deviceId: 'dev_mgr',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 31,
+      odometer: { dbFiles: 1, allTimeSteps: 10, allTimeTokens: 2_000_000 },
+      buckets: [{ hourMs: curHour, source: 'cli', model: 'Claude Opus 5.5', inputTokens: 2_000_000, outputTokens: 0, cacheReadTokens: 0, steps: 10 }],
+      subscriptionQuota: {
+        observedAt: now,
+        buckets: {
+          'gemini-weekly': { remainingFraction: 0.9, resetTime: new Date(now + 4 * 86_400_000).toISOString() },
+          '3p-weekly': { remainingFraction: 0.8, resetTime: new Date(now + 4 * 86_400_000).toISOString() },
+        },
+      },
+    },
+  });
+  const board = await (await req('/api/board?period=7d')).json();
+  const weeklyWins = board.summary.quotaWindows.filter((w) => String(w.pool).endsWith('-weekly'));
+  assert.equal(weeklyWins.length, 2);
+  assert.ok(weeklyWins.every((w) => w.unlimited === true), 'unlimited weekly windows must carry unlimited=true so pending banners skip them');
+
+  // Verify dashboard script handles dual-unlimited ∞ display and skips w.unlimited pending banners
+  const html = renderDashboardHtml();
+  assert.ok(html.includes("avail.every((p) => p.unlimited)) return '∞'"));
+  assert.ok(html.includes('!w.unlimited'));
+});

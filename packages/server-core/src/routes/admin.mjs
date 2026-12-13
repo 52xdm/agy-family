@@ -525,9 +525,9 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       }
       const { quota_pct: total, quota_pct_gemini: gemini, quota_pct_3p: thirdParty } = quotaInputs.parsed;
       const prev = updates.get(mid) || byId.get(mid);
-      // `quotaPct` is always applied (omitted = back to auto, as before); pool overrides only change when sent.
+      // Keep stored `quota_pct` when a batch item only adjusts per-pool overrides; omitting all quota fields resets `quota_pct` to auto as before.
       updates.set(mid, {
-        quota_pct: total.provided ? total.value : null,
+        quota_pct: total.provided ? total.value : (gemini.provided || thirdParty.provided ? prev.quota_pct ?? null : null),
         quota_pct_gemini: gemini.provided ? gemini.value : prev.quota_pct_gemini ?? null,
         quota_pct_3p: thirdParty.provided ? thirdParty.value : prev.quota_pct_3p ?? null,
       });

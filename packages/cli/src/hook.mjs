@@ -788,7 +788,7 @@ function formatStatusText(board, cfg) {
   const summaryLine = `家庭组总览：在线 ${numSafe(s.onlineCount)}/${numSafe(s.memberCount)}（上限 ${numSafe(s.maxMembers || 6)} 人） · 按百分比份额核算（折算参考 ${fmtUsd(s.totalUsd)}）`;
 
   const pendingNotices = (s.quotaWindows || [])
-    .filter((w) => w.status === 'pending' && (w.reason === 'no-matching-usage' || String(w.pool || '').endsWith('weekly')))
+    .filter((w) => w.status === 'pending' && !w.unlimited && (w.reason === 'no-matching-usage' || String(w.pool || '').endsWith('weekly')))
     .map((w) => {
       const hasUsage = (Number(w.tokens) || 0) > 0 || (Number(w.steps) || 0) > 0;
       return w.reason === 'coverage' && hasUsage
@@ -839,12 +839,16 @@ function formatStatusText(board, cfg) {
     const statusStr =
       (qStatus === 'over' ? '🔴 超份额' : qStatus === 'warn' ? '🟡 偏高' : m.online ? '🟢 在线' : isZeroQ && !m.lastSeenAt ? '⚪ 0%未接入' : '⚪ 离线') + lockBadge + acctBadge;
     // Per-pool shares (subscription mode) only show up when the admin actually split them.
+    const availSubPools = [m.subscriptionUsage?.gemini, m.subscriptionUsage?.thirdParty].filter((p) => p?.available);
+    const allUnlimitedPools = availSubPools.length > 0 && availSubPools.every((p) => p.unlimited);
     const poolShare = (p) => (p?.unlimited ? '∞' : p?.quotaPct != null ? `${numSafe(p.quotaPct)}%` : null);
     const gShare = poolShare(m.subscriptionUsage?.gemini);
     const cShare = poolShare(m.subscriptionUsage?.thirdParty);
-    const shareStr = gShare != null && cShare != null && gShare !== cShare
-      ? `份额 G ${gShare} · C ${cShare}`
-      : `份额 ${qPct}%`;
+    const shareStr = allUnlimitedPools
+      ? '不限量'
+      : gShare != null && cShare != null && gShare !== cShare
+        ? `份额 G ${gShare} · C ${cShare}`
+        : `份额 ${qPct}%`;
     const progress = qStatus === 'pending'
       ? `待核对（分配 ${qPct}%）`
       : isZeroQ

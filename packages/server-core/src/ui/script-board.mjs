@@ -1059,8 +1059,9 @@ function renderMemberRows(d) {
           : 'Web-only member with 0% Antigravity share; any Antigravity usage flags over-quota';
       }
     } else if (isSubMode) {
+      const splitShare = splitPoolShareText(m);
       meterLeft = '<span class="meter-pct mono ' + esc(qStatus) + '">' + (lang === 'zh' ? '估算 ' : 'Est. ') + pUsed + '%</span>';
-      meterRight = '<span class="meter-cap mono">' + (lang === 'zh' ? '限额 ' : 'Limit ') + esc(splitPoolShareText(m) || qPct + '%') + esc(quotaSuffix) + '</span>';
+      meterRight = '<span class="meter-cap mono">' + esc(splitShare === '∞' ? t('unlimitedTag') : (lang === 'zh' ? '限额 ' : 'Limit ') + (splitShare || qPct + '%') + quotaSuffix) + '</span>';
       const su = m.subscriptionUsage || null;
       const tipLines = [];
       const pushUnlimitedTip = (name, p) => tipLines.push(
@@ -1219,8 +1220,12 @@ function renderMemberRows(d) {
       ? '<div class="member-dev-row">' + devRowParts.join('') + '</div>'
       : '';
 
+    const dualSplitShare = splitPoolShareText(m);
+    const dualCapLabel = dualSplitShare === '∞'
+      ? t('unlimitedTag')
+      : (lang === 'zh' ? '限额 ' : 'Limit ') + (dualSplitShare || qPct + '%') + quotaSuffix;
     const meterBoxInner = hasDualPools
-      ? '<div class="meter-pool-head"><span>' + esc(lang === 'zh' ? '周池' : 'Weekly') + '</span><span class="mono">' + esc((lang === 'zh' ? '限额 ' : 'Limit ') + (splitPoolShareText(m) || qPct + '%') + quotaSuffix) + '</span></div>' +
+      ? '<div class="meter-pool-head"><span>' + esc(lang === 'zh' ? '周池' : 'Weekly') + '</span><span class="mono">' + esc(dualCapLabel) + '</span></div>' +
         '<div class="meter-pools">' + renderSubPoolBar('Gemini', gPool) + renderSubPoolBar('Claude', tpPool) + '</div>'
       : '<div class="meter-top">' + meterLeft + meterRight + '</div>' +
         (qStatus === 'pending' ? '' : '<div class="meter-track"><div class="meter-fill ' + esc(qStatus) + '" style="width:' + barW + '%"></div></div>');
@@ -1228,7 +1233,7 @@ function renderMemberRows(d) {
     const shareCellTip = lang === 'zh'
       ? '在当前窗口所有已上报成员中的占比，不代表共享池消耗'
       : 'Share of currently reported group usage, not shared pool consumption';
-    const isZeroNeverSynced = isZeroQuota && !m.lastSeenAt;
+    const isZeroNeverSynced = isZeroQuota && !hasUnlimitedPool && !m.lastSeenAt;
     const presence = m.presence || (m.online ? 'online' : 'offline');
     const dotCls = presence === 'online' ? 'on' : presence === 'idle' ? 'idle' : 'off';
     const presenceLbl = presence === 'online' ? t('online') : presence === 'idle' ? t('idle') : t('offline');
@@ -1299,7 +1304,10 @@ function buildQuotaTipHtml(memberId) {
     : isPoolMode
       ? (lang === 'zh' ? '共享池额度明细' : 'Shared Pool Details')
       : (lang === 'zh' ? '家庭份额明细' : 'Family Share Details');
-  const capPillTxt = (lang === 'zh' ? '限额 ' : 'Limit ') + ((isSubMode && splitPoolShareText(m)) || qPct + '%') + quotaSuffix;
+  const tipSplitShare = isSubMode ? splitPoolShareText(m) : '';
+  const capPillTxt = tipSplitShare === '∞'
+    ? t('unlimitedTag')
+    : (lang === 'zh' ? '限额 ' : 'Limit ') + (tipSplitShare || qPct + '%') + quotaSuffix;
 
   const renderTipPool = (name, poolObj) => {
     if (!poolObj || !poolObj.available) return '';
@@ -1425,7 +1433,7 @@ function renderBoard(d) {
   const isPoolMode = s.quotaMode === 'pool';
   const isSubMode = s.quotaMode === 'subscription';
   const maxSeats = d.rules.maxMembers || 6;
-  const allPendingWindows = (s.quotaWindows || []).filter((w) => w.status === 'pending');
+  const allPendingWindows = (s.quotaWindows || []).filter((w) => w.status === 'pending' && !w.unlimited);
   const unattributedWindows = allPendingWindows.filter(
     (w) => w.reason === 'no-matching-usage' || (String(w.pool || '').endsWith('weekly') && !(Number(w.tokens) > 0) && !(Number(w.steps) > 0)),
   );

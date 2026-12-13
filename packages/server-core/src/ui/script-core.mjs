@@ -420,11 +420,13 @@ function updateAdminHeaderTitle() {
   if (el) el.textContent = hasAdminAuth() ? t(map[currentAdminTab] || 'adminPanel') : t('adminPanel');
 }
 
-// Subscription mode: "G x% · C y%" when a member's two weekly pools have different shares, else ''.
-// Unlimited pools (family setting) read "∞" instead of a share.
+// Subscription mode: "G x% · C y%" when a member's two weekly pools have different shares,
+// "∞" when every available pool is unlimited, else ''.
 function splitPoolShareText(m) {
   const gp = m?.subscriptionUsage?.gemini;
   const cp = m?.subscriptionUsage?.thirdParty;
+  const avail = [gp, cp].filter((p) => p?.available);
+  if (avail.length > 0 && avail.every((p) => p.unlimited)) return '∞';
   const g = gp?.unlimited ? '∞' : gp?.quotaPct;
   const c = cp?.unlimited ? '∞' : cp?.quotaPct;
   if (g == null || c == null || g === c) return '';

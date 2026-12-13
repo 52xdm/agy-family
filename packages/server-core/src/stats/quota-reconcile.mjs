@@ -696,7 +696,10 @@ export function computeSubscriptionQuotaAllocation({
   };
   const windows = assessQuotaWindows({ quota: masterSubscriptionQuota, changes, devices, members, buckets, now, quotasByPool: poolQuotas,
     classify: (model) => classifyQuotaPoolForModel(normalizeModelName(model)), costOf });
-  const quotaWindows = Object.values(windows).map((w) => w.info);
+  const quotaWindows = Object.values(windows).map((w) => ({
+    ...w.info,
+    ...(unlimitedPools.has(poolKeyByWindow[w.info.pool]) ? { unlimited: true } : {}),
+  }));
   const active = members.length > 0 && quotaWindows.length > 0;
   const weekly = ['gemini-weekly', '3p-weekly'].map((key) => windows[key]?.info).filter(Boolean);
   const limitedWeekly = weekly.filter((w) => !unlimitedPools.has(poolKeyByWindow[w.pool]));

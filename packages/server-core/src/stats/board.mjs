@@ -26,6 +26,8 @@ import {
   computeSubscriptionQuotaAllocation,
   evaluateQuotaProgress,
   loadAllSubscriptionQuotas,
+  memberPinnedQuotaPct,
+  resolveFamilyPoolQuotas,
   resolveFamilyQuotas,
 } from './quota-reconcile.mjs';
 import {
@@ -195,7 +197,7 @@ export async function buildBoardPayload(
   }
 
   const membersRaw = await db.all(
-    'SELECT id, name, role, color, quota_pct, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_reason, lock_until, locked_at FROM members WHERE active = 1 ORDER BY created_at ASC',
+    'SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_reason, lock_until, locked_at FROM members WHERE active = 1 ORDER BY created_at ASC',
   );
   const quotasMap = resolveFamilyQuotas(membersRaw);
 
@@ -472,6 +474,7 @@ export async function buildBoardPayload(
           devices: knownDeviceRows,
           changes: masterSubscriptionQuota.configured ? await db.all('SELECT * FROM quota_pool_changes') : [],
           quotasMap,
+          quotasByPool: resolveFamilyPoolQuotas(membersRaw),
           settings,
           now,
         })
@@ -494,6 +497,9 @@ export async function buildBoardPayload(
       warnPct: settings.warnPct,
     });
     const subMember = quotaMode === 'subscription' ? subAlloc.byMemberId.get(raw.id) || null : null;
+    // Subscription mode reports the limiting pool's share (per-pool overrides); other modes keep the single share.
+    const effectiveQuotaPct = subMember ? subMember.quotaPct : qAlloc.quotaPct;
+    const effectiveIsAutoQuota = subMember ? subMember.isAutoQuota : qAlloc.isAutoQuota;
     const effectivePoolUsedPct = subMember ? subMember.poolUsedPct : qEval.poolUsedPct;
     const effectiveQuotaUsedPct = subMember ? subMember.quotaUsedPct : qEval.quotaUsedPct;
     const effectiveQuotaStatus = subMember ? subMember.quotaStatus : qEval.quotaStatus;
@@ -503,7 +509,7 @@ export async function buildBoardPayload(
       quotaMode,
       quotaStatus: effectiveQuotaStatus,
       quotaProvisional: Boolean(subMember?.provisional),
-      quotaPct: qAlloc.quotaPct,
+      quotaPct: effectiveQuotaPct,
       subscriptionUsage: subMember ? { gemini: subMember.gemini, thirdParty: subMember.thirdParty, pendingMembers: subMember.pendingMembers } : null,
       capStatus: capEval.status,
       capReason: win.period,
@@ -562,8 +568,8 @@ export async function buildBoardPayload(
       cacheSavedUsd: roundUsd(agg.cacheSavedUsd),
       estPlanSplit,
       steps: agg.steps,
-      quotaPct: roundQuotaDisplayPct(qAlloc.quotaPct),
-      isAutoQuota: qAlloc.isAutoQuota,
+      quotaPct: roundQuotaDisplayPct(effectiveQuotaPct),
+      isAutoQuota: effectiveIsAutoQuota,
       poolUsedPct: effectivePoolUsedPct,
       quotaUsedPct: effectiveQuotaUsedPct,
       quotaStatus: effectiveQuotaStatus,
@@ -827,7 +833,7 @@ export async function checkOfflineMembersAndAlert(
   });
 
   const activeMembers = await db.all(
-    'SELECT id, name, quota_pct, created_at, last_seen_at FROM members WHERE active = 1 ORDER BY created_at ASC',
+    'SELECT id, name, quota_pct, quota_pct_gemini, quota_pct_3p, created_at, last_seen_at FROM members WHERE active = 1 ORDER BY created_at ASC',
   );
 
   const offlineMembers = [];
@@ -835,7 +841,8 @@ export async function checkOfflineMembersAndAlert(
 
   for (const m of activeMembers || []) {
     // Skip never-synced 0% quota members (e.g. web-only Google Family members without Antigravity).
-    if (m.quota_pct !== null && m.quota_pct !== undefined && Number(m.quota_pct) === 0 && !m.last_seen_at) continue;
+    // Per-pool overrides inherit `quota_pct`, so this matches `quota_pct = 0` unless a pool share was re-enabled.
+    if (memberPinnedQuotaPct(m, 'gemini') === 0 && memberPinnedQuotaPct(m, 'thirdParty') === 0 && !m.last_seen_at) continue;
     const refTs = m.last_seen_at || m.created_at || now;
     const elapsedMs = now - refTs;
     if (elapsedMs <= thresholdMs) continue;
@@ -881,7 +888,7 @@ export async function buildMemberDetailPayload(
   { period = 'today', from = '', to = '', envDefaults = {}, now = Date.now() } = {},
 ) {
   const member = await db.get(
-    'SELECT id, name, role, color, quota_pct, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_reason, lock_until, locked_at FROM members WHERE id = ? AND active = 1',
+    'SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_reason, lock_until, locked_at FROM members WHERE id = ? AND active = 1',
     [memberId],
   );
   if (!member) return null;
@@ -890,7 +897,7 @@ export async function buildMemberDetailPayload(
   const maskPublicEmail = Boolean(settings.maskPublicEmail);
   const maskPublicIp = Boolean(settings.maskPublicIp);
   const activeMembers = await db.all(
-    'SELECT id, name, role, quota_pct, expected_email_hash, email_address, email_hint, last_account_status, active FROM members WHERE active = 1 ORDER BY created_at ASC',
+    'SELECT id, name, role, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_address, email_hint, last_account_status, active FROM members WHERE active = 1 ORDER BY created_at ASC',
   );
   const quotasMap = resolveFamilyQuotas(activeMembers);
   const qAlloc = quotasMap.get(member.id) || { quotaPct: 100 / Math.max(1, activeMembers.length), isAutoQuota: true };
@@ -1137,6 +1144,7 @@ export async function buildMemberDetailPayload(
           devices: allDevices,
           changes: masterSubscriptionQuota.configured ? await db.all('SELECT * FROM quota_pool_changes') : [],
           quotasMap,
+          quotasByPool: resolveFamilyPoolQuotas(activeMembers),
           settings,
           now,
         })
@@ -1152,8 +1160,8 @@ export async function buildMemberDetailPayload(
   };
   const quota = {
     quotaMode: poolTotalCredits > 0 ? 'pool' : subAllocDetail.active ? 'subscription' : 'relative',
-    quotaPct: roundQuotaDisplayPct(qAlloc.quotaPct),
-    isAutoQuota: qAlloc.isAutoQuota,
+    quotaPct: roundQuotaDisplayPct(subDetailMember ? subDetailMember.quotaPct : qAlloc.quotaPct),
+    isAutoQuota: subDetailMember ? subDetailMember.isAutoQuota : qAlloc.isAutoQuota,
     poolTotalCredits,
     ...(subDetailMember ? { subscription: subDetailMember } : {}),
     period: evaluateQuotaProgress({ usedUsd: periodUsd, totalUsd: groupPeriodUsd, ...evalCommon }),

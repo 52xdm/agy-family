@@ -106,6 +106,8 @@ agy-family invite "Alice" --email "alice@gmail.com" --quota 20
 
 会同时生成**发给成员直接粘进 AI 聊天框的话术**，以及终端一行加入命令（对仅使用 Gemini 网页端、不分配 Antigravity 额度的家庭成员可传 `--quota 0`）。
 
+订阅模式下 Gemini 周池和 Claude（第三方）周池分开核算，可以用 `--quota-gemini <pct>` / `--quota-claude <pct>` 给单个池单独设份额（不传则沿用 `--quota`，`0` 表示不分配该池；每个池各自合计不超过 100%），也可以之后在管理面板的成员编辑里调整。
+
 ### 3. 成员：一行加入（之后自动同步）
 
 ```sh

@@ -402,6 +402,13 @@ function numSafe(val, fallback = 0) {
   return Number.isFinite(n) ? Math.round(n * 10) / 10 : fallback;
 }
 
+// Subscription mode can give each weekly pool its own share; name the limiting pool so "份额 X%" is unambiguous.
+function quotaPoolLabels(limitingQuotaPool, fallbackPool = '总池') {
+  if (limitingQuotaPool === 'thirdParty') return { pool: 'Claude 池', share: 'Claude 份额' };
+  if (limitingQuotaPool === 'gemini') return { pool: 'Gemini 池', share: 'Gemini 份额' };
+  return { pool: fallbackPool, share: '分配份额' };
+}
+
 function makeBar(pct, width = 10) {
   const filled = Math.max(0, Math.min(width, Math.round(((Number(pct) || 0) / 100) * width)));
   return '█'.repeat(filled) + '░'.repeat(width - filled);
@@ -504,10 +511,11 @@ function formatLockBlockedMessage({ lock, statusSnapshot, cfg, now }) {
     const pUsed = statusSnapshot?.poolUsedPct;
     const qPct = statusSnapshot?.quotaPct;
     const isZeroQ = qPct !== null && qPct !== undefined && Number(qPct) === 0;
+    const labels = quotaPoolLabels(statusSnapshot?.quotaMode === 'subscription' ? statusSnapshot?.limitingQuotaPool : '', '共享池');
     const detail = isZeroQ
-      ? (pUsed != null ? `（当前分配份额为 0%，已消耗共享池 ${numSafe(pUsed)}%）` : '（当前分配份额为 0%）')
+      ? (pUsed != null ? `（当前${labels.share}为 0%，已消耗${labels.pool} ${numSafe(pUsed)}%）` : `（当前${labels.share}为 0%）`)
       : qUsed != null && pUsed != null && qPct != null
-        ? `（已用个人限额 ${numSafe(qUsed)}%，占共享池 ${numSafe(pUsed)}% / 分配份额 ${numSafe(qPct)}%）`
+        ? `（已用个人限额 ${numSafe(qUsed)}%，占${labels.pool} ${numSafe(pUsed)}% / ${labels.share} ${numSafe(qPct)}%）`
         : '';
     if (singleLockedPool) {
       const lockedName = singleLockedPool === 'thirdParty' ? 'Claude' : 'Gemini';
@@ -640,6 +648,7 @@ async function resolveCurrentLockSnapshot({ cfg, lastRes, lockStatePath, fetchFn
       quotaUsedPct: lastRes.member.quotaUsedPct,
       poolUsedPct: lastRes.member.poolUsedPct,
       quotaPct: lastRes.member.quotaPct,
+      limitingQuotaPool: lastRes.member.limitingQuotaPool || null,
       resetAt: lastRes.member.resetAt || lastRes.member.lock?.until || null,
       capStatus: lastRes.member.capStatus,
       capReason: lastRes.member.capReason,
@@ -686,6 +695,7 @@ async function resolveCurrentLockSnapshot({ cfg, lastRes, lockStatePath, fetchFn
         quotaUsedPct: res.data.quotaUsedPct,
         poolUsedPct: res.data.poolUsedPct,
         quotaPct: res.data.quotaPct,
+        limitingQuotaPool: res.data.limitingQuotaPool || null,
         resetAt: res.data.resetAt || res.data.lock?.until || null,
         capStatus: res.data.capStatus,
         capReason: res.data.capReason,
@@ -827,11 +837,17 @@ function formatStatusText(board, cfg) {
     const isZeroQ = m.quotaPct === 0 && !m.isAutoQuota;
     const statusStr =
       (qStatus === 'over' ? '🔴 超份额' : qStatus === 'warn' ? '🟡 偏高' : m.online ? '🟢 在线' : isZeroQ && !m.lastSeenAt ? '⚪ 0%未接入' : '⚪ 离线') + lockBadge + acctBadge;
+    // Per-pool shares (subscription mode) only show up when the admin actually split them.
+    const gShare = m.subscriptionUsage?.gemini?.quotaPct;
+    const cShare = m.subscriptionUsage?.thirdParty?.quotaPct;
+    const shareStr = gShare != null && cShare != null && gShare !== cShare
+      ? `份额 G ${numSafe(gShare)}% · C ${numSafe(cShare)}%`
+      : `份额 ${qPct}%`;
     const progress = qStatus === 'pending'
       ? `待核对（分配 ${qPct}%）`
       : isZeroQ
         ? (qStatus === 'over' ? `已耗 ${numSafe(m.poolUsedPct ?? m.sharePct)}% / 限额 0%` : '不分配 (0%·仅网页端)')
-        : `${makeBar(Math.min(100, qUsed))} 份额 ${qPct}%`;
+        : `${makeBar(Math.min(100, qUsed))} ${shareStr}`;
     lines.push(`- ${nameStr} | ${statusStr} | ${progress} | 占比 ${numSafe(m.sharePct)}% | ${numSafe(m.usedTokens)} / ${numSafe(m.steps)}`);
   }
 
@@ -918,13 +934,14 @@ function formatSingleSyncOutcome({ res, cfg, fullSync, now }) {
     return `⏸ 已切换至非家庭组 Google 账号：本轮对话增量已自动排除免计，不会计入家庭组看板（切回家庭组绑定账号后自动恢复同步）。${verSuffix}`;
   }
   const acctSuffix = m.accountStatus === 'verified' ? ' · ✓ 家庭组号' : '';
+  const subLabels = quotaPoolLabels(m.limitingQuotaPool);
   const quotaDetail = m.quotaStatus === 'pending' ? '个人份额待核对' :
     m.quotaPct === 0
       ? (m.quotaMode === 'subscription'
-          ? `分配份额 0%（未分配 · 本轮已耗周池 ${numSafe(m.poolUsedPct)}% · 今日参考 ${fmtUsd(m.dailyUsedUsd)}）`
+          ? `${subLabels.share} 0%（未分配 · 本轮已耗周池 ${numSafe(m.poolUsedPct)}% · 今日参考 ${fmtUsd(m.dailyUsedUsd)}）`
           : `分配份额 0%（未分配 · 今日占比 ${numSafe(m.sharePct)}% · 参考 ${fmtUsd(m.dailyUsedUsd)}）`)
       : m.quotaMode === 'subscription'
-        ? `本轮周限额估算已用 ${numSafe(m.quotaUsedPct)}%（占总池 ${numSafe(m.poolUsedPct)}% / 分配份额 ${numSafe(m.quotaPct ?? 100)}% · 今日参考 ${fmtUsd(m.dailyUsedUsd)}）`
+        ? `本轮周限额估算已用 ${numSafe(m.quotaUsedPct)}%（占${subLabels.pool} ${numSafe(m.poolUsedPct)}% / ${subLabels.share} ${numSafe(m.quotaPct ?? 100)}% · 今日参考 ${fmtUsd(m.dailyUsedUsd)}）`
         : `今日占比 ${numSafe(m.sharePct)}%（分配份额 ${numSafe(m.quotaPct ?? 100)}% · 参考 ${fmtUsd(m.dailyUsedUsd)}）`;
   const scopedPool = Array.isArray(m.lock?.lockedPools) && m.lock.lockedPools.length === 1 ? m.lock.lockedPools[0] : '';
   const syncPending = Array.isArray(m.lock?.pendingMembers)
@@ -1123,11 +1140,13 @@ export async function handlePreInvocation(
     writeJsonAtomic(reminderPath, { sentAt: now }, 0o600);
     const link = boardLinkFromConfig(cfg);
     if (isQuotaOver) {
+      const subLabels = quotaPoolLabels(member.limitingQuotaPool);
+      const subPoolName = member.limitingQuotaPool === 'thirdParty' ? ' Claude ' : member.limitingQuotaPool === 'gemini' ? ' Gemini ' : '';
       const detail =
         member.quotaPct === 0
-          ? `你当前分配份额为 0%（未分配 Antigravity 额度），但已消耗 ${member.quotaMode === 'subscription' ? `周池 ${numSafe(member.poolUsedPct)}%` : `占比 ${numSafe(member.sharePct)}%`}`
+          ? `你当前${member.quotaMode === 'subscription' ? subLabels.share : '分配份额'}为 0%（未分配 Antigravity 额度），但已消耗 ${member.quotaMode === 'subscription' ? `周池 ${numSafe(member.poolUsedPct)}%` : `占比 ${numSafe(member.sharePct)}%`}`
           : member.quotaMode === 'subscription'
-            ? `本轮周额度已用个人限额 ${numSafe(member.quotaUsedPct)}%（占总池 ${numSafe(member.poolUsedPct)}% / 分配份额 ${numSafe(member.quotaPct)}%）`
+            ? `本轮${subPoolName}周额度已用个人限额 ${numSafe(member.quotaUsedPct)}%（占${subLabels.pool} ${numSafe(member.poolUsedPct)}% / ${subLabels.share} ${numSafe(member.quotaPct)}%）`
             : member.quotaMode === 'pool'
               ? `个人池份额已用 ${numSafe(member.quotaUsedPct)}%（分配份额 ${numSafe(member.quotaPct)}%）`
               : `今日组内占比 ${numSafe(member.sharePct)}%（分配份额 ${numSafe(member.quotaPct)}%）`;

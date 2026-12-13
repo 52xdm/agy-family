@@ -106,6 +106,8 @@ agy-family invite "Alice" --email "alice@gmail.com" --quota 20
 
 Outputs both an **AI-chat prompt** members can paste directly into Antigravity and a terminal one-liner (pass `--quota 0` for web-only Google Family members who don't use Antigravity).
 
+In subscription mode the Gemini and Claude (third-party) weekly pools are tracked separately; `--quota-gemini <pct>` / `--quota-claude <pct>` set a per-pool share (omitted = inherit `--quota`, `0` = no share in that pool; each pool sums to at most 100%). You can also change them later in the admin console's member editor.
+
 ### 3. Family Member: Join Once, Sync Automatically
 
 ```sh

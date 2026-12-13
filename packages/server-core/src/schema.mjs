@@ -20,6 +20,8 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     email_hint TEXT,
     email_address TEXT,
     quota_pct REAL,
+    quota_pct_gemini REAL,
+    quota_pct_3p REAL,
     daily_cap_usd REAL,
     weekly_cap_usd REAL,
     cycle_cap_usd REAL,
@@ -285,6 +287,8 @@ export async function ensureSchema(db) {
     'ALTER TABLE members ADD COLUMN lock_until INTEGER',
     'ALTER TABLE members ADD COLUMN locked_at INTEGER',
     'ALTER TABLE members ADD COLUMN usage_since INTEGER',
+    'ALTER TABLE members ADD COLUMN quota_pct_gemini REAL',
+    'ALTER TABLE members ADD COLUMN quota_pct_3p REAL',
     'ALTER TABLE device_odometers ADD COLUMN session_watermarks_json TEXT',
   ]) {
     try {

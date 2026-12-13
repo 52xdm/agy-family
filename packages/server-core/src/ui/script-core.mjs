@@ -40,6 +40,8 @@ const I18N = {
     addMember: '添加家庭成员', name: '成员姓名 / 昵称', roleLbl: '家庭组角色', roleMember: '家庭成员', roleManager: '主号（家庭组管理员）',
     roleManagerShort: '主号', color: '标识色',
     quotaPctLbl: '配额比例 (%)',
+    quotaPctGeminiLbl: 'Gemini 池份额 (%)', quotaPct3pLbl: 'Claude / 第三方池份额 (%)',
+    poolQuotaPh: '留空沿用总份额 · 0 = 不分配该池', poolQuotaNote: '仅订阅模式（Gemini / Claude 周池分开核算）生效，每个池单独合计 100%。',
     emailLbl: '家庭组 Google 邮箱（选填 · 默认在看板展示，可在规则中开启脱敏遮挡；切其他号自动免计）',
     acctVerified: '✓ 家庭组号', acctMismatch: '非家庭组号 · 免计', acctPending: '待核验',
     genInvite: '创建成员并生成邀请码', memberList: '已添加成员',
@@ -107,6 +109,8 @@ const I18N = {
     addMember: 'Add family member', name: 'Name', roleLbl: 'Role', roleMember: 'Family member', roleManager: 'Master (Family Manager)',
     roleManagerShort: 'Master', color: 'Color',
     quotaPctLbl: 'Quota share (%)',
+    quotaPctGeminiLbl: 'Gemini pool share (%)', quotaPct3pLbl: 'Claude / 3rd-party pool share (%)',
+    poolQuotaPh: 'Blank = inherit overall share · 0 = disable pool', poolQuotaNote: 'Subscription mode only (Gemini / Claude weekly pools); each pool sums to 100% on its own.',
     emailLbl: 'Family Google email (optional · shown on board unless masking is enabled; skips non-family accounts)',
     acctVerified: '✓ Family acct', acctMismatch: 'Other acct · paused', acctPending: 'Acct pending',
     genInvite: 'Add member & generate invite', memberList: 'Current members',
@@ -406,6 +410,13 @@ function updateAdminHeaderTitle() {
   const map = { members: 'tabMembers', master: 'tabMaster', rules: 'tabRules', notify: 'tabNotify', audit: 'tabAudit' };
   const el = document.getElementById('adminActiveTitle');
   if (el) el.textContent = hasAdminAuth() ? t(map[currentAdminTab] || 'adminPanel') : t('adminPanel');
+}
+
+// Subscription mode: "G x% · C y%" when a member's two weekly pools have different shares, else ''.
+function splitPoolShareText(m) {
+  const g = m?.subscriptionUsage?.gemini?.quotaPct;
+  const c = m?.subscriptionUsage?.thirdParty?.quotaPct;
+  return g != null && c != null && g !== c ? 'G ' + g + '% · C ' + c + '%' : '';
 }
 
 function fmtResetCountdown(ms) {

@@ -39,8 +39,11 @@ import {
   getPeriodWindow,
   loadMasterSubscriptionQuota,
   loadSettings,
+  MEMBER_POOL_QUOTA_COLUMNS,
+  memberPinnedQuotaPct,
   normalizeMemberLockMode,
   normalizeSubscriptionQuotaPayload,
+  resolveFamilyPoolQuotas,
   resolveFamilyQuotas,
   roundQuotaDisplayPct,
   sanitizeLockReason,
@@ -137,17 +140,49 @@ function parseUsageSinceInput(raw, { timezoneOffsetMin = 480, now = Date.now() }
   return { provided: true, value: null, error: '计入起始时间格式无效，请提供有效日期时间或毫秒时间戳。' };
 }
 
-function sumPinnedQuota(rows, excludeId = null) {
+// Each scope must keep manual pins <= 100%: the total share, plus each subscription pool where
+// `quota_pct_<pool> ?? quota_pct` applies (an explicit 0 overrides, NULL inherits the total share).
+const MEMBER_QUOTA_SCOPES = [
+  { pool: null, label: '' },
+  { pool: 'gemini', label: 'Gemini 池' },
+  { pool: 'thirdParty', label: 'Claude / 第三方池' },
+];
+const MEMBER_QUOTA_COLUMNS_SQL = `quota_pct, ${MEMBER_POOL_QUOTA_COLUMNS.gemini}, ${MEMBER_POOL_QUOTA_COLUMNS.thirdParty}`;
+
+function sumPinnedQuota(rows, excludeId = null, pool = null) {
   let sum = 0;
   for (const r of rows || []) {
     if (!r || !r.active) continue;
     if (excludeId && r.id === excludeId) continue;
-    if (r.quota_pct !== null && r.quota_pct !== undefined && r.quota_pct !== '') {
-      const n = Number(r.quota_pct);
-      if (Number.isFinite(n) && n >= 0) sum += n;
-    }
+    sum += memberPinnedQuotaPct(r, pool) ?? 0;
   }
   return roundQuota1(sum);
+}
+
+/** First scope where `candidate` (a member row with next quota values) would push manual pins over 100%. */
+function findQuotaScopeOverflow(rows, candidate, excludeId = null) {
+  for (const scope of MEMBER_QUOTA_SCOPES) {
+    const requested = memberPinnedQuotaPct(candidate, scope.pool);
+    if (requested === null) continue;
+    const otherPinnedSum = sumPinnedQuota(rows, excludeId, scope.pool);
+    const totalAfter = roundQuota1(otherPinnedSum + requested);
+    if (totalAfter > 100) {
+      return { ...scope, requested, otherPinnedSum, totalAfter, availableQuotaPct: roundQuota1(Math.max(0, 100 - otherPinnedSum)) };
+    }
+  }
+  return null;
+}
+
+/** Parse `quotaPct` / `quotaPctGemini` / `quotaPct3p` from a request body; `provided: false` keeps the stored value. */
+function parseMemberQuotaInputs(body) {
+  const fields = { quota_pct: body?.quotaPct, quota_pct_gemini: body?.quotaPctGemini, quota_pct_3p: body?.quotaPct3p };
+  const parsed = {};
+  for (const [column, raw] of Object.entries(fields)) {
+    const res = validateQuotaPctInput(raw);
+    if (res.error) return { error: res.error };
+    parsed[column] = res;
+  }
+  return { parsed, error: '' };
 }
 
 const UPGRADE_COOLDOWN_MS = 30_000;
@@ -174,9 +209,11 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
   if (request.method === 'GET' && path === '/api/admin/overview') {
     const settings = await loadSettings(db, envDefaults);
     const membersRows = await db.all(
-      "SELECT id, name, role, color, quota_pct, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, usage_since, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_reason, lock_until, locked_at FROM members ORDER BY CASE WHEN role = 'manager' THEN 0 ELSE 1 END, created_at ASC",
+      "SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, usage_since, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_reason, lock_until, locked_at FROM members ORDER BY CASE WHEN role = 'manager' THEN 0 ELSE 1 END, created_at ASC",
     );
-    const resolvedQuotas = resolveFamilyQuotas((membersRows || []).filter((m) => m.active));
+    const activeMemberRows = (membersRows || []).filter((m) => m.active);
+    const resolvedQuotas = resolveFamilyQuotas(activeMemberRows);
+    const resolvedPoolQuotas = resolveFamilyPoolQuotas(activeMemberRows);
     const overviewBoard = await buildBoardPayload(db, { period: 'today', envDefaults, now });
     const boardMemberById = new Map((overviewBoard.members || []).map((bm) => [bm.id, bm]));
     let deviceRows = [];
@@ -253,6 +290,8 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         account_status: m.expected_email_hash ? m.last_account_status || 'unknown' : 'unbound',
         effective_quota_pct: q ? roundQuotaDisplayPct(q.quotaPct) : 0,
         is_auto_quota: q ? q.isAutoQuota : m.quota_pct === null || m.quota_pct === undefined,
+        effective_quota_pct_gemini: roundQuotaDisplayPct(resolvedPoolQuotas.gemini.get(m.id)?.quotaPct ?? 0),
+        effective_quota_pct_3p: roundQuotaDisplayPct(resolvedPoolQuotas.thirdParty.get(m.id)?.quotaPct ?? 0),
         lock,
         versionReports: reports.get(m.id) || [],
         devices: devicesByMember.get(m.id) || [],
@@ -298,7 +337,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
   }
 
   if (request.method === 'POST' && path === '/api/admin/members') {
-    const existingRows = await db.all('SELECT id, color, quota_pct, active FROM members');
+    const existingRows = await db.all(`SELECT id, color, ${MEMBER_QUOTA_COLUMNS_SQL}, active FROM members`);
     if ((existingRows || []).length >= MAX_FAMILY_MEMBERS) {
       return adminJsonRes(
         {
@@ -317,26 +356,29 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     const usedColors = new Set((existingRows || []).map((r) => String(r.color || '').toLowerCase()));
     const nextAutoColor = defaultPalette.find((c) => !usedColors.has(c)) || defaultPalette[(existingRows || []).length % defaultPalette.length];
     const color = /^#[0-9a-fA-F]{6}$/.test(String(body.color || '')) ? body.color : nextAutoColor;
-    const quotaParsed = validateQuotaPctInput(body.quotaPct);
-    if (quotaParsed.error) {
-      return adminJsonRes({ error: quotaParsed.error }, 400);
+    const quotaInputs = parseMemberQuotaInputs(body);
+    if (quotaInputs.error) {
+      return adminJsonRes({ error: quotaInputs.error }, 400);
     }
-    const quotaPct = quotaParsed.provided ? quotaParsed.value : null;
-    if (quotaPct !== null) {
-      const otherPinnedSum = sumPinnedQuota(existingRows);
-      const totalAfter = roundQuota1(otherPinnedSum + quotaPct);
-      if (totalAfter > 100) {
-        const availableQuotaPct = roundQuota1(Math.max(0, 100 - otherPinnedSum));
-        return adminJsonRes(
-          {
-            error: `成员配额总计不能超过 100%（已有成员已分配 ${otherPinnedSum}%，当前最多还可分配 ${availableQuotaPct}%）。`,
-            pinnedSum: otherPinnedSum,
-            availableQuotaPct,
-            requestedQuotaPct: quotaPct,
-          },
-          400,
-        );
-      }
+    const quotaPct = quotaInputs.parsed.quota_pct.provided ? quotaInputs.parsed.quota_pct.value : null;
+    const quotaPctGemini = quotaInputs.parsed.quota_pct_gemini.provided ? quotaInputs.parsed.quota_pct_gemini.value : null;
+    const quotaPct3p = quotaInputs.parsed.quota_pct_3p.provided ? quotaInputs.parsed.quota_pct_3p.value : null;
+    const createOverflow = findQuotaScopeOverflow(existingRows, {
+      quota_pct: quotaPct,
+      quota_pct_gemini: quotaPctGemini,
+      quota_pct_3p: quotaPct3p,
+    });
+    if (createOverflow) {
+      return adminJsonRes(
+        {
+          error: `${createOverflow.label}成员配额总计不能超过 100%（已有成员已分配 ${createOverflow.otherPinnedSum}%，当前最多还可分配 ${createOverflow.availableQuotaPct}%）。`,
+          quotaScope: createOverflow.pool || 'total',
+          pinnedSum: createOverflow.otherPinnedSum,
+          availableQuotaPct: createOverflow.availableQuotaPct,
+          requestedQuotaPct: createOverflow.requested,
+        },
+        400,
+      );
     }
     const emailParsed = await parseMemberEmailInput(body.email);
     const expectedEmailHash = emailParsed.action === 'set' ? emailParsed.hash : null;
@@ -366,8 +408,8 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       });
     }
     stmts.push({
-      sql: `INSERT INTO members (id, name, role, color, token_hash, expected_email_hash, email_hint, email_address, last_account_status, quota_pct, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, usage_since)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      sql: `INSERT INTO members (id, name, role, color, token_hash, expected_email_hash, email_hint, email_address, last_account_status, quota_pct, quota_pct_gemini, quota_pct_3p, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, usage_since)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       params: [
         id,
         name,
@@ -379,6 +421,8 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         emailAddress,
         initAccountStatus,
         quotaPct,
+        quotaPctGemini,
+        quotaPct3p,
         dailyCap,
         weeklyCap,
         cycleCap,
@@ -407,6 +451,8 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
           role,
           color,
           quotaPct,
+          quotaPctGemini,
+          quotaPct3p,
           accountBound: Boolean(expectedEmailHash),
           emailHint,
           emailAddress,
@@ -464,7 +510,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     if (!items || items.length === 0 || items.length > MAX_FAMILY_MEMBERS * 2) {
       return adminJsonRes({ error: '请提供有效的成员配额列表。' }, 400);
     }
-    const existingRows = await db.all('SELECT id, quota_pct, active FROM members');
+    const existingRows = await db.all(`SELECT id, ${MEMBER_QUOTA_COLUMNS_SQL}, active FROM members`);
     const byId = new Map((existingRows || []).map((r) => [r.id, r]));
     const updates = new Map();
     for (const item of items) {
@@ -472,39 +518,43 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       if (!mid || !byId.has(mid)) {
         return adminJsonRes({ error: `未找到成员：${mid || '(empty)'}` }, 404);
       }
-      const parsed = validateQuotaPctInput(item.quotaPct);
-      if (parsed.error) {
-        return adminJsonRes({ error: parsed.error }, 400);
+      const quotaInputs = parseMemberQuotaInputs(item);
+      if (quotaInputs.error) {
+        return adminJsonRes({ error: quotaInputs.error }, 400);
       }
-      updates.set(mid, parsed.provided ? parsed.value : null);
+      const { quota_pct: total, quota_pct_gemini: gemini, quota_pct_3p: thirdParty } = quotaInputs.parsed;
+      const prev = updates.get(mid) || byId.get(mid);
+      // `quotaPct` is always applied (omitted = back to auto, as before); pool overrides only change when sent.
+      updates.set(mid, {
+        quota_pct: total.provided ? total.value : null,
+        quota_pct_gemini: gemini.provided ? gemini.value : prev.quota_pct_gemini ?? null,
+        quota_pct_3p: thirdParty.provided ? thirdParty.value : prev.quota_pct_3p ?? null,
+      });
     }
-    let totalPinned = 0;
-    for (const r of existingRows || []) {
-      if (!r.active) continue;
-      const nextQ = updates.has(r.id) ? updates.get(r.id) : r.quota_pct;
-      if (nextQ !== null && nextQ !== undefined && nextQ !== '') {
-        const n = Number(nextQ);
-        if (Number.isFinite(n) && n >= 0) totalPinned += n;
+    const nextRows = (existingRows || []).map((r) => (updates.has(r.id) ? { ...r, ...updates.get(r.id) } : r));
+    const pinnedSums = {};
+    for (const scope of MEMBER_QUOTA_SCOPES) {
+      const scopePinned = sumPinnedQuota(nextRows, null, scope.pool);
+      pinnedSums[scope.pool || 'total'] = scopePinned;
+      if (scopePinned > 100) {
+        const overBy = roundQuota1(scopePinned - 100);
+        return adminJsonRes(
+          {
+            error: `${scope.label}成员配额总计不能超过 100%（本次调整后总计 ${scopePinned}%，超出 ${overBy}%）。`,
+            quotaScope: scope.pool || 'total',
+            pinnedSum: scopePinned,
+            overBy,
+          },
+          400,
+        );
       }
-    }
-    totalPinned = roundQuota1(totalPinned);
-    if (totalPinned > 100) {
-      const overBy = roundQuota1(totalPinned - 100);
-      return adminJsonRes(
-        {
-          error: `成员配额总计不能超过 100%（本次调整后总计 ${totalPinned}%，超出 ${overBy}%）。`,
-          pinnedSum: totalPinned,
-          overBy,
-        },
-        400,
-      );
     }
     const stmts = Array.from(updates.entries()).map(([mid, q]) => ({
-      sql: 'UPDATE members SET quota_pct = ? WHERE id = ?',
-      params: [q, mid],
+      sql: `UPDATE members SET quota_pct = ?, ${MEMBER_POOL_QUOTA_COLUMNS.gemini} = ?, ${MEMBER_POOL_QUOTA_COLUMNS.thirdParty} = ? WHERE id = ?`,
+      params: [q.quota_pct, q.quota_pct_gemini, q.quota_pct_3p, mid],
     }));
     if (stmts.length) await runBatchedWrites(db, stmts);
-    return adminJsonRes({ ok: true, updated: stmts.length, pinnedSum: totalPinned });
+    return adminJsonRes({ ok: true, updated: stmts.length, pinnedSum: pinnedSums.total, pinnedSums });
   }
 
   const memberMatch = path.match(/^\/api\/admin\/members\/([^/]+)$/);
@@ -525,33 +575,37 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
             : 'member';
       const nextColor =
         body.color !== undefined && /^#[0-9a-fA-F]{6}$/.test(String(body.color)) ? body.color : existing.color;
-      const quotaParsed = validateQuotaPctInput(body.quotaPct);
-      if (quotaParsed.error) {
-        return adminJsonRes({ error: quotaParsed.error }, 400);
+      const quotaInputs = parseMemberQuotaInputs(body);
+      if (quotaInputs.error) {
+        return adminJsonRes({ error: quotaInputs.error }, 400);
       }
-      const nextQuotaPct = quotaParsed.provided ? quotaParsed.value : existing.quota_pct;
+      const nextQuota = {};
+      for (const [column, res] of Object.entries(quotaInputs.parsed)) {
+        nextQuota[column] = res.provided ? res.value : existing[column] ?? null;
+      }
+      const quotaProvided = Object.values(quotaInputs.parsed).some((res) => res.provided);
+      const nextQuotaPct = nextQuota.quota_pct;
       const nextDaily = body.dailyCapUsd === undefined ? existing.daily_cap_usd : body.dailyCapUsd === null ? null : Math.max(0, Number(body.dailyCapUsd));
       const nextWeekly = body.weeklyCapUsd === undefined ? existing.weekly_cap_usd : body.weeklyCapUsd === null ? null : Math.max(0, Number(body.weeklyCapUsd));
       const nextCycle = body.cycleCapUsd === undefined ? existing.cycle_cap_usd : body.cycleCapUsd === null ? null : Math.max(0, Number(body.cycleCapUsd));
       const nextActive = body.active === undefined ? existing.active : body.active ? 1 : 0;
 
-      const quotaOrActivationChanging = quotaParsed.provided || (Boolean(nextActive) && !existing.active);
-      if (quotaOrActivationChanging && nextActive && nextQuotaPct !== null && nextQuotaPct !== undefined) {
-        const allMembers = await db.all('SELECT id, quota_pct, active FROM members');
-        const otherPinnedSum = sumPinnedQuota(allMembers, id);
-        const totalAfter = roundQuota1(otherPinnedSum + Number(nextQuotaPct));
-        if (totalAfter > 100) {
-          const availableQuotaPct = roundQuota1(Math.max(0, 100 - otherPinnedSum));
+      const quotaOrActivationChanging = quotaProvided || (Boolean(nextActive) && !existing.active);
+      if (quotaOrActivationChanging && nextActive) {
+        const allMembers = await db.all(`SELECT id, ${MEMBER_QUOTA_COLUMNS_SQL}, active FROM members`);
+        const overflow = findQuotaScopeOverflow(allMembers, nextQuota, id);
+        if (overflow) {
           const actionMsg =
-            !quotaParsed.provided && !existing.active
-              ? `无法恢复该成员：其已指定配额 ${nextQuotaPct}% 将使总配额达到 ${totalAfter}%（超过 100%），请先将其配额调至 ${availableQuotaPct}% 以内后再恢复。`
-              : `成员配额总计不能超过 100%（其他成员已分配 ${otherPinnedSum}%，当前最多可设为 ${availableQuotaPct}%）。`;
+            !quotaProvided && !existing.active
+              ? `无法恢复该成员：其已指定${overflow.label}配额 ${overflow.requested}% 将使${overflow.label}总配额达到 ${overflow.totalAfter}%（超过 100%），请先将其配额调至 ${overflow.availableQuotaPct}% 以内后再恢复。`
+              : `${overflow.label}成员配额总计不能超过 100%（其他成员已分配 ${overflow.otherPinnedSum}%，当前最多可设为 ${overflow.availableQuotaPct}%）。`;
           return adminJsonRes(
             {
               error: actionMsg,
-              pinnedSum: otherPinnedSum,
-              availableQuotaPct,
-              requestedQuotaPct: Number(nextQuotaPct),
+              quotaScope: overflow.pool || 'total',
+              pinnedSum: overflow.otherPinnedSum,
+              availableQuotaPct: overflow.availableQuotaPct,
+              requestedQuotaPct: overflow.requested,
             },
             400,
           );
@@ -639,7 +693,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         });
       }
       stmts.push({
-        sql: 'UPDATE members SET name = ?, role = ?, color = ?, expected_email_hash = ?, email_hint = ?, email_address = ?, last_account_status = ?, quota_pct = ?, daily_cap_usd = ?, weekly_cap_usd = ?, cycle_cap_usd = ?, active = ?, lock_mode = ?, lock_reason = ?, lock_until = ?, locked_at = ?, usage_since = ? WHERE id = ?',
+        sql: 'UPDATE members SET name = ?, role = ?, color = ?, expected_email_hash = ?, email_hint = ?, email_address = ?, last_account_status = ?, quota_pct = ?, quota_pct_gemini = ?, quota_pct_3p = ?, daily_cap_usd = ?, weekly_cap_usd = ?, cycle_cap_usd = ?, active = ?, lock_mode = ?, lock_reason = ?, lock_until = ?, locked_at = ?, usage_since = ? WHERE id = ?',
         params: [
           nextName,
           nextRole,
@@ -649,6 +703,8 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
           nextEmailAddress,
           nextAccountStatus,
           nextQuotaPct,
+          nextQuota.quota_pct_gemini,
+          nextQuota.quota_pct_3p,
           nextDaily,
           nextWeekly,
           nextCycle,
@@ -703,6 +759,8 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         name: nextName,
         role: nextRole,
         quotaPct: nextQuotaPct,
+        quotaPctGemini: nextQuota.quota_pct_gemini,
+        quotaPct3p: nextQuota.quota_pct_3p,
         accountBound: Boolean(nextExpectedHash),
         emailHint: nextEmailHint,
         emailAddress: nextEmailAddress,

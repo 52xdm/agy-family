@@ -623,6 +623,9 @@ export function resolveFamilyQuotas(membersRaw = [], { pool = null } = {}) {
   const pinned = entries.filter((e) => !e.isAutoQuota);
   const auto = entries.filter((e) => e.isAutoQuota);
   const pinnedSum = pinned.reduce((sum, e) => sum + e.pinnedPct, 0);
+  // Eliminate IEEE-754 addition residue before the <= 100 check so exact 100% splits (e.g. 33.2 + 33.6 + 33.2)
+  // never slip into over-allocation normalization depending on member ordering.
+  const cleanPinnedSum = Math.round(pinnedSum * 1e6) / 1e6;
 
   if (pinned.length === 0) {
     const equalShare = 100 / entries.length;
@@ -632,9 +635,8 @@ export function resolveFamilyQuotas(membersRaw = [], { pool = null } = {}) {
     return result;
   }
 
-  if (pinnedSum <= 100) {
-    // Eliminate binary float subtraction residue (e.g. 100 - 99.9 -> 0.1) so auto members split the true remainder.
-    const remaining = Math.max(0, Math.round((100 - pinnedSum) * 1e6) / 1e6);
+  if (cleanPinnedSum <= 100) {
+    const remaining = Math.max(0, Math.round((100 - cleanPinnedSum) * 1e6) / 1e6);
     const autoShare = auto.length > 0 ? remaining / auto.length : 0;
     for (const e of entries) {
       result.set(e.id, {

@@ -5942,6 +5942,31 @@ test('resolveFamilyQuotas (#21): splits exact remainder to 100%, returns 0% when
   const qCtrl = resolveFamilyQuotas([0, null, null].map((quota_pct, i) => ({ id: `m${i}`, quota_pct })));
   assert.deepEqual([...qCtrl.values()].map((x) => x.quotaPct), [0, 50, 50]);
 
+  // 5b. IEEE-754 addition order invariance: 33.2 + 33.6 + 33.2 = 100.00000000000001 must stay in <= 100 branch
+  //     and yield identical shares regardless of input order, while genuine over-allocation (100.1) still normalizes.
+  const exact100Members = [
+    { id: 'A', quota_pct: 33.2 },
+    { id: 'B', quota_pct: 33.6 },
+    { id: 'C', quota_pct: 33.2 },
+    { id: 'D', quota_pct: null },
+  ];
+  for (const seq of ['ABCD', 'ACBD', 'BACD', 'DCBA']) {
+    const ordered = [...seq].map((id) => exact100Members.find((m) => m.id === id));
+    const resolved = resolveFamilyQuotas(ordered);
+    assert.deepEqual(
+      ['A', 'B', 'C', 'D'].map((id) => resolved.get(id).quotaPct),
+      [33.2, 33.6, 33.2, 0],
+      `order ${seq} must not slip into >100% normalization`,
+    );
+  }
+  const genuineOver = resolveFamilyQuotas([
+    { id: 'A', quota_pct: 33.2 },
+    { id: 'B', quota_pct: 33.6 },
+    { id: 'C', quota_pct: 33.3 },
+    { id: 'D', quota_pct: null },
+  ]);
+  assert.ok(genuineOver.get('D').quotaPct > 0, 'genuine >100% pinned sum still normalizes with auto share');
+
   // 6. Display rounding keeps clean 1-decimal for >= 0.1% without collapsing tiny positive shares (0.02%) to 0
   assert.equal(roundQuotaDisplayPct(100 / 6), 16.7);
   assert.equal(roundQuotaDisplayPct(100 / 3), 33.3);

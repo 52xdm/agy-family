@@ -236,6 +236,14 @@ export function normalizeOverQuotaAction(raw) {
   return 'notify';
 }
 
+const QUOTA_POOL_KEYS = ['gemini', 'thirdParty'];
+
+/** Subscription weekly pools the family marked unlimited (usage still shown, never over / alerted / auto-locked). */
+export function normalizeUnlimitedQuotaPools(raw) {
+  if (!Array.isArray(raw)) return [];
+  return QUOTA_POOL_KEYS.filter((pool) => raw.includes(pool));
+}
+
 export function normalizeMemberLockMode(raw) {
   const s = String(raw || '').trim().toLowerCase();
   if (s === 'locked' || s === 'unlocked' || s === 'auto') return s;
@@ -390,8 +398,13 @@ export function evaluateMemberLockState({
       const gProvisional = Boolean(gPool?.provisional);
       const cProvisional = Boolean(tpPool?.provisional);
       // Pools may carry their own share (`quota_pct_gemini` / `quota_pct_3p`); older payloads fall back to the member share.
+      // An unlimited pool is never a reason to lock, so it never counts as a 0% share either.
       const poolIsZero = (pool) =>
-        pool?.quotaPct !== null && pool?.quotaPct !== undefined ? Number(pool.quotaPct) === 0 : isZeroQuota;
+        pool?.unlimited
+          ? false
+          : pool?.quotaPct !== null && pool?.quotaPct !== undefined
+            ? Number(pool.quotaPct) === 0
+            : isZeroQuota;
       const gZero = poolIsZero(gPool);
       const cZero = poolIsZero(tpPool);
       const gSubstantial = gOver && gProvisional && isSubstantialProvisionalPoolUsage(gPool, { isZeroQuota: gZero });

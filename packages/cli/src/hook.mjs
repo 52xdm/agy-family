@@ -834,14 +834,16 @@ function formatStatusText(board, cfg) {
       : m.lock?.deferred
         ? (lockPending.length ? ` · ⏳暂缓锁(待${lockPending.join('、')}同步)` : ' · ⏳暂缓自动锁')
         : '';
-    const isZeroQ = m.quotaPct === 0 && !m.isAutoQuota;
+    const hasUnlimitedPool = Boolean(m.subscriptionUsage?.gemini?.unlimited || m.subscriptionUsage?.thirdParty?.unlimited);
+    const isZeroQ = m.quotaPct === 0 && !m.isAutoQuota && !hasUnlimitedPool;
     const statusStr =
       (qStatus === 'over' ? '🔴 超份额' : qStatus === 'warn' ? '🟡 偏高' : m.online ? '🟢 在线' : isZeroQ && !m.lastSeenAt ? '⚪ 0%未接入' : '⚪ 离线') + lockBadge + acctBadge;
     // Per-pool shares (subscription mode) only show up when the admin actually split them.
-    const gShare = m.subscriptionUsage?.gemini?.quotaPct;
-    const cShare = m.subscriptionUsage?.thirdParty?.quotaPct;
+    const poolShare = (p) => (p?.unlimited ? '∞' : p?.quotaPct != null ? `${numSafe(p.quotaPct)}%` : null);
+    const gShare = poolShare(m.subscriptionUsage?.gemini);
+    const cShare = poolShare(m.subscriptionUsage?.thirdParty);
     const shareStr = gShare != null && cShare != null && gShare !== cShare
-      ? `份额 G ${numSafe(gShare)}% · C ${numSafe(cShare)}%`
+      ? `份额 G ${gShare} · C ${cShare}`
       : `份额 ${qPct}%`;
     const progress = qStatus === 'pending'
       ? `待核对（分配 ${qPct}%）`

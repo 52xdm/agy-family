@@ -678,6 +678,9 @@ function syncRulesControlsUi() {
     syncRulesControlsUi();
     markRulesDirty();
   });
+  ['setUnlimitedGemini', 'setUnlimitedClaude'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('change', markRulesDirty);
+  });
 
   ['setBoardTitle', 'setSyncInterval', 'setWarnPct', 'setOfflineHrs', 'setTimezone', 'setViewKey', 'setMinClientVer'].forEach((id) => {
     const el = document.getElementById(id);
@@ -1403,6 +1406,10 @@ document.getElementById('saveSettingsBtn').addEventListener('click', async () =>
           boardAccessMode: document.getElementById('setAccessMode')?.value === 'cli-only' ? 'cli-only' : 'public',
           maskPublicEmail: Boolean(document.getElementById('setMaskEmail')?.checked),
           maskPublicIp: Boolean(document.getElementById('setMaskIp')?.checked),
+          unlimitedQuotaPools: [
+            ...(document.getElementById('setUnlimitedGemini')?.checked ? ['gemini'] : []),
+            ...(document.getElementById('setUnlimitedClaude')?.checked ? ['thirdParty'] : []),
+          ],
           defaultDailyCapUsd: 0,
           defaultWeeklyCapUsd: 0,
           defaultCycleCapUsd: 0,

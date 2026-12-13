@@ -6072,3 +6072,112 @@ test('subscription per-pool member shares: overrides inherit quota_pct, validate
   assert.equal(kidBoardRow.quotaPct, 10);
   assert.equal(kidBoardRow.isAutoQuota, false);
 });
+
+test('unlimited subscription pools: usage stays visible but never over / alerted / auto-locked, including 0%-share members', async (t) => {
+  const { normalizeUnlimitedQuotaPools } = await import('../packages/server-core/src/stats.mjs');
+  assert.deepEqual(normalizeUnlimitedQuotaPools(['x', 'thirdParty', 'thirdParty']), ['thirdParty']);
+  assert.deepEqual(normalizeUnlimitedQuotaPools('thirdParty'), []);
+
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  const clock = Date.UTC(2026, 11, 14, 12, 0, 0);
+  const weeklyResetAt = clock + 5 * 24 * 3_600_000;
+  const curHour = Math.floor(clock / 3_600_000) * 3_600_000;
+  const app = createApp({ db, adminKey: 'adm-unl-secret', publicBaseUrl: 'https://unl.example.com', nowFn: () => clock });
+  const req = (path, { method = 'GET', body, token } = {}) =>
+    app(
+      new Request(`https://unl.example.com${path}`, {
+        method,
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : { 'X-Admin-Key': 'adm-unl-secret' }),
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+    );
+  const create = async (body) => (await req('/api/admin/members', { method: 'POST', body })).json();
+  const mgr = await create({ name: 'Mgr', role: 'manager', quotaPct: 50 });
+  const kid = await create({ name: 'Kid', quotaPct: 50 });
+  const zero = await create({ name: 'Zero', quotaPct: 0 });
+  assert.equal((await req('/api/admin/settings', { method: 'PATCH', body: { overQuotaAction: 'auto-lock' } })).status, 200);
+
+  const sync = async (member, deviceId, buckets, subscriptionQuota) => {
+    const res = await req('/api/sync', {
+      method: 'POST',
+      token: member.token,
+      body: {
+        usageThroughAt: clock,
+        syncedAt: clock,
+        lookbackDays: 31,
+        odometer: { dbFiles: 1, allTimeSteps: 30, allTimeTokens: 20_000_000 },
+        deviceId,
+        buckets: buckets.map(([model, inputTokens, steps]) => ({ hourMs: curHour, source: 'desktop', model, inputTokens, outputTokens: 0, cacheReadTokens: 0, steps })),
+        ...(subscriptionQuota ? { subscriptionQuota } : {}),
+      },
+    });
+    assert.equal(res.status, 200);
+  };
+  // Claude pool 72% consumed: Kid 10M of 12M tokens -> 60% of pool vs 50% share (120%), Zero 12% on a 0% share.
+  await sync(kid, 'dev_kid', [['Gemini 4 Neon', 1_000_000, 5], ['Claude Opus 5.5', 10_000_000, 20]]);
+  await sync(zero, 'dev_zero', [['Claude Opus 5.5', 2_000_000, 10]]);
+  await sync(mgr, 'dev_mgr', [['Gemini 4 Neon', 1_000_000, 5]], {
+    planTier: 'Google AI Ultra',
+    observedAt: clock,
+    buckets: {
+      'gemini-weekly': { remainingFraction: 0.964, resetTime: new Date(weeklyResetAt).toISOString() },
+      '3p-weekly': { remainingFraction: 0.28, resetTime: new Date(weeklyResetAt).toISOString() },
+    },
+  });
+  const rows = async () => {
+    const board = await (await req('/api/board?period=7d')).json();
+    return { board, kidRow: board.members.find((m) => m.id === kid.member.id), zeroRow: board.members.find((m) => m.id === zero.member.id) };
+  };
+
+  // Baseline: Claude over locks Kid's Claude pool only, and fully locks the 0%-share member.
+  let { board, kidRow, zeroRow } = await rows();
+  assert.equal(kidRow.subscriptionUsage.thirdParty.status, 'over');
+  assert.equal(kidRow.subscriptionUsage.thirdParty.quotaUsedPct, 120);
+  assert.equal(kidRow.lock.locked, true);
+  assert.deepEqual(kidRow.lock.lockedPools, ['thirdParty']);
+  assert.equal(zeroRow.quotaStatus, 'over');
+  assert.equal(zeroRow.lock.locked, true);
+  assert.equal(board.summary.overQuotaCount, 2);
+
+  // Settings validation: arrays only, normalized to known pools.
+  assert.equal((await req('/api/admin/settings', { method: 'PATCH', body: { unlimitedQuotaPools: 'thirdParty' } })).status, 400);
+  const saved = await (await req('/api/admin/settings', { method: 'PATCH', body: { unlimitedQuotaPools: ['x', 'thirdParty', 'thirdParty'] } })).json();
+  assert.deepEqual(saved.settings.unlimitedQuotaPools, ['thirdParty']);
+
+  // Claude unlimited: usage still reported, but no over / lock for anyone; Gemini keeps being judged.
+  ({ board, kidRow, zeroRow } = await rows());
+  assert.equal(kidRow.subscriptionUsage.thirdParty.unlimited, true);
+  assert.equal(kidRow.subscriptionUsage.thirdParty.memberPoolPct, 60);
+  assert.equal(kidRow.subscriptionUsage.thirdParty.status, 'ok');
+  assert.equal(kidRow.subscriptionUsage.thirdParty.quotaUsedPct, null);
+  assert.equal(kidRow.subscriptionUsage.gemini.unlimited, false);
+  assert.equal(kidRow.limitingQuotaPool, 'gemini');
+  assert.equal(kidRow.quotaStatus, 'ok');
+  assert.equal(kidRow.lock.locked, false);
+  assert.equal(zeroRow.subscriptionUsage.thirdParty.memberPoolPct, 12);
+  assert.equal(zeroRow.quotaStatus, 'ok');
+  assert.equal(zeroRow.lock.locked, false);
+  assert.equal(board.summary.overQuotaCount, 0);
+
+  // Both pools unlimited: members are simply ok with no limiting pool.
+  await req('/api/admin/settings', { method: 'PATCH', body: { unlimitedQuotaPools: ['gemini', 'thirdParty'] } });
+  ({ kidRow } = await rows());
+  assert.equal(kidRow.quotaStatus, 'ok');
+  assert.equal(kidRow.quotaUsedPct, 0);
+  assert.equal(kidRow.limitingQuotaPool, null);
+  assert.equal(kidRow.lock.locked, false);
+
+  // Turning it off restores the original judgement.
+  await req('/api/admin/settings', { method: 'PATCH', body: { unlimitedQuotaPools: [] } });
+  ({ kidRow } = await rows());
+  assert.equal(kidRow.subscriptionUsage.thirdParty.status, 'over');
+  assert.deepEqual(kidRow.lock.lockedPools, ['thirdParty']);
+
+  const html = renderDashboardHtml();
+  assert.match(html, /id="setUnlimitedClaude"/);
+  assert.match(html, /unlimitedQuotaPools/);
+});

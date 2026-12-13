@@ -380,6 +380,19 @@ async function loadMemberDetail(memberId, opts) {
         '</div>';
       }
       const usedPool = Number(poolObj.memberPoolPct) || 0;
+      if (poolObj.unlimited) {
+        const ucd = fmtResetCountdown(poolObj.resetInMs);
+        return '<div class="detail-pool-card">' +
+          '<div class="detail-pool-head">' +
+            '<span class="detail-pool-title-grp"><span class="detail-pool-title">' + esc(lbl) + '</span><span class="ntag ntag-gray">' + esc(t('unlimitedTag')) + '</span></span>' +
+            '<span class="detail-pool-val mono"><span class="detail-pool-est">' + esc(lang === 'zh' ? '估算' : 'Est.') + '</span><strong class="meter-pct ok">' + usedPool + '%</strong><span class="detail-pool-cap">/ ∞</span></span>' +
+          '</div>' +
+          '<div class="meter-track"><div class="meter-fill ok" style="width:' + Math.min(100, usedPool) + '%"></div></div>' +
+          '<div class="detail-pool-meta mono"><span>' + esc(lang === 'zh' ? '不限量 · 本轮已用总池 ' + usedPool + '%' : 'Unlimited · used ' + usedPool + '% of pool') + '</span>' +
+            (ucd ? '<span class="detail-pool-reset">' + esc(lang === 'zh' ? ucd + ' 后重置' : 'resets ' + ucd) + '</span>' : '') +
+          '</div>' +
+        '</div>';
+      }
       const relPct = Number(poolObj.quotaUsedPct) || 0;
       // Each weekly pool may carry its own share (per-pool overrides); older servers only send the member share.
       const poolQuotaPct = poolObj.quotaPct ?? quotaPct;
@@ -903,9 +916,11 @@ function renderMemberRows(d) {
     const rel = Number(poolObj.quotaUsedPct) || 0;
     const pSt = poolObj.status || 'ok';
     const valCls = val <= 0 ? 'zero' : pSt;
-    const fillW = val <= 0 ? 0 : Math.min(100, rel);
+    const fillW = val <= 0 ? 0 : Math.min(100, poolObj.unlimited ? val : rel);
     let valTag = '';
-    if (pSt === 'over') {
+    if (poolObj.unlimited) {
+      valTag = '<span class="meter-val-tag">' + esc(t('unlimitedTag')) + '</span>';
+    } else if (pSt === 'over') {
       valTag = '<span class="meter-val-tag over">' + esc(lang === 'zh' ? '超额' : 'over') + '</span>';
     } else if (rel >= 100) {
       valTag = '<span class="meter-val-tag warn">' + esc(lang === 'zh' ? '已满额' : 'full') + '</span>';
@@ -941,7 +956,9 @@ function renderMemberRows(d) {
     const su = isSubMode ? (m.subscriptionUsage || null) : null;
     const gPool = su?.gemini?.available ? su.gemini : null;
     const tpPool = su?.thirdParty?.available ? su.thirdParty : null;
-    const hasDualPools = Boolean(isSubMode && qStatus !== 'pending' && !(isZeroQuota && qStatus !== 'over') && (gPool || tpPool));
+    // An unlimited pool always gets its own bar, even for 0%-share members, so its usage stays visible.
+    const hasUnlimitedPool = Boolean(gPool?.unlimited || tpPool?.unlimited);
+    const hasDualPools = Boolean(isSubMode && qStatus !== 'pending' && (hasUnlimitedPool || !(isZeroQuota && qStatus !== 'over')) && (gPool || tpPool));
     const overTagLabel = isZeroQuota
       ? t('over')
       : (isSubMode || isPoolMode) && overMultiple >= 1.5
@@ -1046,7 +1063,12 @@ function renderMemberRows(d) {
       meterRight = '<span class="meter-cap mono">' + (lang === 'zh' ? '限额 ' : 'Limit ') + esc(splitPoolShareText(m) || qPct + '%') + esc(quotaSuffix) + '</span>';
       const su = m.subscriptionUsage || null;
       const tipLines = [];
-      if (su?.gemini?.available) {
+      const pushUnlimitedTip = (name, p) => tipLines.push(
+        (lang === 'zh' ? name + ' 周池：已用总池 ' + (Number(p.memberPoolPct) || 0) + '%（不限量）' : name + ' wk: ' + (Number(p.memberPoolPct) || 0) + '% (unlimited)'),
+      );
+      if (su?.gemini?.available && su.gemini.unlimited) {
+        pushUnlimitedTip('Gemini', su.gemini);
+      } else if (su?.gemini?.available) {
         const gPool = Number(su.gemini.memberPoolPct) || 0;
         const gLim = su.gemini.quotaPct ?? qPct;
         const gOver = Math.round(Math.max(0, gPool - gLim) * 10) / 10;
@@ -1059,7 +1081,9 @@ function renderMemberRows(d) {
               : ' (' + (lang === 'zh' ? '达个人限额 ' : '') + (su.gemini.quotaUsedPct || 0) + '%)'),
         );
       }
-      if (su?.thirdParty?.available) {
+      if (su?.thirdParty?.available && su.thirdParty.unlimited) {
+        pushUnlimitedTip('Claude', su.thirdParty);
+      } else if (su?.thirdParty?.available) {
         const tpPool = Number(su.thirdParty.memberPoolPct) || 0;
         const tpLim = su.thirdParty.quotaPct ?? qPct;
         const tpOver = Math.round(Math.max(0, tpPool - tpLim) * 10) / 10;
@@ -1196,7 +1220,7 @@ function renderMemberRows(d) {
       : '';
 
     const meterBoxInner = hasDualPools
-      ? '<div class="meter-pool-head"><span>' + esc(lang === 'zh' ? '周池' : 'Weekly') + '</span><span class="mono">' + esc((lang === 'zh' ? '限额 ' : 'Limit ') + qPct + '%' + quotaSuffix) + '</span></div>' +
+      ? '<div class="meter-pool-head"><span>' + esc(lang === 'zh' ? '周池' : 'Weekly') + '</span><span class="mono">' + esc((lang === 'zh' ? '限额 ' : 'Limit ') + (splitPoolShareText(m) || qPct + '%') + quotaSuffix) + '</span></div>' +
         '<div class="meter-pools">' + renderSubPoolBar('Gemini', gPool) + renderSubPoolBar('Claude', tpPool) + '</div>'
       : '<div class="meter-top">' + meterLeft + meterRight + '</div>' +
         (qStatus === 'pending' ? '' : '<div class="meter-track"><div class="meter-fill ' + esc(qStatus) + '" style="width:' + barW + '%"></div></div>');
@@ -1267,7 +1291,8 @@ function buildQuotaTipHtml(memberId) {
   const su = isSubMode ? (m.subscriptionUsage || null) : null;
   const gPool = su?.gemini?.available ? su.gemini : null;
   const tpPool = su?.thirdParty?.available ? su.thirdParty : null;
-  const hasDualPools = Boolean(isSubMode && m.quotaStatus !== 'pending' && !isZeroQuota && (gPool || tpPool));
+  const hasUnlimitedPool = Boolean(gPool?.unlimited || tpPool?.unlimited);
+  const hasDualPools = Boolean(isSubMode && m.quotaStatus !== 'pending' && (hasUnlimitedPool || !isZeroQuota) && (gPool || tpPool));
 
   const titleTxt = isSubMode
     ? (lang === 'zh' ? '周池额度明细' : 'Weekly Quota Details')
@@ -1285,10 +1310,13 @@ function buildQuotaTipHtml(memberId) {
     const overDiff = Math.round(Math.max(0, val - poolLim) * 10) / 10;
     const st = isPend ? 'zero' : (poolObj.status || 'ok');
     const valCls = isPend || val <= 0 ? 'zero' : st;
-    const fillW = isPend || val <= 0 ? 0 : Math.min(100, rel);
+    const fillW = isPend || val <= 0 ? 0 : Math.min(100, poolObj.unlimited ? val : rel);
     let relCls = val > 0 ? st : '';
     let relTxt = '';
-    if (isPend) {
+    if (poolObj.unlimited) {
+      relCls = '';
+      relTxt = t('unlimitedTag');
+    } else if (isPend) {
       relTxt = lang === 'zh' ? '待同步' : 'Pending';
     } else if (st === 'over') {
       relTxt = lang === 'zh' ? '超额 +' + overDiff + '% · 个人 ' + rel + '%' : 'Over +' + overDiff + '% (' + rel + '%)';
@@ -1308,7 +1336,7 @@ function buildQuotaTipHtml(memberId) {
         '<span class="qtip-pool-name">' + esc(name) + '</span>' +
         '<span class="qtip-pool-nums mono">' +
           '<span class="qtip-pool-val ' + esc(valCls) + '">' + (isPend ? '—' : val + '%') + '</span>' +
-          '<span class="qtip-pool-lim">/ ' + poolLim + '%</span>' +
+          '<span class="qtip-pool-lim">/ ' + (poolObj.unlimited ? '∞' : poolLim + '%') + '</span>' +
           '<span class="qtip-pool-rel ' + esc(relCls) + '">' + esc(relTxt) + '</span>' +
         '</span>' +
       '</div>' +
@@ -1317,7 +1345,7 @@ function buildQuotaTipHtml(memberId) {
   };
 
   let bodyHtml = '';
-  if (isZeroQuota) {
+  if (isZeroQuota && !hasUnlimitedPool) {
     bodyHtml = '<div class="qtip-summary">' + esc(
       m.quotaStatus === 'over'
         ? (lang === 'zh'

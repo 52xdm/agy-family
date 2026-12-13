@@ -67,6 +67,8 @@ const I18N = {
     recommendedTag: '推荐',
     overQuotaActionHint: '仅作用于家庭组绑定账号（切个人号自动放行、主号/管理员默认豁免）；双池订阅模式下单池超额（如 Claude 或 Gemini）仅暂停该池模型，切回仍有额度的池子可继续使用；当成员已产生可观真实上报消耗且估算超额时，即使其他成员离线也会自动锁定（待离线成员同步后若未超额将自动解除），低消耗估算则暂缓并在看板标注等待对象；绕过本地拦截继续消耗将触发 lock.bypassed 高危告警。',
     maskEmailLbl: '页面邮箱脱敏', maskIpLbl: '页面 IP 脱敏',
+    unlimitedPoolsLbl: '不限量周池（仅订阅模式）', unlimitedGeminiLbl: 'Gemini 周池不限量', unlimitedClaudeLbl: 'Claude / 第三方周池不限量',
+    unlimitedPoolDesc: '照常统计用量，但不判超额、不提醒、不自动锁（独立费用上限仍生效）', unlimitedTag: '不限量',
     warnPct: '份额预警比例 (%)', offlineHrs: '离线判定 (h)',
     syncIntervalLbl: '组员同步间隔',
     syncIntervalHintLbl: '同步说明',
@@ -136,6 +138,8 @@ const I18N = {
     recommendedTag: 'Recommended',
     overQuotaActionHint: 'Applies only to bound family accounts (personal accounts pass through; manager is exempt from auto-lock). In dual-pool subscription mode, exceeding one pool (e.g. Claude or Gemini) pauses only that pool so members can switch to the remaining pool. Auto-lock activates on confirmed or substantial reported over-quota even while peers are offline (auto-releasing if peers later sync and dilute share below 100%), while low-usage provisional estimates are held and clearly labeled on the board. Bypassing local enforcement raises a lock.bypassed alert.',
     maskEmailLbl: 'Mask emails on board', maskIpLbl: 'Mask IP addresses on board',
+    unlimitedPoolsLbl: 'Unlimited weekly pools (subscription mode)', unlimitedGeminiLbl: 'Gemini weekly pool unlimited', unlimitedClaudeLbl: 'Claude / 3rd-party weekly pool unlimited',
+    unlimitedPoolDesc: 'Usage is still tracked, but never flagged over, alerted or auto-locked (explicit USD caps still apply)', unlimitedTag: 'Unlimited',
     warnPct: 'Share warn %', offlineHrs: 'Offline hours',
     syncIntervalLbl: 'Sync interval',
     syncIntervalHintLbl: 'Sync interval',
@@ -413,10 +417,14 @@ function updateAdminHeaderTitle() {
 }
 
 // Subscription mode: "G x% · C y%" when a member's two weekly pools have different shares, else ''.
+// Unlimited pools (family setting) read "∞" instead of a share.
 function splitPoolShareText(m) {
-  const g = m?.subscriptionUsage?.gemini?.quotaPct;
-  const c = m?.subscriptionUsage?.thirdParty?.quotaPct;
-  return g != null && c != null && g !== c ? 'G ' + g + '% · C ' + c + '%' : '';
+  const gp = m?.subscriptionUsage?.gemini;
+  const cp = m?.subscriptionUsage?.thirdParty;
+  const g = gp?.unlimited ? '∞' : gp?.quotaPct;
+  const c = cp?.unlimited ? '∞' : cp?.quotaPct;
+  if (g == null || c == null || g === c) return '';
+  return 'G ' + g + (g === '∞' ? '' : '%') + ' · C ' + c + (c === '∞' ? '' : '%');
 }
 
 function fmtResetCountdown(ms) {

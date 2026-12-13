@@ -876,36 +876,77 @@ export async function maybeAlertMemberQuotaThresholds({
   const requireFullSync = isSubQuotaMode && settings.overQuotaAction === 'auto-lock' && settings.autoLockRequireFullSync === true;
   const alerts = [];
   for (const tm of targetMembers || []) {
-    if (!tm || (tm.quotaStatus !== 'over' && tm.quotaStatus !== 'warn')) continue;
-    const isOver = tm.quotaStatus === 'over';
-    // One pool can already be locked while the other is provisional. Neither the aggregate
-    // provisional flag nor the most depleted pool is sufficient to describe both decisions.
-    if (requireFullSync && isOver && tm.subscriptionUsage && (tm.lock?.deferred || tm.lock?.source === 'auto-quota')) {
+    if (!tm) continue;
+    // In subscription mode with per-pool snapshots, evaluate Gemini and Claude independently so
+    // coverage lag or a deferred provisional overage on one pool never swallows a confirmed lock
+    // or over/warn alert on the other pool, and messages never mix stats across pools.
+    if (isSubQuotaMode && tm.subscriptionUsage && (tm.subscriptionUsage.gemini?.available || tm.subscriptionUsage.thirdParty?.available)) {
+      const lockLockedPools = Array.isArray(tm.lock?.lockedPools) && tm.lock.lockedPools.length ? tm.lock.lockedPools : null;
+      const isFullConfirmedAutoLock = Boolean(
+        tm.lock?.locked && tm.lock.source === 'auto-quota' && !lockLockedPools && !tm.lock.provisional,
+      );
       for (const pool of [tm.subscriptionUsage.gemini, tm.subscriptionUsage.thirdParty]) {
-        if (!pool?.available || pool.status !== 'over') continue;
-        // A confirmed full lock (e.g. 0% share) leaves no usable pool to defer.
-        if (pool.provisional && tm.lock.locked && !tm.lock.lockedPools?.length) continue;
-        // Keep the message and generic webhook fields scoped to the same pool.
+        if (!pool?.available || pool.unlimited) continue;
+        if (pool.status !== 'over' && pool.status !== 'warn') continue;
+        const poolIsOver = pool.status === 'over';
+        const isPoolAutoLocked = Boolean(
+          poolIsOver &&
+            tm.lock?.locked &&
+            tm.lock.source === 'auto-quota' &&
+            (!lockLockedPools || lockLockedPools.includes(pool.poolKey)),
+        );
+        if (pool.provisional) {
+          if (requireFullSync) {
+            if (!poolIsOver || !(tm.lock?.deferred || tm.lock?.source === 'auto-quota')) continue;
+            // A confirmed full lock (e.g. 0% share) leaves no usable pool to defer.
+            if (isFullConfirmedAutoLock) continue;
+            alerts.push({
+              ...tm,
+              quotaStatus: pool.status,
+              alertPool: pool.poolKey,
+              ...(pool.quotaPct !== undefined ? { quotaPct: pool.quotaPct } : {}),
+              poolUsedPct: pool.memberPoolPct,
+              quotaUsedPct: pool.quotaUsedPct,
+              quotaProvisional: true,
+              alertDeferred: true,
+              alertPoolAutoLocked: false,
+            });
+          } else if (isPoolAutoLocked) {
+            alerts.push({
+              ...tm,
+              quotaStatus: pool.status,
+              alertPool: pool.poolKey,
+              ...(pool.quotaPct !== undefined ? { quotaPct: pool.quotaPct } : {}),
+              poolUsedPct: pool.memberPoolPct,
+              quotaUsedPct: pool.quotaUsedPct,
+              quotaProvisional: true,
+              alertDeferred: false,
+              alertPoolAutoLocked: true,
+            });
+          }
+          continue;
+        }
         alerts.push({
           ...tm,
+          quotaStatus: pool.status,
           alertPool: pool.poolKey,
           ...(pool.quotaPct !== undefined ? { quotaPct: pool.quotaPct } : {}),
           poolUsedPct: pool.memberPoolPct,
           quotaUsedPct: pool.quotaUsedPct,
-          quotaProvisional: pool.provisional,
+          quotaProvisional: false,
+          alertDeferred: false,
+          alertPoolAutoLocked: isPoolAutoLocked,
         });
       }
       continue;
     }
-    const isProvisionalAutoLock = Boolean(
-      isOver &&
-      tm.lock?.locked &&
-      tm.lock.source === 'auto-quota' &&
-      tm.lock.provisional,
-    );
+
+    if (tm.quotaStatus !== 'over' && tm.quotaStatus !== 'warn') continue;
+    const isOver = tm.quotaStatus === 'over';
+    const isAutoQuotaLock = Boolean(isOver && tm.lock?.locked && tm.lock.source === 'auto-quota');
     // Hold back subscription over-quota/warn push alerts until active members' devices catch up,
-    // unless substantial provisional usage actually activated auto-lock (manager should be notified).
-    if (isSubQuotaMode && tm.quotaProvisional && !isProvisionalAutoLock) continue;
+    // unless auto-lock actually activated (manager should be notified).
+    if (isSubQuotaMode && tm.quotaProvisional && !isAutoQuotaLock) continue;
     if (!(isSubQuotaMode || Number(settings.poolTotalCredits) > 0 || !tm.isAutoQuota)) continue;
     alerts.push(tm);
   }
@@ -913,7 +954,7 @@ export async function maybeAlertMemberQuotaThresholds({
   for (const tm of alerts) {
     const pool = tm.alertPool ? tm.subscriptionUsage[tm.alertPool] : null;
     const isOver = tm.quotaStatus === 'over';
-    const deferred = pool?.provisional;
+    const deferred = Boolean(tm.alertDeferred);
     const isZeroQuota = Number(tm.quotaPct) === 0;
     let modeLabel = isZeroQuota
       ? `未分配 Antigravity 份额（0%），但今日已产生组内占比 ${tm.sharePct}%`
@@ -943,20 +984,26 @@ export async function maybeAlertMemberQuotaThresholds({
       }
     }
     const lockedPools = Array.isArray(tm.lock?.lockedPools) && tm.lock.lockedPools.length === 1 ? tm.lock.lockedPools[0] : null;
-    const provPendingList = Array.isArray(tm.lock?.pendingMembers) ? tm.lock.pendingMembers.filter(Boolean).slice(0, 3) : [];
-    const provRecheckNote = tm.lock?.provisional
+    const alertLockActive = pool
+      ? Boolean(tm.alertPoolAutoLocked)
+      : Boolean(!deferred && isOver && tm.lock?.locked && tm.lock.source === 'auto-quota');
+    const provPendingList = Array.isArray(pool?.pendingMembers) && pool.pendingMembers.length
+      ? pool.pendingMembers.filter(Boolean).slice(0, 3)
+      : Array.isArray(tm.lock?.pendingMembers)
+        ? tm.lock.pendingMembers.filter(Boolean).slice(0, 3)
+        : [];
+    const provRecheckNote = (pool ? Boolean(pool.provisional) : Boolean(tm.lock?.provisional))
       ? (provPendingList.length
           ? `；当前按大量已上报消耗触发，待 ${provPendingList.join('、')} 同步后自动复核`
           : '；当前按大量已上报消耗触发，待其他成员同步后自动复核')
       : '';
-    const autoLockedSuffix =
-      !deferred && isOver && tm.lock?.locked && tm.lock.source === 'auto-quota'
-        ? lockedPools === 'thirdParty'
-          ? `（已自动在客户端暂停该成员的 Claude 模型，切回 Gemini 仍可继续使用，额度重置后自动恢复${provRecheckNote}）`
-          : lockedPools === 'gemini'
-            ? `（已自动在客户端暂停该成员的 Gemini 模型，切回 Claude 仍可继续使用，额度重置后自动恢复${provRecheckNote}）`
-            : `（已自动在客户端锁定该成员，额度重置后自动恢复${provRecheckNote}）`
-        : '';
+    const autoLockedSuffix = alertLockActive
+      ? lockedPools === 'thirdParty'
+        ? `（已自动在客户端暂停该成员的 Claude 模型，切回 Gemini 仍可继续使用，额度重置后自动恢复${provRecheckNote}）`
+        : lockedPools === 'gemini'
+          ? `（已自动在客户端暂停该成员的 Gemini 模型，切回 Claude 仍可继续使用，额度重置后自动恢复${provRecheckNote}）`
+          : `（已自动在客户端锁定该成员，额度重置后自动恢复${provRecheckNote}）`
+      : '';
     await sendDedupedAlert({
       db,
       alertKey,

@@ -7,6 +7,7 @@ import {
   HttpError,
   htmlRes,
   isHttpsRequest,
+  isSameOriginOnlyPath,
   jsonRes,
   resolveEffectiveMinClientVersion,
   safeDecodeURIComponent,
@@ -71,13 +72,22 @@ export function createApp({
     };
 
     if (request.method === 'OPTIONS') {
-      if (path.startsWith('/api/admin/') || path.startsWith('/api/auth/')) {
-        return withTransportHeaders(new Response(null, { status: 204 }));
-      }
-      return withTransportHeaders(jsonRes({ ok: true }, 204));
+      return withTransportHeaders(jsonRes(null, 204, {}, { allowCors: !isSameOriginOnlyPath(path) }));
     }
 
-    await initIfNeeded();
+    try {
+      await initIfNeeded();
+    } catch (err) {
+      console.error('[agy-family] init failed', err);
+      return withTransportHeaders(
+        jsonRes(
+          { error: '数据库初始化失败，请稍后重试' },
+          503,
+          { 'Retry-After': '5' },
+          { allowCors: !isSameOriginOnlyPath(path) },
+        ),
+      );
+    }
     const now = nowFn();
 
     const handleRequest = async () => {
@@ -241,9 +251,10 @@ export function createApp({
       return withTransportHeaders(await handleRequest());
     } catch (err) {
       if (err instanceof HttpError) {
-        const allowCors = !path.startsWith('/api/admin/') && !path.startsWith('/api/auth/');
+        const allowCors = !isSameOriginOnlyPath(path);
         return withTransportHeaders(jsonRes({ error: err.message }, err.status, {}, { allowCors }));
       }
+      console.error('[agy-family] request failed', err);
       return withTransportHeaders(jsonRes({ error: 'Internal server error.' }, 500, {}, { allowCors: false }));
     }
   };

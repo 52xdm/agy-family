@@ -266,6 +266,14 @@ const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
   ],
 ]);
 
+function isDuplicateColumnError(err) {
+  return /duplicate column name/i.test(String(err?.message || err || ''));
+}
+
+function isNoSuchTableError(err) {
+  return /no such table/i.test(String(err?.message || err || ''));
+}
+
 export async function ensureSchema(db) {
   if (typeof db.batch === 'function') {
     await db.batch(SCHEMA_STATEMENTS.map((sql) => ({ sql, params: [] })));
@@ -310,7 +318,10 @@ export async function ensureSchema(db) {
   // during Cloudflare deploys, so the Node/Docker path needs them here. Inspect existing
   // columns with PRAGMA table_info first so an already-current database runs zero ALTERs
   // even on the one-time transitional upgrade request (keeping D1 round-trips well below
-  // Cloudflare Free Tier's 50-subrequest limit).
+  // Cloudflare Free Tier's 50-subrequest limit). Only ignore genuine duplicate-column
+  // errors so transient D1/SQLite errors abort before stamping schema_version.
+  const batchedMissing = [];
+  const sequentialFallback = [];
   for (const [table, cols] of LEGACY_COLUMN_MIGRATIONS) {
     let existing = null;
     if (typeof db.all === 'function') {
@@ -325,24 +336,51 @@ export async function ensureSchema(db) {
     }
     for (const [name, colSql] of cols) {
       if (existing && existing.has(name)) continue;
-      try {
-        await db.run(colSql);
-      } catch {
-        // Column already exists.
+      if (existing) batchedMissing.push({ sql: colSql, params: [] });
+      else sequentialFallback.push(colSql);
+    }
+  }
+  if (batchedMissing.length > 1 && typeof db.batch === 'function') {
+    try {
+      await db.batch(batchedMissing);
+    } catch (err) {
+      if (!isDuplicateColumnError(err)) throw err;
+      for (const s of batchedMissing) {
+        try {
+          await db.run(s.sql);
+        } catch (colErr) {
+          if (!isDuplicateColumnError(colErr)) throw colErr;
+        }
       }
+    }
+  } else {
+    for (const s of batchedMissing) {
+      try {
+        await db.run(s.sql);
+      } catch (err) {
+        if (!isDuplicateColumnError(err)) throw err;
+      }
+    }
+  }
+  for (const colSql of sequentialFallback) {
+    try {
+      await db.run(colSql);
+    } catch (err) {
+      if (!isDuplicateColumnError(err)) throw err;
     }
   }
 }
 
 // Cheap cold-start sentinel: one settings lookup instead of the full ensureSchema() pass.
-// A missing settings table (brand-new database) or any lookup error falls through to a
-// full migration, then persists the version for later cold starts.
+// Only a missing settings table (brand-new database) falls through to full migration;
+// transient DB outages rethrow immediately so callers fail fast with 503 instead of
+// amplifying into concurrent DDL write storms.
 export async function ensureSchemaVersioned(db) {
   try {
     const row = await db.get('SELECT value FROM settings WHERE key = ?', [SCHEMA_VERSION_SETTING_KEY]);
     if (row && String(row.value) === SCHEMA_VERSION) return false;
-  } catch {
-    // Settings table does not exist yet on a fresh database.
+  } catch (err) {
+    if (!isNoSuchTableError(err)) throw err;
   }
   await ensureSchema(db);
   await db.run(

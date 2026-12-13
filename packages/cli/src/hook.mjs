@@ -507,11 +507,23 @@ function formatLockBlockedMessage({ lock, statusSnapshot, cfg, now }) {
   if (src === 'manual') {
     parts.push(`家庭组管理员已手动锁定当前成员${reason ? `（原因：${reason}）` : ''}。`);
   } else if (src === 'auto-quota') {
-    const qUsed = statusSnapshot?.quotaUsedPct;
-    const pUsed = statusSnapshot?.poolUsedPct;
-    const qPct = statusSnapshot?.quotaPct;
+    const lockedPoolSnap =
+      singleLockedPool && lock?.poolQuota?.poolKey === singleLockedPool
+        ? lock.poolQuota
+        : singleLockedPool && statusSnapshot?.subscriptionUsage?.[singleLockedPool]
+          ? {
+              quotaPct: statusSnapshot.subscriptionUsage[singleLockedPool].quotaPct,
+              poolUsedPct: statusSnapshot.subscriptionUsage[singleLockedPool].memberPoolPct,
+              quotaUsedPct: statusSnapshot.subscriptionUsage[singleLockedPool].quotaUsedPct,
+            }
+          : null;
+    const qUsed = lockedPoolSnap ? lockedPoolSnap.quotaUsedPct : statusSnapshot?.quotaUsedPct;
+    const pUsed = lockedPoolSnap ? lockedPoolSnap.poolUsedPct : statusSnapshot?.poolUsedPct;
+    const qPct = lockedPoolSnap ? lockedPoolSnap.quotaPct : statusSnapshot?.quotaPct;
     const isZeroQ = qPct !== null && qPct !== undefined && Number(qPct) === 0;
-    const labels = quotaPoolLabels(statusSnapshot?.quotaMode === 'subscription' ? statusSnapshot?.limitingQuotaPool : '', '共享池');
+    const labelPoolKey =
+      singleLockedPool || (statusSnapshot?.quotaMode === 'subscription' ? statusSnapshot?.limitingQuotaPool : '');
+    const labels = quotaPoolLabels(labelPoolKey, '共享池');
     const detail = isZeroQ
       ? (pUsed != null ? `（当前${labels.share}为 0%，已消耗${labels.pool} ${numSafe(pUsed)}%）` : `（当前${labels.share}为 0%）`)
       : qUsed != null && pUsed != null && qPct != null

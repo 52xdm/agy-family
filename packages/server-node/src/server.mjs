@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomToken } from '../../server-core/src/crypto.mjs';
 import { checkOfflineMembersAndAlert, createApp, syncServerPricingCache } from '../../server-core/src/index.mjs';
-import { ensureSchema } from '../../server-core/src/schema.mjs';
+import { ensureSchemaVersioned } from '../../server-core/src/schema.mjs';
 import { createSqliteAdapter } from './db-sqlite.mjs';
 
 const PROXY_HEADERS_ALL = new Set([
@@ -124,7 +124,8 @@ export function startNodeServer({
       res.writeHead(webRes.status, outHeaders);
       const buf = Buffer.from(await webRes.arrayBuffer());
       res.end(buf);
-    } catch {
+    } catch (err) {
+      console.error('[agy-family] unhandled server error', err);
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Internal server error' }));
     }
@@ -134,7 +135,7 @@ export function startNodeServer({
   if (!disableBackgroundJobs) {
     setTimeout(async () => {
       try {
-        await ensureSchema(db);
+        await ensureSchemaVersioned(db);
         await syncServerPricingCache(db, { force: false });
       } catch {
         // Ignore startup pricing sync errors cleanly.
@@ -143,7 +144,7 @@ export function startNodeServer({
 
     offlineCheckTimer = setInterval(async () => {
       try {
-        await ensureSchema(db);
+        await ensureSchemaVersioned(db);
         await checkOfflineMembersAndAlert(db, { envDefaults: mergedDefaults });
         await syncServerPricingCache(db, { force: false });
       } catch {

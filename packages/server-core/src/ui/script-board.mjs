@@ -992,13 +992,14 @@ function renderMemberRows(d) {
         const fam = overFams[0];
         const pObj = fam === 'Gemini' ? gPool : tpPool;
         const pVal = Number(pObj.memberPoolPct) || 0;
-        const pDiff = Math.round(Math.max(0, pVal - qPct) * 10) / 10;
-        const pMult = qPct > 0 ? Math.round((pVal / qPct) * 10) / 10 : 0;
+        const pQuota = pObj.quotaPct ?? qPct;
+        const pDiff = Math.round(Math.max(0, pVal - pQuota) * 10) / 10;
+        const pMult = pQuota > 0 ? Math.round((pVal / pQuota) * 10) / 10 : 0;
         const lbl = pMult >= 1.5
           ? (lang === 'zh' ? fam + ' 超出 ' + pMult + '×' : fam + ' over ' + pMult + '×')
           : (lang === 'zh' ? fam + ' 超额' : fam + ' over');
         const tip = pDiff > 0
-          ? (lang === 'zh' ? fam + ' 已消耗总池 ' + pVal + '%，超出个人限额 ' + qPct + '%（+' + pDiff + '%）' : fam + ' used ' + pVal + '% vs ' + qPct + '% limit (+' + pDiff + '%)')
+          ? (lang === 'zh' ? fam + ' 已消耗总池 ' + pVal + '%，超出个人限额 ' + pQuota + '%（+' + pDiff + '%）' : fam + ' used ' + pVal + '% vs ' + pQuota + '% limit (+' + pDiff + '%)')
           : '';
         statusTag = '<span class="ntag ntag-over"' + (tip ? ' title="' + esc(tip) + '"' : '') + '>' + esc(lbl) + '</span>';
       } else if (fullFams.length === 2) {
@@ -1221,9 +1222,10 @@ function renderMemberRows(d) {
       : '';
 
     const dualSplitShare = splitPoolShareText(m);
+    const dualQuotaSuffix = dualSplitShare || hasUnlimitedPool ? '' : quotaSuffix;
     const dualCapLabel = dualSplitShare === '∞'
       ? t('unlimitedTag')
-      : (lang === 'zh' ? '限额 ' : 'Limit ') + (dualSplitShare || qPct + '%') + quotaSuffix;
+      : (lang === 'zh' ? '限额 ' : 'Limit ') + (dualSplitShare || qPct + '%') + dualQuotaSuffix;
     const meterBoxInner = hasDualPools
       ? '<div class="meter-pool-head"><span>' + esc(lang === 'zh' ? '周池' : 'Weekly') + '</span><span class="mono">' + esc(dualCapLabel) + '</span></div>' +
         '<div class="meter-pools">' + renderSubPoolBar('Gemini', gPool) + renderSubPoolBar('Claude', tpPool) + '</div>'
@@ -1305,9 +1307,10 @@ function buildQuotaTipHtml(memberId) {
       ? (lang === 'zh' ? '共享池额度明细' : 'Shared Pool Details')
       : (lang === 'zh' ? '家庭份额明细' : 'Family Share Details');
   const tipSplitShare = isSubMode ? splitPoolShareText(m) : '';
+  const tipQuotaSuffix = tipSplitShare || hasUnlimitedPool ? '' : quotaSuffix;
   const capPillTxt = tipSplitShare === '∞'
     ? t('unlimitedTag')
-    : (lang === 'zh' ? '限额 ' : 'Limit ') + (tipSplitShare || qPct + '%') + quotaSuffix;
+    : (lang === 'zh' ? '限额 ' : 'Limit ') + (tipSplitShare || qPct + '%') + tipQuotaSuffix;
 
   const renderTipPool = (name, poolObj) => {
     if (!poolObj || !poolObj.available) return '';
@@ -1476,8 +1479,9 @@ function renderBoard(d) {
           const lockedFam = scoped === 'thirdParty' ? 'Claude' : 'Gemini';
           const altFam = scoped === 'thirdParty' ? 'Gemini' : 'Claude';
           const pObj = scoped === 'thirdParty' ? me.subscriptionUsage?.thirdParty : me.subscriptionUsage?.gemini;
+          const pLim = pObj?.quotaPct ?? me.quotaPct;
           const pctDetail = pObj && pObj.memberPoolPct != null
-            ? (lang === 'zh' ? '（已用总池 ' + pObj.memberPoolPct + '% / 限额 ' + me.quotaPct + '%）' : ' (' + pObj.memberPoolPct + '% / ' + me.quotaPct + '% limit)')
+            ? (lang === 'zh' ? '（已用总池 ' + pObj.memberPoolPct + '% / 限额 ' + pLim + '%）' : ' (' + pObj.memberPoolPct + '% / ' + pLim + '% limit)')
             : '';
           bHtml = lockIco + '<span class="my-banner-text"><span class="callout-strong">' +
             esc(lang === 'zh' ? '你的 ' + lockedFam + ' 周限额已超额' + pctDetail : 'Your ' + lockedFam + ' weekly quota is over limit' + pctDetail) + '</span>' +

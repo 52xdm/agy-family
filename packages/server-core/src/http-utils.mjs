@@ -218,9 +218,21 @@ export async function parseMemberEmailInput(rawVal) {
 // a bare 1101, so null-body statuses must never serialize their JSON payload.
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 
+export function isSameOriginOnlyPath(path) {
+  const p = String(path || '').replace(/\/+$/, '') || '/';
+  return (
+    p === '/api/admin' ||
+    p.startsWith('/api/admin/') ||
+    p === '/api/auth' ||
+    p.startsWith('/api/auth/') ||
+    p === '/api/member/status'
+  );
+}
+
 export function jsonRes(body, status = 200, extraHeaders = {}, { allowCors = true } = {}) {
+  const isNullBody = NULL_BODY_STATUSES.has(status);
   const headers = {
-    'Content-Type': 'application/json; charset=utf-8',
+    ...(isNullBody ? {} : { 'Content-Type': 'application/json; charset=utf-8' }),
     'Cache-Control': 'no-store',
     'Referrer-Policy': 'no-referrer',
     'X-Content-Type-Options': 'nosniff',
@@ -231,7 +243,7 @@ export function jsonRes(body, status = 200, extraHeaders = {}, { allowCors = tru
     headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-View-Key';
     headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
   }
-  if (NULL_BODY_STATUSES.has(status)) {
+  if (isNullBody) {
     return new Response(null, { status, headers });
   }
   return new Response(JSON.stringify(body), { status, headers });
@@ -440,6 +452,21 @@ export const UPSERT_BUCKET_SQL = `INSERT INTO usage_buckets
    excluded.thinking_tokens > usage_buckets.thinking_tokens OR
    excluded.steps > usage_buckets.steps`;
 
+// One-time controlled overwrite used strictly for t3code/acp buckets during a verified
+// <=0.7.7 -> >=0.7.8 fork-deduplication upgrade with no DB files deleted and no prior downgrade.
+export const REBASELINE_BUCKET_SQL = `INSERT INTO usage_buckets
+  (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ ON CONFLICT (member_id, device_id, bucket_hour_ms, source, model)
+ DO UPDATE SET
+   input_tokens = excluded.input_tokens,
+   output_tokens = excluded.output_tokens,
+   cache_read_tokens = excluded.cache_read_tokens,
+   thinking_tokens = excluded.thinking_tokens,
+   steps = excluded.steps,
+   est_usd = excluded.est_usd,
+   updated_at = excluded.updated_at`;
+
 export const UPSERT_ODOMETER_SQL = `INSERT INTO device_odometers
   (member_id, device_id, max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, last_nonzero_at, session_watermarks_json, updated_at)
  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -448,6 +475,23 @@ export const UPSERT_ODOMETER_SQL = `INSERT INTO device_odometers
    max_db_files = MAX(device_odometers.max_db_files, excluded.max_db_files),
    max_all_time_steps = MAX(device_odometers.max_all_time_steps, excluded.max_all_time_steps),
    max_all_time_tokens = MAX(device_odometers.max_all_time_tokens, excluded.max_all_time_tokens),
+   last_db_files = excluded.last_db_files,
+   last_all_time_steps = excluded.last_all_time_steps,
+   last_all_time_tokens = excluded.last_all_time_tokens,
+   last_nonzero_at = COALESCE(excluded.last_nonzero_at, device_odometers.last_nonzero_at),
+   session_watermarks_json = COALESCE(excluded.session_watermarks_json, device_odometers.session_watermarks_json),
+   updated_at = excluded.updated_at`;
+
+// Used once when a device upgrades past a scanner deduplication fix (e.g. <= 0.7.7 -> >= 0.7.8
+// t3code/acp fork dedup) with no DB files deleted, so future syncs measure from the deduplicated baseline.
+export const REBASELINE_ODOMETER_SQL = `INSERT INTO device_odometers
+  (member_id, device_id, max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, last_nonzero_at, session_watermarks_json, updated_at)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ ON CONFLICT (member_id, device_id)
+ DO UPDATE SET
+   max_db_files = MAX(device_odometers.max_db_files, excluded.max_db_files),
+   max_all_time_steps = excluded.max_all_time_steps,
+   max_all_time_tokens = excluded.max_all_time_tokens,
    last_db_files = excluded.last_db_files,
    last_all_time_steps = excluded.last_all_time_steps,
    last_all_time_tokens = excluded.last_all_time_tokens,

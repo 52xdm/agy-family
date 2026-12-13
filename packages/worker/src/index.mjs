@@ -2,6 +2,7 @@
 // Zero npm runtime dependencies — runs cleanly on Cloudflare's free tier,
 // including scheduled() Cron Triggers for proactive offline member alerts.
 
+import { isHttpsRequest, isSameOriginOnlyPath, jsonRes } from '../../server-core/src/http-utils.mjs';
 import { checkOfflineMembersAndAlert, createApp, syncServerPricingCache } from '../../server-core/src/index.mjs';
 import { ensureSchemaVersioned } from '../../server-core/src/schema.mjs';
 
@@ -71,42 +72,67 @@ function extractEnvDefaults(env = {}) {
 }
 
 // A failed prologue used to surface as an opaque Cloudflare 1101 with no body and no log.
-// Always answer with a retryable 503 and a structured log line instead.
-function dbInitErrorResponse() {
-  return new Response(JSON.stringify({ error: '数据库初始化失败，请稍后重试' }), {
-    status: 503,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'Retry-After': '5',
-      'Access-Control-Allow-Origin': '*',
-    },
-  });
+// Always answer with a retryable 503 and a structured log line instead, honoring the same
+// security headers and same-origin CORS boundary as server-core.
+function dbInitErrorResponse(request, publicBaseUrl = '') {
+  let path = '/';
+  let isHttps = false;
+  try {
+    const url = new URL(request.url);
+    path = url.pathname.replace(/\/+$/, '') || '/';
+    isHttps = isHttpsRequest(request, url, publicBaseUrl);
+  } catch {
+    // Fallback to strictest same-origin headers if request.url is malformed.
+    path = '/api/admin';
+  }
+  const extraHeaders = {
+    'Retry-After': '5',
+    ...(isHttps ? { 'Strict-Transport-Security': 'max-age=31536000; includeSubDomains' } : {}),
+  };
+  return jsonRes(
+    { error: '数据库初始化失败，请稍后重试' },
+    503,
+    extraHeaders,
+    { allowCors: !isSameOriginOnlyPath(path) },
+  );
 }
 
 export default {
   async fetch(request, env) {
-    try {
-      const db = createD1Adapter(env.DB);
-      // Preflight never touches D1, so it must keep answering 204 even while the database
-      // is unavailable or a cold isolate is still migrating.
-      if (request.method !== 'OPTIONS') {
-        await ensureMigratedOnce(env.DB, db);
+    const publicBaseUrl = String(env?.PUBLIC_BASE_URL || '').trim();
+    // Preflight never touches D1, so it must keep answering 204 even while the database
+    // is unbound/unavailable or a cold isolate is still migrating.
+    if (request.method === 'OPTIONS') {
+      try {
+        const url = new URL(request.url);
+        const path = url.pathname.replace(/\/+$/, '') || '/';
+        const extraHeaders = isHttpsRequest(request, url, publicBaseUrl)
+          ? { 'Strict-Transport-Security': 'max-age=31536000; includeSubDomains' }
+          : {};
+        return jsonRes(null, 204, extraHeaders, { allowCors: !isSameOriginOnlyPath(path) });
+      } catch {
+        return jsonRes(null, 204, {}, { allowCors: false });
       }
+    }
 
-      const app = createApp({
-        db,
-        adminKey: String(env.AGY_FAMILY_ADMIN_KEY || '').trim(),
-        publicBaseUrl: String(env.PUBLIC_BASE_URL || '').trim(),
-        envDefaults: extractEnvDefaults(env),
-        runtime: 'cloudflare-workers',
-        autoMigrate: false,
-      });
-      return await app(request);
+    let db;
+    try {
+      db = createD1Adapter(env?.DB);
+      await ensureMigratedOnce(env.DB, db);
     } catch (err) {
       console.error('[agy-family] init failed', err);
-      return dbInitErrorResponse();
+      return dbInitErrorResponse(request, publicBaseUrl);
     }
+
+    const app = createApp({
+      db,
+      adminKey: String(env?.AGY_FAMILY_ADMIN_KEY || '').trim(),
+      publicBaseUrl,
+      envDefaults: extractEnvDefaults(env),
+      runtime: 'cloudflare-workers',
+      autoMigrate: false,
+    });
+    return app(request);
   },
 
   async scheduled(_event, env, ctx) {

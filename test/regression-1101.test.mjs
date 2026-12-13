@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { createApp } from '../packages/server-core/src/index.mjs';
 import { jsonRes } from '../packages/server-core/src/http-utils.mjs';
-import { ensureSchemaVersioned, SCHEMA_VERSION, SCHEMA_VERSION_SETTING_KEY } from '../packages/server-core/src/schema.mjs';
+import { ensureSchema, ensureSchemaVersioned, SCHEMA_VERSION, SCHEMA_VERSION_SETTING_KEY } from '../packages/server-core/src/schema.mjs';
 import { loadSettings } from '../packages/server-core/src/stats/caps-lock.mjs';
 import { createSqliteAdapter } from '../packages/server-node/src/db-sqlite.mjs';
 import workerEntry from '../packages/worker/src/index.mjs';
@@ -338,4 +339,162 @@ test('loadSettings and /api/admin/overview do not expose internal schema_version
   } finally {
     db.close();
   }
+});
+
+test('transient ALTER TABLE or sentinel SELECT errors abort cleanly without poisoning schema_version or causing DDL storms', async () => {
+  // 1. Transient failure during ALTER TABLE must throw and NOT stamp schema_version.
+  const base = createSqliteAdapter(':memory:');
+  try {
+    base.raw.exec(`
+      CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE members (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
+      CREATE TABLE device_odometers (member_id TEXT NOT NULL, device_id TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (member_id, device_id));
+    `);
+    let failAlterOnce = true;
+    const flakyDb = {
+      all: (...args) => base.all(...args),
+      get: (...args) => base.get(...args),
+      run: async (sql, params) => {
+        if (failAlterOnce && /^ALTER TABLE/i.test(sql)) {
+          failAlterOnce = false;
+          throw new Error('D1_ERROR: D1 DB is overloaded');
+        }
+        return base.run(sql, params);
+      },
+      batch: async (stmts) => {
+        if (failAlterOnce && stmts.some((s) => /^ALTER TABLE/i.test(s.sql))) {
+          failAlterOnce = false;
+          throw new Error('D1_ERROR: D1 DB is overloaded');
+        }
+        return base.batch(stmts);
+      },
+    };
+    await assert.rejects(() => ensureSchemaVersioned(flakyDb), /overloaded/);
+    const poisoned = await base.get('SELECT value FROM settings WHERE key = ?', [SCHEMA_VERSION_SETTING_KEY]);
+    assert.equal(poisoned, null, 'schema_version must NOT be stamped after a transient ALTER TABLE failure');
+
+    // Retry succeeds cleanly and adds all missing columns.
+    assert.equal(await ensureSchemaVersioned(flakyDb), true);
+    const stamped = await base.get('SELECT value FROM settings WHERE key = ?', [SCHEMA_VERSION_SETTING_KEY]);
+    assert.equal(stamped?.value, SCHEMA_VERSION);
+    const cols = (await base.all("PRAGMA table_info('members')")).map((r) => r.name);
+    assert.ok(cols.includes('quota_pct_gemini') && cols.includes('quota_pct_3p'));
+  } finally {
+    base.close();
+  }
+
+  // 2. Transient D1 outage on sentinel SELECT must rethrow immediately without running DDL batch.
+  let batchCalls = 0;
+  const outageDb = {
+    async get() {
+      throw new Error('D1_ERROR: Network connection lost');
+    },
+    async batch() {
+      batchCalls += 1;
+      return [];
+    },
+    async run() {
+      batchCalls += 1;
+    },
+  };
+  await assert.rejects(() => ensureSchemaVersioned(outageDb), /Network connection lost/);
+  assert.equal(batchCalls, 0, 'transient sentinel lookup failure must not trigger DDL write storm');
+});
+
+test('packages/worker/migrations/*.sql stays in schema parity with ensureSchema()', async () => {
+  const migrationsDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'packages', 'worker', 'migrations');
+  const files = readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort();
+  assert.ok(files.length >= 17);
+
+  const migRaw = new DatabaseSync(':memory:');
+  const codeDb = createSqliteAdapter(':memory:');
+  try {
+    for (const file of files) {
+      migRaw.exec(readFileSync(join(migrationsDir, file), 'utf8'));
+    }
+    await ensureSchema(codeDb);
+
+    const inspect = (raw) => {
+      const tables = raw
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        .all()
+        .map((r) => r.name);
+      const schema = {};
+      for (const tbl of tables) {
+        schema[tbl] = raw
+          .prepare(`PRAGMA table_info('${tbl}')`)
+          .all()
+          .map((c) => c.name)
+          .sort();
+      }
+      return schema;
+    };
+    assert.deepEqual(inspect(codeDb.raw), inspect(migRaw), 'ensureSchema() tables/columns must match worker migrations');
+  } finally {
+    migRaw.close();
+    codeDb.close();
+  }
+});
+
+test('CORS, null-body Content-Type, missing DB preflight, /api/member/status, and init 503 boundaries hold', async (t) => {
+  const originalError = console.error;
+  console.error = () => {};
+  t.after(() => {
+    console.error = originalError;
+  });
+
+  // 1. OPTIONS preflight works even when env.DB is completely missing/unbound, with no Content-Type on 204
+  //    and zero ACAO on same-origin routes (/api/admin*, /api/auth*, /api/member/status).
+  for (const p of ['/api/admin', '/api/admin/overview', '/api/auth', '/api/auth/me', '/api/member/status']) {
+    const res = await workerEntry.fetch(new Request(`https://board.test${p}`, { method: 'OPTIONS' }), {});
+    assert.equal(res.status, 204);
+    assert.equal(res.headers.get('access-control-allow-origin'), null, `OPTIONS ${p} must not emit wildcard CORS`);
+    assert.equal(res.headers.get('content-type'), null, '204 response should not emit Content-Type');
+    assert.ok(res.headers.get('strict-transport-security'));
+  }
+  const pubOpt = await workerEntry.fetch(new Request('https://board.test/api/board', { method: 'OPTIONS' }), {});
+  assert.equal(pubOpt.status, 204);
+  assert.equal(pubOpt.headers.get('access-control-allow-origin'), '*');
+  assert.equal(pubOpt.headers.get('content-type'), null);
+
+  // 2. Worker 503 init failure respects same-origin CORS boundary and emits security headers + HSTS.
+  const admin503 = await workerEntry.fetch(new Request('https://board.test/api/admin/overview'), {});
+  assert.equal(admin503.status, 503);
+  assert.equal(admin503.headers.get('retry-after'), '5');
+  assert.equal(admin503.headers.get('access-control-allow-origin'), null);
+  assert.equal(admin503.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(admin503.headers.get('referrer-policy'), 'no-referrer');
+  assert.ok(admin503.headers.get('strict-transport-security'));
+
+  const status503 = await workerEntry.fetch(new Request('https://board.test/api/member/status'), {});
+  assert.equal(status503.status, 503);
+  assert.equal(status503.headers.get('access-control-allow-origin'), null);
+
+  const pub503 = await workerEntry.fetch(new Request('https://board.test/health'), {});
+  assert.equal(pub503.status, 503);
+  assert.equal(pub503.headers.get('access-control-allow-origin'), '*');
+
+  // 3. createApp({ autoMigrate: true }) returns retryable 503 instead of rejecting when initIfNeeded fails.
+  const brokenDb = {
+    async get() { throw new Error('SQLITE_BUSY: database is locked'); },
+    async all() { throw new Error('SQLITE_BUSY: database is locked'); },
+    async run() { throw new Error('SQLITE_BUSY: database is locked'); },
+  };
+  const nodeApp = createApp({ db: brokenDb, adminKey: 'k' });
+  const node503 = await nodeApp(new Request('https://board.test/api/admin/overview'));
+  assert.equal(node503.status, 503);
+  assert.equal(node503.headers.get('retry-after'), '5');
+  assert.equal(node503.headers.get('access-control-allow-origin'), null);
+
+  // 4. GET /api/member/status omits ACAO on 401 and 429 (closing cross-origin token oracle).
+  const memDb = createSqliteAdapter(':memory:');
+  t.after(() => memDb.close());
+  const okApp = createApp({ db: memDb, adminKey: 'k', authRateLimit: { maxFailures: 2, windowMs: 60_000, lockMs: 60_000 } });
+  const unauth1 = await okApp(new Request('https://board.test/api/member/status', { headers: { Authorization: 'Bearer bad' } }));
+  assert.equal(unauth1.status, 401);
+  assert.equal(unauth1.headers.get('access-control-allow-origin'), null);
+  await okApp(new Request('https://board.test/api/member/status', { headers: { Authorization: 'Bearer bad' } }));
+  const limited = await okApp(new Request('https://board.test/api/member/status', { headers: { Authorization: 'Bearer bad' } }));
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get('access-control-allow-origin'), null);
 });

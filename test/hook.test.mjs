@@ -1356,3 +1356,67 @@ test('surface-aware Desktop App vs Antigravity 2.x IDE routing in PreInvocation 
   );
   assert.equal(singleDesktopLocked.terminationBehavior, 'terminate');
 });
+
+test('PreInvocation single-pool lock message reports the locked pool metrics via lock.poolQuota and writeLockStateFromSyncResult persists limitingQuotaPool', async (t) => {
+  const { writeLockStateFromSyncResult } = await import('../packages/cli/src/client-state.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'agy-hook-poolquota-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+
+  const cfgDir = join(home, '.config', 'agy-family');
+  mkdirSync(cfgDir, { recursive: true });
+  const cfg = {
+    url: 'https://pool.example.test',
+    token: 'agf_pool_tok',
+    memberId: 'mem_bob',
+    memberName: 'Bob',
+    boardTitle: 'Pool Family',
+  };
+  writeFileSync(join(cfgDir, 'client.json'), JSON.stringify(cfg));
+
+  const now = Date.UTC(2026, 11, 13, 12, 0, 0);
+  // Gemini is confirmed-locked (60% share, 70% pool used, 116.7% limit), while Claude is provisionally higher (10% share, 15% pool, 150% limit).
+  const wrote = writeLockStateFromSyncResult(
+    {
+      syncedAt: now,
+      serverVersion: '0.7.8',
+      member: {
+        id: 'mem_bob',
+        role: 'member',
+        quotaMode: 'subscription',
+        quotaStatus: 'over',
+        quotaPct: 10,
+        poolUsedPct: 15,
+        quotaUsedPct: 150,
+        limitingQuotaPool: 'thirdParty',
+        resetAt: now + 3 * 86_400_000,
+        lock: {
+          locked: true,
+          source: 'auto-quota',
+          lockedPools: ['gemini'],
+          poolQuota: { poolKey: 'gemini', quotaPct: 60, poolUsedPct: 70, quotaUsedPct: 116.7 },
+          until: now + 2 * 86_400_000,
+        },
+      },
+    },
+    { home, cfg, now },
+  );
+  assert.equal(wrote, true);
+
+  const savedLock = JSON.parse(readFileSync(join(cfgDir, 'lock-state.json'), 'utf8'));
+  assert.equal(savedLock.limitingQuotaPool, 'thirdParty', 'lock-state.json must persist limitingQuotaPool');
+
+  const noNetFetch = async () => { throw new Error('unexpected network'); };
+  const blocked = await handlePreInvocation(
+    {
+      invocationNum: 0,
+      lastUserInput: 'Run on Gemini',
+      modelName: 'Gemini 4 Hydrogen',
+    },
+    { home, fetchFn: noNetFetch, now: now + 1000 },
+  );
+  assert.equal(blocked.terminationBehavior, 'terminate');
+  const msg = blocked.injectSteps[0].errorMessage.userMessage;
+  assert.match(msg, /Gemini 共享额度已超出约定上限/);
+  assert.match(msg, /已用个人限额 116\.7%.*占Gemini 池 70% \/ Gemini 份额 60%/, 'must report locked Gemini pool numbers, not deferred Claude 150%/15%/10%');
+  assert.doesNotMatch(msg, /150%|Claude 份额 10%/);
+});

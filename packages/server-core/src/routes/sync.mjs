@@ -21,6 +21,8 @@ import {
   MAX_UNKNOWN_MODELS_PER_SYNC,
   normalizeClientPlatform,
   readJsonBody,
+  REBASELINE_BUCKET_SQL,
+  REBASELINE_ODOMETER_SQL,
   resolveEffectiveMinClientVersion,
   runBatchedWrites,
   SERVER_VERSION,
@@ -68,18 +70,19 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         { error: `Too many failed auth attempts. Retry in ${statusBlocked.retrySec}s.` },
         429,
         { 'Retry-After': String(statusBlocked.retrySec) },
+        { allowCors: false },
       );
     }
     const token = extractBearer(request);
     if (!token) {
       await auth.recordAuthFailure('sync-auth', statusClientIp, now);
-      return jsonRes({ error: 'Missing member Bearer token.' }, 401);
+      return jsonRes({ error: 'Missing member Bearer token.' }, 401, {}, { allowCors: false });
     }
     const tokenHash = await sha256Hex(token);
     const member = await db.get('SELECT * FROM members WHERE token_hash = ? AND active = 1', [tokenHash]);
     if (!member) {
       await auth.recordAuthFailure('sync-auth', statusClientIp, now);
-      return jsonRes({ error: 'Invalid or revoked member token.' }, 401);
+      return jsonRes({ error: 'Invalid or revoked member token.' }, 401, {}, { allowCors: false });
     }
     await auth.clearAuthFailure('sync-auth', statusClientIp);
 
@@ -400,6 +403,105 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     let addedUsd = 0;
     let maxIncreasedBucketHour = 0;
 
+    const clientKind = body.client?.kind === 'extension' ? 'extension' : 'cli';
+    const clientVersion = String(body.client?.version || '').slice(0, 24);
+    const clientPlatform = normalizeClientPlatform(body.client?.platform);
+    const syncIp = extractClientIp(request);
+    const syncGeo = extractClientGeo(request);
+
+    // Inspect previous device version once up front so we can both detect suspicious downgrades
+    // and treat the one-time <=0.7.7 -> >=0.7.8 t3code/acp fork-dedup upgrade cleanly without
+    // firing false tamper alerts or trapping the device in coverage backoff.
+    let observation;
+    let versionDowngradeSummary = '';
+    if (clientVersion) {
+      try {
+        const prevDev = await db.get(
+          `SELECT d.client_kind, d.client_version, b.blocked_at, b.block_revision, b.success_at, b.success_version FROM (SELECT ? AS member_id, ? AS device_id) k
+           LEFT JOIN member_devices d USING (member_id, device_id)
+           LEFT JOIN device_version_state b USING (member_id, device_id)`,
+          [member.id, deviceId],
+        );
+        observation = prevDev;
+        if (
+          prevDev &&
+          prevDev.client_kind === clientKind &&
+          prevDev.client_version &&
+          compareSemverStr(clientVersion, prevDev.client_version) < 0
+        ) {
+          const recentDown = await db.get(
+            `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'version.downgrade' AND detected_at >= ? LIMIT 1`,
+            [member.id, deviceId, now - 24 * 3_600_000],
+          );
+          if (!recentDown) {
+            versionDowngradeSummary = `${member.name} 的设备 #${deviceId.slice(-4)}（${clientKind === 'extension' ? '插件' : 'CLI'}）版本从 v${prevDev.client_version} 回退至 v${clientVersion}，可能是手动降级或使用了修改版客户端。`;
+            writeStmts.push({
+              sql: 'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+              params: [
+                randomId('int'),
+                member.id,
+                member.name,
+                deviceId,
+                'version.downgrade',
+                'warn',
+                versionDowngradeSummary.slice(0, 400),
+                now,
+              ],
+            });
+          }
+        }
+      } catch {
+        // Ignore when member_devices table is unavailable during partial migration.
+      }
+    }
+
+    const isPre078Upgrade = Boolean(
+      observation?.client_version &&
+        clientVersion &&
+        /^v?\d+\.\d+\.\d+/i.test(observation.client_version) &&
+        /^v?\d+\.\d+\.\d+/i.test(clientVersion) &&
+        compareSemverStr(observation.client_version, '0.7.8') < 0 &&
+        compareSemverStr(clientVersion, '0.7.8') >= 0,
+    );
+    let isHostedDedupUpgrade = false;
+    let canRebaselineHostedBuckets = false;
+    let prefetchedOdo = undefined;
+    if (isPre078Upgrade) {
+      let hasHostedForkHistory = normalizedBuckets.some((nb) => nb.source === 't3code' || nb.source === 'acp');
+      if (!hasHostedForkHistory) {
+        const priorHosted = await db.get(
+          "SELECT 1 AS ok FROM usage_buckets WHERE member_id = ? AND device_id = ? AND source IN ('t3code', 'acp') LIMIT 1",
+          [member.id, deviceId],
+        );
+        hasHostedForkHistory = Boolean(priorHosted);
+      }
+      if (hasHostedForkHistory) {
+        const priorDowngrade = await db.get(
+          `SELECT 1 AS ok FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'version.downgrade' LIMIT 1`,
+          [member.id, deviceId],
+        );
+        if (!priorDowngrade) {
+          isHostedDedupUpgrade = true;
+          if (!unverifiedHostedTotals && accountStatus !== 'mismatch' && body.odometer && typeof body.odometer === 'object') {
+            try {
+              prefetchedOdo = await db.get(
+                'SELECT max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, session_watermarks_json FROM device_odometers WHERE member_id = ? AND device_id = ?',
+                [member.id, deviceId],
+              );
+            } catch {
+              prefetchedOdo = await db.get(
+                'SELECT max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens FROM device_odometers WHERE member_id = ? AND device_id = ?',
+                [member.id, deviceId],
+              );
+            }
+            const incomingDbFiles = Math.max(0, Math.floor(Number(body.odometer.dbFiles) || 0));
+            const priorLastDb = Number(prefetchedOdo?.last_db_files ?? prefetchedOdo?.max_db_files ?? 0);
+            canRebaselineHostedBuckets = !prefetchedOdo || incomingDbFiles >= priorLastDb;
+          }
+        }
+      }
+    }
+
     // Check existing buckets for monotonic rollback attempts (1 SELECT covering the sync range)
     if (normalizedBuckets.length > 0) {
       const existingRows = await db.all(
@@ -435,7 +537,8 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
           const pk = classifyQuotaPoolForModel(normalizeModelName(nb.model));
           if (pk) increasedPools.add(pk);
         }
-        if (ex) {
+        const skipDedupUpgradeRollback = isHostedDedupUpgrade && (nb.source === 't3code' || nb.source === 'acp');
+        if (ex && !skipDedupUpgradeRollback) {
           const stepDrop = nb.steps < Number(ex.steps || 0);
           const inDrop = nb.inputTokens < Number(ex.input_tokens || 0);
           const outDrop = nb.outputTokens < Number(ex.output_tokens || 0);
@@ -454,6 +557,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
             });
             rollbackFindings.push({
               index: nb.index,
+              source: nb.source,
               hourMs: nb.normalizedHour,
               model: nb.model,
               prevSteps: Number(ex.steps || 0),
@@ -464,8 +568,9 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
           }
         }
 
+        const rebaselineThisBucket = canRebaselineHostedBuckets && (nb.source === 't3code' || nb.source === 'acp');
         writeStmts.push({
-          sql: UPSERT_BUCKET_SQL,
+          sql: rebaselineThisBucket ? REBASELINE_BUCKET_SQL : UPSERT_BUCKET_SQL,
           params: [
             member.id,
             deviceId,
@@ -494,25 +599,28 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       const dbFiles = Math.max(0, Math.floor(Number(body.odometer.dbFiles) || 0));
       const allTimeSteps = Math.max(0, Math.floor(Number(body.odometer.allTimeSteps) || 0));
       const allTimeTokens = Math.max(0, Math.floor(Number(body.odometer.allTimeTokens) || 0));
-      let prevOdo = null;
-      try {
-        prevOdo = await db.get(
-          'SELECT max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, session_watermarks_json FROM device_odometers WHERE member_id = ? AND device_id = ?',
-          [member.id, deviceId],
-        );
-      } catch {
-        prevOdo = await db.get(
-          'SELECT max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens FROM device_odometers WHERE member_id = ? AND device_id = ?',
-          [member.id, deviceId],
-        );
+      let prevOdo = prefetchedOdo;
+      if (prevOdo === undefined) {
+        try {
+          prevOdo = await db.get(
+            'SELECT max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, session_watermarks_json FROM device_odometers WHERE member_id = ? AND device_id = ?',
+            [member.id, deviceId],
+          );
+        } catch {
+          prevOdo = await db.get(
+            'SELECT max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens FROM device_odometers WHERE member_id = ? AND device_id = ?',
+            [member.id, deviceId],
+          );
+        }
       }
 
       const maxDb = Number(prevOdo?.max_db_files || 0);
       const maxSteps = Number(prevOdo?.max_all_time_steps || 0);
       const prevLastDb = Number(prevOdo?.last_db_files ?? maxDb);
       const prevLastSteps = Number(prevOdo?.last_all_time_steps ?? maxSteps);
+      const shouldRebaselineOdometer = Boolean(isHostedDedupUpgrade && prevOdo && dbFiles >= prevLastDb);
 
-      if (prevOdo) {
+      if (prevOdo && !shouldRebaselineOdometer) {
         const dbDrop = maxDb - dbFiles;
         const stepDrop = maxSteps - allTimeSteps;
         const freshDbDrop = prevLastDb - dbFiles;
@@ -545,11 +653,11 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       }
 
       const sessEval = evaluateSessionWatermarks({
-        prevJson: prevOdo?.session_watermarks_json || null,
+        prevJson: shouldRebaselineOdometer ? null : prevOdo?.session_watermarks_json || null,
         incomingSessions: body.sessionWatermarks,
         now,
       });
-      if (!odometerShrinkSummary && (sessEval.vanishedCount > 0 || sessEval.shrunkenCount > 0)) {
+      if (!shouldRebaselineOdometer && !odometerShrinkSummary && (sessEval.vanishedCount > 0 || sessEval.shrunkenCount > 0)) {
         const recentSess = await db.get(
           `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'session.wipe' AND detected_at >= ? LIMIT 1`,
           [member.id, deviceId, now - 6 * 3_600_000],
@@ -575,7 +683,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       }
 
       writeStmts.push({
-        sql: UPSERT_ODOMETER_SQL,
+        sql: shouldRebaselineOdometer ? REBASELINE_ODOMETER_SQL : UPSERT_ODOMETER_SQL,
         params: [
           member.id,
           deviceId,
@@ -677,12 +785,6 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       });
     }
 
-    const clientKind = body.client?.kind === 'extension' ? 'extension' : 'cli';
-    const clientVersion = String(body.client?.version || '').slice(0, 24);
-    const clientPlatform = normalizeClientPlatform(body.client?.platform);
-    const syncIp = extractClientIp(request);
-    const syncGeo = extractClientGeo(request);
-
     // Detect client payload tamper signatures (zero-token billed steps / implausibly shrunken tokens-per-step)
     let payloadAnomalySummary = '';
     if (accountStatus !== 'mismatch' && normalizedBuckets.length > 0) {
@@ -724,49 +826,9 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       }
     }
 
-    // Detect client version downgrade on the same device & client kind (e.g. rolling back to bypass checks)
-    let observation;
-    let versionDowngradeSummary = '';
-    if (clientVersion) {
-      try {
-        const prevDev = await db.get(
-          `SELECT d.client_kind, d.client_version, b.blocked_at, b.block_revision, b.success_at, b.success_version FROM (SELECT ? AS member_id, ? AS device_id) k
-           LEFT JOIN member_devices d USING (member_id, device_id)
-           LEFT JOIN device_version_state b USING (member_id, device_id)`,
-          [member.id, deviceId],
-        );
-        observation = prevDev;
-        if (
-          prevDev &&
-          prevDev.client_kind === clientKind &&
-          prevDev.client_version &&
-          compareSemverStr(clientVersion, prevDev.client_version) < 0
-        ) {
-          const recentDown = await db.get(
-            `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'version.downgrade' AND detected_at >= ? LIMIT 1`,
-            [member.id, deviceId, now - 24 * 3_600_000],
-          );
-          if (!recentDown) {
-            versionDowngradeSummary = `${member.name} 的设备 #${deviceId.slice(-4)}（${clientKind === 'extension' ? '插件' : 'CLI'}）版本从 v${prevDev.client_version} 回退至 v${clientVersion}，可能是手动降级或使用了修改版客户端。`;
-            writeStmts.push({
-              sql: 'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-              params: [
-                randomId('int'),
-                member.id,
-                member.name,
-                deviceId,
-                'version.downgrade',
-                'warn',
-                versionDowngradeSummary.slice(0, 400),
-                now,
-              ],
-            });
-          }
-        }
-      } catch {
-        // Ignore when member_devices table is unavailable during partial migration.
-      }
-    }
+    // Preserve pre-0.7.8 client_version on intermediate multi-batch upgrade requests so the final
+    // batch (which carries odometer & sessionWatermarks) still completes the dedup re-baseline.
+    const deviceVersionToStore = isHostedDedupUpgrade && body.incompleteSync === true ? '' : clientVersion;
 
     writeStmts.push({
       sql: 'UPDATE members SET last_seen_at = ?, last_client_kind = ?, last_client_version = ?, last_email_hash = COALESCE(?, last_email_hash), last_account_status = ? WHERE id = ?',
@@ -779,7 +841,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         deviceId,
         clientPlatform,
         clientKind,
-        clientVersion,
+        deviceVersionToStore,
         syncIp,
         syncGeo.country,
         syncGeo.city,
@@ -1138,7 +1200,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       : body.incompleteSync === false;
     const version = safeVersion(clientVersion);
     if (version && observation && finalBatch &&
-        !unverifiedHostedTotals && accountStatus !== 'mismatch' && !integrityBlockedCount && accepted === buckets.length) {
+        !unverifiedHostedTotals && accountStatus !== 'mismatch' && !blockingRollbackCount && accepted === buckets.length) {
       // Compare the observed revision as well as time: two requests can start in the same millisecond.
       await db.run(`INSERT INTO device_version_state (member_id, device_id, success_version, success_at)
         VALUES (?, ?, ?, ?) ON CONFLICT(member_id, device_id) DO UPDATE SET
@@ -1177,6 +1239,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       masterQuotaUpdated,
       masterSubscriptionQuota: todayBoard.masterSubscriptionQuota,
       integrityBlocked: reportedIntegrityBlocked,
+      blockingIntegrityBlocked: blockingRollbackCount,
       ...(reportedIntegrityBlocked ? { integrityBlockedBucketIndexes: rollbackFindings.map((r) => r.index) } : {}),
       ...(isLegacyRollbackLoopClient ? { highWaterPreserved: integrityBlockedCount } : {}),
       usageThroughAt,

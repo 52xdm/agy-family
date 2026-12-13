@@ -356,6 +356,7 @@ export async function pushSyncPayload({ url, token, payload, fetchFn = globalThi
   const { buckets = [], odometer, sessionWatermarks, subscriptionQuota, usageThroughAt, ...common } = payload;
   let acceptedBuckets = 0;
   let integrityBlocked = 0;
+  let blockingIntegrityBlocked = 0;
   let masterQuotaUpdated = false;
   // Send at least one request for an empty heartbeat. Attach quota/odometer only
   // to the last batch so their alerts are evaluated after all usage has arrived.
@@ -363,13 +364,16 @@ export async function pushSyncPayload({ url, token, payload, fetchFn = globalThi
     const batch = buckets.slice(offset, offset + MAX_BUCKETS_PER_SYNC);
     const last = offset + batch.length === buckets.length;
     assertCurrent?.();
-    // A failed or partially accepted earlier batch cannot be covered by the final one.
-    const completeBatch = last && acceptedBuckets === offset && !integrityBlocked;
+    // A failed, partially accepted, or blocking-rollback earlier batch cannot be covered by the final one.
+    const completeBatch = last && acceptedBuckets === offset && !blockingIntegrityBlocked;
     const covered = completeBatch && usageThroughAt;
     const body = { ...common, incompleteSync: Boolean(common.incompleteSync || !completeBatch), ...(last ? { odometer, ...(sessionWatermarks ? { sessionWatermarks } : {}), subscriptionQuota } : {}), ...(covered ? { usageThroughAt } : {}), buckets: batch };
     const { acceptedBucketIndexes, integrityBlockedBucketIndexes, ...result } = await postSyncBatch(endpoint, token, body, fetchFn, timeoutMs);
     acceptedBuckets += result.acceptedBuckets;
     integrityBlocked += result.integrityBlocked || 0;
+    blockingIntegrityBlocked += Number.isInteger(result.blockingIntegrityBlocked)
+      ? result.blockingIntegrityBlocked
+      : result.integrityBlocked || 0;
     masterQuotaUpdated ||= Boolean(result.masterQuotaUpdated);
     if (!result.pausedByAccountMismatch && onBatchAccepted) {
       // Older boards return just a count. On a mixed acknowledgement their

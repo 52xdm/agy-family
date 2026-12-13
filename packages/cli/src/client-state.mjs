@@ -563,6 +563,7 @@ export function writeLockStateFromSyncResult(res, { cfg, home = homedir(), now =
       quotaUsedPct: res.member.quotaUsedPct,
       poolUsedPct: res.member.poolUsedPct,
       quotaPct: res.member.quotaPct,
+      limitingQuotaPool: res.member.limitingQuotaPool || null,
       resetAt: res.member.resetAt || res.member.lock?.until || null,
       capStatus: res.member.capStatus,
       capReason: res.member.capReason,

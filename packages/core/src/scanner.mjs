@@ -199,16 +199,34 @@ function reconcileHostedSource(hostedSource, allowedSources, files, previous, ro
     });
   }
 
+  function earliestStepTs(record) {
+    let minTs = Infinity;
+    for (const e of record?.entries || []) {
+      if (e && Number.isFinite(e.ts) && e.ts > 0 && e.ts < minTs) minTs = e.ts;
+    }
+    return minTs;
+  }
+
   // Process previously tracked or older/smaller parent DBs before newly forked copies so cold
-  // rescans attribute shared steps to the parent session deterministically.
+  // rescans attribute shared steps to the parent session deterministically (including on Linux
+  // filesystems where birthtimeMs is 0).
   const orderedHosted = [...hostedFiles].sort((a, b) => {
     const aKnown = previousSessions.has(a.record.watermark || a.record.session) ? 0 : 1;
     const bKnown = previousSessions.has(b.record.watermark || b.record.session) ? 0 : 1;
     if (aKnown !== bKnown) return aKnown - bKnown;
-    const aCreated = a.createdMs || 0;
-    const bCreated = b.createdMs || 0;
-    if (aCreated !== bCreated) return aCreated - bCreated;
-    return a.record.entries.length - b.record.entries.length;
+    if (a.birthtimeMs > 0 && b.birthtimeMs > 0 && a.birthtimeMs !== b.birthtimeMs) {
+      return a.birthtimeMs - b.birthtimeMs;
+    }
+    const aFirst = earliestStepTs(a.record);
+    const bFirst = earliestStepTs(b.record);
+    if (aFirst !== bFirst) return aFirst - bFirst;
+    if (a.record.entries.length !== b.record.entries.length) {
+      return a.record.entries.length - b.record.entries.length;
+    }
+    const aMtime = a.mtimeMs || 0;
+    const bMtime = b.mtimeMs || 0;
+    if (aMtime !== bMtime) return aMtime - bMtime;
+    return String(a.record.session || '').localeCompare(String(b.record.session || ''));
   });
 
   for (const file of orderedHosted) {
@@ -475,7 +493,8 @@ export async function scanLocalUsage({
         if (err.code !== 'ENOENT') complete = false;
       }
 
-      const createdMs = stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.mtimeMs;
+      const birthtimeMs = stat.birthtimeMs > 0 ? stat.birthtimeMs : 0;
+      const mtimeMs = stat.mtimeMs;
       const cached = prevCache[fullPath];
       if (
         !forceRead && cached &&
@@ -490,7 +509,7 @@ export async function scanLocalUsage({
         nextCache[fullPath] = record;
         cachedDbs += 1;
         record.session = sessionKey(source, file, rootId);
-        filesRead.push({ source, file, rootId, record, createdMs });
+        filesRead.push({ source, file, rootId, record, birthtimeMs, mtimeMs });
         continue;
       }
 
@@ -516,7 +535,7 @@ export async function scanLocalUsage({
           const record = { ...cached, entries: [...cached.entries] };
           nextCache[fullPath] = record;
           record.session = sessionKey(source, file, rootId);
-          filesRead.push({ source, file, rootId, record, createdMs });
+          filesRead.push({ source, file, rootId, record, birthtimeMs, mtimeMs });
           continue;
         }
       }
@@ -526,7 +545,7 @@ export async function scanLocalUsage({
         ...(cached?.watermark ? { watermark: cached.watermark } : {}) };
       if (readOk) nextCache[fullPath] = record;
       record.session = sessionKey(source, file, rootId);
-      filesRead.push({ source, file, rootId, record, createdMs });
+      filesRead.push({ source, file, rootId, record, birthtimeMs, mtimeMs });
     }
   }
 

@@ -111,11 +111,11 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     for (const [memberId, knownDevices] of byMember.entries()) {
       const cycleUsedIds = cycleDevicesByMember.get(memberId) || new Set();
       // Members explicitly assigned 0% in this pool (e.g. web-only Google Family members or admins with 0% share)
-      // with zero usage in the current cycle should not stall family pool reconciliation — even if
-      // they previously registered a device. If they do consume quota, `cycleUsedIds.size > 0`
-      // immediately brings them back into coverage and triggers over-quota alerts.
+      // with zero usage in THIS pool during the current cycle should not stall family pool reconciliation — even if
+      // they previously registered a device or actively use the OTHER pool. If they do consume this pool,
+      // `usage.has(memberId)` immediately brings them back into coverage and triggers over-quota alerts.
       const isZeroQuota = poolQuotas?.get(memberId)?.quotaPct === 0;
-      if (isZeroQuota && cycleUsedIds.size === 0) continue;
+      if (isZeroQuota && !usage.has(memberId)) continue;
       expectedMembers++;
       const relevant = [];
       for (const [devId, meta] of knownDevices.entries()) {

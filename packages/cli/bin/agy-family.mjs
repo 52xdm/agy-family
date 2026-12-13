@@ -541,19 +541,26 @@ async function uploadUsage({
       return res;
     }
     const acctNote = m.accountStatus === 'verified' ? ' [✓ family account]' : '';
-    const isZeroQuota = m.quotaPct === 0;
+    const subU = m.quotaMode === 'subscription' ? m.subscriptionUsage || null : null;
+    const subPools = subU ? [subU.gemini, subU.thirdParty].filter((p) => p?.available) : [];
+    const allPoolsUnlimited = subPools.length > 0 && subPools.every((p) => p.unlimited);
+    const hasOtherEnabledPool = subPools.some((p) => p.unlimited || (p.quotaPct !== null && p.quotaPct !== undefined && Number(p.quotaPct) > 0));
+    const isZeroQuota = m.quotaPct === 0 && !allPoolsUnlimited;
+    const isWebOnlyZero = isZeroQuota && !hasOtherEnabledPool;
     // Subscription mode reports the limiting weekly pool's share; name it when known.
     const poolTag = m.quotaMode === 'subscription' && m.limitingQuotaPool
       ? (m.limitingQuotaPool === 'thirdParty' ? ' Claude' : ' Gemini')
       : '';
     const quotaSummary = m.quotaStatus === 'pending' ? 'Personal share pending reconciliation' :
-      isZeroQuota
-        ? (m.quotaMode === 'subscription'
-            ? `0% quota share (web-only) · consumed ${m.poolUsedPct ?? 0}% of pool (ref $${Number(m.dailyUsedUsd || 0).toFixed(2)})`
-            : `0% quota share (web-only) · share ${m.sharePct ?? 0}% (ref $${Number(m.dailyUsedUsd || 0).toFixed(2)})`)
-        : m.quotaMode === 'subscription'
-          ? `Estimated${poolTag} weekly limit used ${m.quotaUsedPct ?? 0}% (pool ${m.poolUsedPct ?? 0}% / quota ${m.quotaPct ?? 100}% · today ref $${Number(m.dailyUsedUsd || 0).toFixed(2)})`
-          : `Today share ${m.sharePct ?? 0}% (quota ${m.quotaPct ?? 100}% · ref $${Number(m.dailyUsedUsd || 0).toFixed(2)})`;
+      allPoolsUnlimited
+        ? `Unlimited weekly quota (today ref $${Number(m.dailyUsedUsd || 0).toFixed(2)})`
+        : isZeroQuota
+          ? (m.quotaMode === 'subscription'
+              ? `0%${poolTag} quota share${isWebOnlyZero ? ' (web-only)' : ''} · consumed ${m.poolUsedPct ?? 0}% of pool (ref $${Number(m.dailyUsedUsd || 0).toFixed(2)})`
+              : `0% quota share (web-only) · share ${m.sharePct ?? 0}% (ref $${Number(m.dailyUsedUsd || 0).toFixed(2)})`)
+          : m.quotaMode === 'subscription'
+            ? `Estimated${poolTag} weekly limit used ${m.quotaUsedPct ?? 0}% (pool ${m.poolUsedPct ?? 0}% / quota ${m.quotaPct ?? 100}% · today ref $${Number(m.dailyUsedUsd || 0).toFixed(2)})`
+            : `Today share ${m.sharePct ?? 0}% (quota ${m.quotaPct ?? 100}% · ref $${Number(m.dailyUsedUsd || 0).toFixed(2)})`;
     console.log(
       `${logPrefix}✓ Synced ${res.acceptedBuckets}/${stats.totalBuckets} buckets (${payload.syncMode}) as "${m.name || cfg.memberName || 'member'}"${acctNote} · ${quotaSummary}`,
     );
@@ -565,7 +572,7 @@ async function uploadUsage({
     }
     if (m.quotaStatus === 'over') {
       const msg = isZeroQuota
-        ? `⚠ Your quota share is set to 0% (web-only / no Antigravity pool share), but Antigravity usage (${m.quotaMode === 'subscription' ? `pool ${m.poolUsedPct ?? 0}%` : `share ${m.sharePct ?? 0}%`}) was detected.`
+        ? `⚠ Your${poolTag} quota share is set to 0%${isWebOnlyZero ? ' (web-only / no Antigravity pool share)' : ''}, but usage (${m.quotaMode === 'subscription' ? `pool ${m.poolUsedPct ?? 0}%` : `share ${m.sharePct ?? 0}%`}) was detected.`
         : m.quotaMode === 'subscription'
           ? `⚠ Weekly subscription limit (${m.quotaUsedPct ?? 0}% of your ${m.quotaPct ?? 100}%${poolTag} share) is over quota.`
           : `⚠ Usage share (${m.sharePct ?? 0}%) is above allocated family quota (${m.quotaPct ?? 100}%).`;
@@ -1573,7 +1580,7 @@ async function main() {
     const mqLine = formatMasterQuotaLine(board.masterSubscriptionQuota);
     if (mqLine) console.log(`  ${sanitizeCliText(mqLine, 200)}`);
     for (const w of s.quotaWindows || []) {
-      if (w.status === 'pending' && (w.reason === 'no-matching-usage' || String(w.pool || '').endsWith('weekly'))) {
+      if (!w.unlimited && w.status === 'pending' && (w.reason === 'no-matching-usage' || String(w.pool || '').endsWith('weekly'))) {
         const hasUsage = (Number(w.tokens) || 0) > 0 || (Number(w.steps) || 0) > 0;
         const prefix = w.reason === 'coverage' && hasUsage ? 'Quota estimating' : 'Family quota pending';
         console.log(`  ${prefix} · ${formatPendingWindow(w, 'en')}`);
@@ -1596,7 +1603,20 @@ async function main() {
             ? ' [✓ family acct]'
             : '';
       const shareStr = `${Number(m.sharePct || 0).toFixed(1)}%`.padStart(6);
-      const quotaStr = `quota ${Number(m.quotaPct ?? 100).toFixed(1)}%`.padEnd(13);
+      const su = s.quotaMode === 'subscription' ? m.subscriptionUsage || null : null;
+      const gP = su?.gemini?.available ? su.gemini : null;
+      const cP = su?.thirdParty?.available ? su.thirdParty : null;
+      let quotaRaw = `quota ${Number(m.quotaPct ?? 100).toFixed(1)}%`;
+      if (gP || cP) {
+        const availPools = [gP, cP].filter(Boolean);
+        if (availPools.every((p) => p.unlimited)) {
+          quotaRaw = 'quota ∞';
+        } else if (gP && cP && (gP.unlimited || cP.unlimited || gP.quotaPct !== cP.quotaPct)) {
+          const fmtP = (p) => (p.unlimited ? '∞' : `${Number(p.quotaPct ?? 0)}%`);
+          quotaRaw = `quota G ${fmtP(gP)}/C ${fmtP(cP)}`;
+        }
+      }
+      const quotaStr = quotaRaw.padEnd(13);
       console.log(
         `  ${(sanitizeCliText(m.name, 40) + role).padEnd(18)} ${shareStr} of reported usage (${Number(m.usedTokens || 0)} tokens · ${Number(m.steps || 0)} steps · ${quotaStr} · ref $${Number(m.usedUsd || 0).toFixed(2)})  ${m.online ? 'online' : 'offline'}${acctFlag}${flag}`,
       );

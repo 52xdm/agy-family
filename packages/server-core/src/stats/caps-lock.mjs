@@ -415,6 +415,14 @@ export function evaluateMemberLockState({
       if (gDeferred) deferredPools.push('gemini');
       if (cDeferred) deferredPools.push('thirdParty');
 
+      const scopedPending = (...pools) => {
+        const activePools = pools.filter(Boolean);
+        const explicit = collectUniquePendingNames(...activePools.map((p) => p.pendingMembers));
+        if (explicit.length > 0) return explicit;
+        const hasExplicitArrays = activePools.some((p) => Array.isArray(p.pendingMembers));
+        return hasExplicitArrays ? [] : fallbackPending;
+      };
+
       if (gLockable || cLockable || confirmedCapOver) {
         const quotaTriggered = gLockable || cLockable;
         let lockedPools = null;
@@ -424,16 +432,17 @@ export function evaluateMemberLockState({
 
         if (quotaTriggered && !confirmedCapOver) {
           // Scope the lock to the exceeded pool unless the other pool is also a 0% share (nothing left to keep open).
-          if (!gZero && cLockable && !gLockable && gAvail) {
+          // Treat an explicitly unlimited other pool as open even if its gauge has not been reported yet.
+          if (!gZero && cLockable && !gLockable && (gAvail || gPool?.unlimited)) {
             lockedPools = ['thirdParty'];
             effectiveResetAt = tpPool.resetAt || resetAt;
             lockProvisional = cProvisional;
-            lockPendingMembers = cProvisional ? collectUniquePendingNames(tpPool.pendingMembers, fallbackPending) : [];
-          } else if (!cZero && gLockable && !cLockable && cAvail) {
+            lockPendingMembers = cProvisional ? scopedPending(tpPool) : [];
+          } else if (!cZero && gLockable && !cLockable && (cAvail || tpPool?.unlimited)) {
             lockedPools = ['gemini'];
             effectiveResetAt = gPool.resetAt || resetAt;
             lockProvisional = gProvisional;
-            lockPendingMembers = gProvisional ? collectUniquePendingNames(gPool.pendingMembers, fallbackPending) : [];
+            lockPendingMembers = gProvisional ? scopedPending(gPool) : [];
           } else {
             effectiveResetAt =
               (gLockable && !cLockable ? gPool.resetAt : cLockable && !gLockable ? tpPool.resetAt : resetAt) ||
@@ -442,14 +451,21 @@ export function evaluateMemberLockState({
               resetAt;
             lockProvisional = Boolean((gLockable && gProvisional) || (cLockable && cProvisional));
             lockPendingMembers = lockProvisional
-              ? collectUniquePendingNames(
-                  gLockable && gProvisional ? gPool.pendingMembers : null,
-                  cLockable && cProvisional ? tpPool.pendingMembers : null,
-                  fallbackPending,
-                )
+              ? scopedPending(gLockable && gProvisional ? gPool : null, cLockable && cProvisional ? tpPool : null)
               : [];
           }
         }
+
+        const lockedPoolKey = lockedPools?.length === 1 ? lockedPools[0] : null;
+        const lockedPoolObj = lockedPoolKey === 'gemini' ? gPool : lockedPoolKey === 'thirdParty' ? tpPool : null;
+        const poolQuota = lockedPoolObj
+          ? {
+              poolKey: lockedPoolKey,
+              quotaPct: lockedPoolObj.quotaPct ?? quotaPct ?? null,
+              poolUsedPct: lockedPoolObj.memberPoolPct ?? null,
+              quotaUsedPct: lockedPoolObj.quotaUsedPct ?? null,
+            }
+          : null;
 
         return {
           locked: true,
@@ -461,6 +477,7 @@ export function evaluateMemberLockState({
           lockedAt: null,
           capReason: confirmedCapOver ? String(capReason || '') : '',
           ...(lockedPools ? { lockedPools } : {}),
+          ...(poolQuota ? { poolQuota } : {}),
           ...(lockProvisional ? { provisional: true } : {}),
           ...(lockProvisional && lockPendingMembers.length ? { pendingMembers: lockPendingMembers } : {}),
           ...(deferredPools.length ? { deferredPools } : {}),
@@ -469,11 +486,7 @@ export function evaluateMemberLockState({
       }
 
       if (gDeferred || cDeferred) {
-        const deferPending = collectUniquePendingNames(
-          gDeferred ? gPool.pendingMembers : null,
-          cDeferred ? tpPool.pendingMembers : null,
-          fallbackPending,
-        );
+        const deferPending = scopedPending(gDeferred ? gPool : null, cDeferred ? tpPool : null);
         return {
           locked: false,
           source: 'none',

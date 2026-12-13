@@ -765,24 +765,39 @@ export function computeSubscriptionQuotaAllocation({
     const gemini = evaluatePool('gemini', 'gemini-weekly');
     const thirdParty = evaluatePool('thirdParty', '3p-weekly');
     // Ties (e.g. no usage yet) favour the pool with the larger share, so a single disabled (0%) pool never
-    // makes the member look like a web-only 0% member at the top level.
+    // makes the member look like a web-only 0% member at the top level. Strictly prioritize 'over' before
+    // 'warn' so a pool at 100.04% (display-rounded to 100, status='over') is never masked by a larger 100.0% 'warn' pool.
     const ranked = [gemini, thirdParty].filter((p) => p.available && !p.unlimited)
       .sort((a, b) => (b.quotaUsedPct ?? -1) - (a.quotaUsedPct ?? -1) || b.quotaPct - a.quotaPct);
-    const limiting = ranked.find((p) => p.status === 'over' || p.status === 'warn') || ranked.find((p) => p.status === 'pending') || ranked[0];
+    const limiting =
+      ranked.find((p) => p.status === 'over') ||
+      ranked.find((p) => p.status === 'warn') ||
+      ranked.find((p) => p.status === 'pending') ||
+      ranked[0];
     // Every available pool unlimited: nothing to judge, the member is simply ok.
     const allUnlimited = !limiting && [gemini, thirdParty].some((p) => p.available);
     const isPending = !allUnlimited && (!limiting || limiting.status === 'pending');
-    const isProvisional = Boolean(isPending || limiting?.provisional || weeklyWaitingForDevices);
+    // Scope member-level provisionality to the limiting pool itself (or overall waiting when neither pool
+    // has reached over/warn yet), so coverage lag on one pool never masks a confirmed over/warn on the other.
+    const isProvisional = Boolean(
+      isPending ||
+        limiting?.provisional ||
+        (!allUnlimited && limiting?.status === 'ok' && weeklyWaitingForDevices),
+    );
     const pendingMemberSet = new Set();
-    for (const p of [gemini, thirdParty]) {
-      if (p.available && p.provisional && Array.isArray(p.pendingMembers)) {
-        for (const name of p.pendingMembers) pendingMemberSet.add(name);
+    if (limiting?.provisional && Array.isArray(limiting.pendingMembers)) {
+      for (const name of limiting.pendingMembers) pendingMemberSet.add(name);
+    } else if (isProvisional) {
+      for (const p of [gemini, thirdParty]) {
+        if (p.available && p.provisional && Array.isArray(p.pendingMembers)) {
+          for (const name of p.pendingMembers) pendingMemberSet.add(name);
+        }
       }
-    }
-    if (pendingMemberSet.size === 0 && weeklyWaitingForDevices) {
-      for (const w of limitedWeekly) {
-        if (w.reason === 'coverage' && Array.isArray(w.uncoveredMembers)) {
-          for (const name of w.uncoveredMembers) pendingMemberSet.add(name);
+      if (pendingMemberSet.size === 0 && weeklyWaitingForDevices) {
+        for (const w of limitedWeekly) {
+          if (w.reason === 'coverage' && Array.isArray(w.uncoveredMembers)) {
+            for (const name of w.uncoveredMembers) pendingMemberSet.add(name);
+          }
         }
       }
     }

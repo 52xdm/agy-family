@@ -6449,4 +6449,310 @@ test('combined #23 + #24 + #25 interactions: per-pool alert shares under full-sy
   const html = renderDashboardHtml();
   assert.ok(html.includes("avail.every((p) => p.unlimited)) return '∞'"));
   assert.ok(html.includes('!w.unlimited'));
+  assert.ok(html.includes('ADMIN_QUOTA_SCOPES'));
+  assert.ok(html.includes('data-batch-scope'));
+  assert.ok(html.includes('batchClearOverridesChk'));
+  assert.ok(html.includes('const pQuota = pObj.quotaPct ?? qPct;'));
+  assert.ok(html.includes('const pLim = pObj?.quotaPct ?? me.quotaPct;'));
+});
+
+test('audit regressions (#2-#6): hosted fork upgrade re-baseline, 0%-pool coverage isolation, confirmed cross-pool alerts, over-vs-warn tie-break, and unlimited unavailable pool lock', async (t) => {
+  const { assessQuotaWindows } = await import('../packages/server-core/src/usage-coverage.mjs');
+  const { computeSubscriptionQuotaAllocation } = await import('../packages/server-core/src/stats/quota-reconcile.mjs');
+  const { evaluateMemberLockState } = await import('../packages/server-core/src/stats/caps-lock.mjs');
+  const { maybeAlertMemberQuotaThresholds } = await import('../packages/server-core/src/quota-alerts.mjs');
+
+  let now = Date.UTC(2026, 11, 13, 12, 30, 0);
+  const curHour = Math.floor(now / 3_600_000) * 3_600_000;
+  const resetAt = now + 5 * 86_400_000;
+
+  // 1. Finding #4: Member with Gemini=50% / Claude=0% using ONLY Gemini must NOT stall Claude coverage!
+  const covRes = assessQuotaWindows({
+    quota: {
+      configured: true,
+      observedAt: now,
+      gemini: { weeklyPct: 80, weeklyResetAt: resetAt },
+      thirdParty: { weeklyPct: 50, weeklyResetAt: resetAt },
+    },
+    changes: [],
+    devices: [
+      { member_id: 'alice', device_id: 'dev_a', last_seen_at: now - 600_000, through_at: now - 600_000 },
+      { member_id: 'bob', device_id: 'dev_b', last_seen_at: now, through_at: now },
+    ],
+    members: [
+      { id: 'alice', name: 'Alice', active: 1 },
+      { id: 'bob', name: 'Bob', active: 1 },
+    ],
+    buckets: [
+      { member_id: 'alice', device_id: 'dev_a', bucket_hour_ms: curHour, model: 'Gemini 4 Hydrogen', input_tokens: 1_000_000, output_tokens: 100_000, cache_read_tokens: 0, steps: 20, est_usd: 2.25 },
+      { member_id: 'bob', device_id: 'dev_b', bucket_hour_ms: curHour, model: 'Claude Opus 4.6', input_tokens: 1_000_000, output_tokens: 100_000, cache_read_tokens: 0, steps: 20, est_usd: 10 },
+    ],
+    classify: (m) => (String(m).includes('Claude') ? 'thirdParty' : 'gemini'),
+    costOf: (b) => b.est_usd,
+    now,
+    quotasByPool: {
+      gemini: new Map([['alice', { quotaPct: 50 }], ['bob', { quotaPct: 50 }]]),
+      thirdParty: new Map([['alice', { quotaPct: 0 }], ['bob', { quotaPct: 100 }]]),
+    },
+  });
+  assert.equal(covRes['3p-weekly'].info.status, 'ready', '0%-Claude member using only Gemini must not stall Claude coverage');
+  assert.deepEqual(covRes['3p-weekly'].info.uncoveredMembers, []);
+  assert.equal(covRes['gemini-weekly'].info.status, 'pending', 'Alice still counts for Gemini coverage where she has 50% share');
+
+  // 2. Finding #5: 100.04% over (display 100) on smaller pool must beat 100.0% warn (display 100) on larger pool!
+  //    Gemini pool consumed = 40%; Bob's weight = 5002 / 10000 -> rawMemberPoolPct = 20.008% / 20% = 100.04% (over, roundPct=100).
+  const tieAlloc = computeSubscriptionQuotaAllocation({
+    masterSubscriptionQuota: {
+      configured: true,
+      observedAt: now,
+      gemini: { weeklyPct: 60, weeklyResetAt: resetAt },
+      thirdParty: { weeklyPct: 40, weeklyResetAt: resetAt }, // 60% consumed -> Bob 100% weight -> 60 / 60 = 100.0% (warn, roundPct=100)
+    },
+    buckets: [
+      { member_id: 'bob', device_id: 'dev_b', bucket_hour_ms: curHour, model: 'Gemini 4 Hydrogen', input_tokens: 5_002_000, output_tokens: 0, cache_read_tokens: 0, steps: 50, est_usd: 5.002 },
+      { member_id: 'alice', device_id: 'dev_a', bucket_hour_ms: curHour, model: 'Gemini 4 Hydrogen', input_tokens: 4_998_000, output_tokens: 0, cache_read_tokens: 0, steps: 50, est_usd: 4.998 },
+      { member_id: 'bob', device_id: 'dev_b', bucket_hour_ms: curHour, model: 'Claude Opus 4.6', input_tokens: 1_000_000, output_tokens: 0, cache_read_tokens: 0, steps: 10, est_usd: 5 },
+    ],
+    membersRaw: [
+      { id: 'alice', name: 'Alice', active: 1 },
+      { id: 'bob', name: 'Bob', active: 1 },
+    ],
+    devices: [
+      { member_id: 'alice', device_id: 'dev_a', last_seen_at: now, through_at: now },
+      { member_id: 'bob', device_id: 'dev_b', last_seen_at: now, through_at: now },
+    ],
+    quotasByPool: {
+      gemini: new Map([['alice', { quotaPct: 80, isAutoQuota: false }], ['bob', { quotaPct: 20, isAutoQuota: false }]]),
+      thirdParty: new Map([['alice', { quotaPct: 40, isAutoQuota: false }], ['bob', { quotaPct: 60, isAutoQuota: false }]]),
+    },
+    settings: { warnPct: 80 },
+    now,
+  });
+  const tieBob = tieAlloc.byMemberId.get('bob');
+  assert.equal(tieBob.gemini.status, 'over');
+  assert.equal(tieBob.gemini.quotaUsedPct, 100);
+  assert.equal(tieBob.thirdParty.status, 'warn');
+  assert.equal(tieBob.thirdParty.quotaUsedPct, 100);
+  assert.equal(tieBob.limitingPool, 'gemini', 'over pool must take precedence over warn pool even when rounded quotaUsedPct ties at 100');
+  assert.equal(tieBob.quotaStatus, 'over');
+
+  // 3. Finding #6: Unlimited Gemini with gauge unavailable + Claude over -> scoped Claude lock (NOT full lock!)
+  const unavailUnlimLock = evaluateMemberLockState({
+    member: { role: 'member' },
+    settings: { overQuotaAction: 'auto-lock', autoLockRequireFullSync: false },
+    quotaMode: 'subscription',
+    quotaStatus: 'over',
+    quotaProvisional: false,
+    quotaPct: 20,
+    subscriptionUsage: {
+      gemini: { poolKey: 'gemini', available: false, unlimited: true, status: 'ok', quotaPct: 50 },
+      thirdParty: { poolKey: 'thirdParty', available: true, unlimited: false, status: 'over', provisional: false, pendingMembers: [], quotaPct: 20, memberPoolPct: 30, quotaUsedPct: 150, resetAt },
+    },
+    now,
+  });
+  assert.equal(unavailUnlimLock.locked, true);
+  assert.deepEqual(unavailUnlimLock.lockedPools, ['thirdParty'], 'unavailable unlimited Gemini pool must keep Gemini unlocked');
+  assert.deepEqual(unavailUnlimLock.poolQuota, { poolKey: 'thirdParty', quotaPct: 20, poolUsedPct: 30, quotaUsedPct: 150 });
+
+  // 4. Finding #3: Confirmed Claude auto-lock & webhook alert must NOT be swallowed when Gemini has coverage lag!
+  const alertDb = createSqliteAdapter(':memory:');
+  t.after(() => alertDb.close());
+  await ensureSchema(alertDb);
+  const crossAlloc = computeSubscriptionQuotaAllocation({
+    masterSubscriptionQuota: {
+      configured: true,
+      observedAt: now,
+      gemini: { weeklyPct: 85, weeklyResetAt: resetAt },
+      thirdParty: { weeklyPct: 50, weeklyResetAt: resetAt },
+    },
+    buckets: [
+      { member_id: 'alice', device_id: 'dev_a', bucket_hour_ms: curHour, model: 'Gemini 4 Hydrogen', input_tokens: 1_000_000, output_tokens: 0, cache_read_tokens: 0, steps: 5, est_usd: 1.5 },
+      { member_id: 'bob', device_id: 'dev_b', bucket_hour_ms: curHour, model: 'Claude Opus 4.6', input_tokens: 2_000_000, output_tokens: 0, cache_read_tokens: 0, steps: 20, est_usd: 10 },
+    ],
+    membersRaw: [
+      { id: 'alice', name: 'Alice', active: 1 },
+      { id: 'bob', name: 'Bob', active: 1 },
+    ],
+    devices: [
+      { member_id: 'alice', device_id: 'dev_a', last_seen_at: now - 600_000, through_at: now - 600_000 },
+      { member_id: 'bob', device_id: 'dev_b', last_seen_at: now, through_at: now },
+    ],
+    quotasByPool: {
+      gemini: new Map([['alice', { quotaPct: 50, isAutoQuota: false }], ['bob', { quotaPct: 50, isAutoQuota: false }]]),
+      thirdParty: new Map([['alice', { quotaPct: 0, isAutoQuota: false }], ['bob', { quotaPct: 30, isAutoQuota: false }]]),
+    },
+    settings: { warnPct: 80 },
+    now,
+  });
+  const crossBob = crossAlloc.byMemberId.get('bob');
+  assert.equal(crossBob.limitingPool, 'thirdParty');
+  assert.equal(crossBob.provisional, false, 'confirmed Claude overage must not be marked provisional due to Gemini coverage lag');
+  const crossLock = evaluateMemberLockState({
+    member: { role: 'member' },
+    settings: { overQuotaAction: 'auto-lock', autoLockRequireFullSync: false },
+    quotaMode: 'subscription',
+    quotaStatus: crossBob.quotaStatus,
+    quotaProvisional: crossBob.provisional,
+    quotaPct: crossBob.quotaPct,
+    subscriptionUsage: crossBob,
+    now,
+  });
+  assert.equal(crossLock.locked, true);
+  assert.equal(crossLock.provisional, undefined);
+  assert.deepEqual(crossLock.lockedPools, ['thirdParty']);
+  await maybeAlertMemberQuotaThresholds({
+    db: alertDb,
+    settings: { boardTitle: 'Test', overQuotaAction: 'auto-lock', autoLockRequireFullSync: false },
+    now,
+    targetMembers: [{
+      id: 'bob',
+      name: 'Bob',
+      quotaStatus: crossBob.quotaStatus,
+      quotaProvisional: true, // Even if caller passes stale true, per-pool check still fires confirmed Claude lock alert!
+      quotaPct: crossBob.quotaPct,
+      limitingQuotaPool: crossBob.limitingPool,
+      poolUsedPct: crossBob.poolUsedPct,
+      quotaUsedPct: crossBob.quotaUsedPct,
+      subscriptionUsage: crossBob,
+      lock: crossLock,
+    }],
+    todayBoard: { summary: { quotaMode: 'subscription', subscriptionPools: crossAlloc.pools } },
+  });
+  const sentAlerts = await alertDb.all('SELECT alert_key, summary FROM alert_log');
+  assert.equal(sentAlerts.length, 1);
+  assert.match(sentAlerts[0].summary, /Claude.*暂停该成员的 Claude/);
+
+  // 5. Finding #2: Upgrading <=0.7.7 -> >=0.7.8 with forked t3code buckets cleanly re-baselines without false tamper alerts!
+  const upgDb = createSqliteAdapter(':memory:');
+  t.after(() => upgDb.close());
+  const upgApp = createApp({ db: upgDb, adminKey: 'upg-key', publicBaseUrl: 'https://upg.example.test', nowFn: () => now });
+  const upgReq = (path, { method = 'GET', body, token } = {}) =>
+    upgApp(new Request(`https://upg.example.test${path}`, {
+      method,
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : { 'X-Admin-Key': 'upg-key' }),
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    }));
+  const devUser = await (await upgReq('/api/admin/members', { method: 'POST', body: { name: 'T3User', quotaPct: 50 } })).json();
+
+  // Seed inflated pre-0.7.8 t3code sync in the CURRENT hour (200 steps across 4 DBs, 2 sessions of 100 steps each)
+  const seed077 = await (await upgReq('/api/sync', {
+    method: 'POST',
+    token: devUser.token,
+    body: {
+      deviceId: 't3_dev_1',
+      client: { kind: 'cli', version: '0.7.7' },
+      syncMode: 'full',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 31,
+      odometer: { dbFiles: 4, allTimeSteps: 200, allTimeTokens: 10_000_000 },
+      sessionWatermarks: [
+        { id: 'aaaaaaaa1111', steps: 100, tokens: 5_000_000, lastTsMs: now },
+        { id: 'bbbbbbbb2222', steps: 100, tokens: 5_000_000, lastTsMs: now },
+      ],
+      buckets: [
+        { hourMs: curHour, source: 't3code', model: 'Gemini 4 Hydrogen', inputTokens: 6_000_000, outputTokens: 200_000, cacheReadTokens: 3_800_000, steps: 200 },
+      ],
+    },
+  })).json();
+  assert.equal(seed077.ok, true);
+
+  // Upgrade to 0.7.8: same 4 DBs, deduplicated to 110 steps (parent=100, fork=10) in the CURRENT hour!
+  now += 60_000;
+  const upg078 = await (await upgReq('/api/sync', {
+    method: 'POST',
+    token: devUser.token,
+    body: {
+      deviceId: 't3_dev_1',
+      client: { kind: 'cli', version: '0.7.8' },
+      syncMode: 'delta',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 31,
+      odometer: { dbFiles: 4, allTimeSteps: 110, allTimeTokens: 5_500_000 },
+      sessionWatermarks: [
+        { id: 'aaaaaaaa1111', steps: 100, tokens: 5_000_000, lastTsMs: now },
+        { id: 'bbbbbbbb2222', steps: 10, tokens: 500_000, lastTsMs: now },
+      ],
+      buckets: [
+        { hourMs: curHour, source: 't3code', model: 'Gemini 4 Hydrogen', inputTokens: 3_300_000, outputTokens: 110_000, cacheReadTokens: 2_090_000, steps: 110 },
+      ],
+    },
+  })).json();
+  assert.equal(upg078.integrityBlocked, 0, '0.7.7->0.7.8 t3code dedup upgrade must not report integrityBlocked');
+  assert.equal(upg078.blockingIntegrityBlocked, 0);
+  assert.equal(upg078.usageThroughAt, now, 'dedup upgrade must not withhold usageThroughAt or cause 15m backoff');
+  const intAfterUpgrade = await upgDb.all('SELECT kind FROM integrity_events');
+  assert.deepEqual(intAfterUpgrade, [], 'no false bucket.rollback, odometer.shrink, or session.wipe alerts on upgrade');
+  const rebaselinedRow = await upgDb.get('SELECT steps FROM usage_buckets WHERE member_id = ? AND source = ?', [devUser.member.id, 't3code']);
+  assert.equal(rebaselinedRow.steps, 110, 'inflated t3code bucket is safely re-baselined when dbFiles did not shrink');
+
+  // Subsequent genuine turn in the SAME hour (110 -> 115 steps) stays completely clean!
+  now += 60_000;
+  const followUp = await (await upgReq('/api/sync', {
+    method: 'POST',
+    token: devUser.token,
+    body: {
+      deviceId: 't3_dev_1',
+      client: { kind: 'cli', version: '0.7.8' },
+      syncMode: 'delta',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 31,
+      odometer: { dbFiles: 4, allTimeSteps: 115, allTimeTokens: 5_750_000 },
+      sessionWatermarks: [
+        { id: 'aaaaaaaa1111', steps: 100, tokens: 5_000_000, lastTsMs: now },
+        { id: 'bbbbbbbb2222', steps: 15, tokens: 750_000, lastTsMs: now },
+      ],
+      buckets: [
+        { hourMs: curHour, source: 't3code', model: 'Gemini 4 Hydrogen', inputTokens: 3_450_000, outputTokens: 115_000, cacheReadTokens: 2_185_000, steps: 115 },
+      ],
+    },
+  })).json();
+  assert.equal(followUp.integrityBlocked, 0);
+  assert.equal(followUp.usageThroughAt, now);
+  assert.deepEqual(await upgDb.all('SELECT kind FROM integrity_events'), []);
+
+  // Security guard: deleting DB files while upgrading <=0.7.7 -> 0.7.8 MUST NOT re-baseline buckets and MUST still flag odometer.shrink!
+  const devUser2 = await (await upgReq('/api/admin/members', { method: 'POST', body: { name: 'T3DeleteUser', quotaPct: 20 } })).json();
+  await upgReq('/api/sync', {
+    method: 'POST',
+    token: devUser2.token,
+    body: {
+      deviceId: 't3_dev_del',
+      client: { kind: 'cli', version: '0.7.7' },
+      syncMode: 'full',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 31,
+      odometer: { dbFiles: 5, allTimeSteps: 200, allTimeTokens: 10_000_000 },
+      buckets: [
+        { hourMs: curHour, source: 't3code', model: 'Gemini 4 Hydrogen', inputTokens: 6_000_000, outputTokens: 200_000, cacheReadTokens: 3_800_000, steps: 200 },
+      ],
+    },
+  });
+  now += 60_000;
+  await upgReq('/api/sync', {
+    method: 'POST',
+    token: devUser2.token,
+    body: {
+      deviceId: 't3_dev_del',
+      client: { kind: 'cli', version: '0.7.8' },
+      syncMode: 'delta',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 31,
+      odometer: { dbFiles: 2, allTimeSteps: 50, allTimeTokens: 2_500_000 },
+      buckets: [
+        { hourMs: curHour, source: 't3code', model: 'Gemini 4 Hydrogen', inputTokens: 1_500_000, outputTokens: 50_000, cacheReadTokens: 950_000, steps: 50 },
+      ],
+    },
+  });
+  const preservedRow = await upgDb.get('SELECT steps FROM usage_buckets WHERE member_id = ? AND source = ?', [devUser2.member.id, 't3code']);
+  assert.equal(preservedRow.steps, 200, 'deleting DB files during upgrade must preserve MAX() high-water mark');
+  const delEvents = await upgDb.all('SELECT kind FROM integrity_events WHERE member_id = ?', [devUser2.member.id]);
+  assert.ok(delEvents.some((e) => e.kind === 'odometer.shrink'), 'deleting DB files during upgrade must still trigger odometer.shrink');
 });

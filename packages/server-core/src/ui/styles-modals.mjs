@@ -1590,13 +1590,62 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
   .quota-batch-name {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
+    flex-wrap: wrap;
+    gap: 6px;
     font-size: 12px;
     font-weight: 500;
     color: var(--ink);
     min-width: 0;
     word-break: break-word;
   }
+  .quota-scope-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--r-sm);
+    background: var(--canvas-soft);
+    border: 1px solid var(--hairline);
+  }
+  .quota-scope-tab {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 7px;
+    border-radius: calc(var(--r-sm) - 2px);
+    cursor: pointer;
+    line-height: 1.4;
+    transition: background .12s ease, color .12s ease;
+  }
+  .quota-scope-tab:hover { color: var(--ink); }
+  .quota-scope-tab.is-active {
+    background: var(--surface-card);
+    color: var(--ink);
+    box-shadow: 0 1px 2px rgba(0,0,0,.06);
+  }
+  .quota-batch-override-tag {
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--muted);
+    background: var(--canvas-soft);
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-pill);
+    padding: 0 5px;
+    line-height: 1.5;
+    white-space: nowrap;
+  }
+  .quota-batch-clear-chk {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--body);
+    cursor: pointer;
+    user-select: none;
+  }
+  .quota-batch-clear-chk input { margin: 0; cursor: pointer; }
   .quota-batch-inp-wrap {
     display: inline-flex;
     align-items: center;

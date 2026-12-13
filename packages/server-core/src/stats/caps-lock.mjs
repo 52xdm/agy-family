@@ -389,8 +389,13 @@ export function evaluateMemberLockState({
       const cOver = cAvail && tpPool.status === 'over';
       const gProvisional = Boolean(gPool?.provisional);
       const cProvisional = Boolean(tpPool?.provisional);
-      const gSubstantial = gOver && gProvisional && isSubstantialProvisionalPoolUsage(gPool, { isZeroQuota });
-      const cSubstantial = cOver && cProvisional && isSubstantialProvisionalPoolUsage(tpPool, { isZeroQuota });
+      // Pools may carry their own share (`quota_pct_gemini` / `quota_pct_3p`); older payloads fall back to the member share.
+      const poolIsZero = (pool) =>
+        pool?.quotaPct !== null && pool?.quotaPct !== undefined ? Number(pool.quotaPct) === 0 : isZeroQuota;
+      const gZero = poolIsZero(gPool);
+      const cZero = poolIsZero(tpPool);
+      const gSubstantial = gOver && gProvisional && isSubstantialProvisionalPoolUsage(gPool, { isZeroQuota: gZero });
+      const cSubstantial = cOver && cProvisional && isSubstantialProvisionalPoolUsage(tpPool, { isZeroQuota: cZero });
       const gLockable = gOver && (!gProvisional || gSubstantial);
       const cLockable = cOver && (!cProvisional || cSubstantial);
       const gDeferred = gOver && !gLockable;
@@ -407,12 +412,13 @@ export function evaluateMemberLockState({
         let lockPendingMembers = [];
 
         if (quotaTriggered && !confirmedCapOver) {
-          if (!isZeroQuota && cLockable && !gLockable && gAvail) {
+          // Scope the lock to the exceeded pool unless the other pool is also a 0% share (nothing left to keep open).
+          if (!gZero && cLockable && !gLockable && gAvail) {
             lockedPools = ['thirdParty'];
             effectiveResetAt = tpPool.resetAt || resetAt;
             lockProvisional = cProvisional;
             lockPendingMembers = cProvisional ? collectUniquePendingNames(tpPool.pendingMembers, fallbackPending) : [];
-          } else if (!isZeroQuota && gLockable && !cLockable && cAvail) {
+          } else if (!cZero && gLockable && !cLockable && cAvail) {
             lockedPools = ['gemini'];
             effectiveResetAt = gPool.resetAt || resetAt;
             lockProvisional = gProvisional;

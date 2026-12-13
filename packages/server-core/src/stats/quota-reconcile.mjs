@@ -3,7 +3,7 @@
 
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
 import { assessQuotaWindows } from '../usage-coverage.mjs';
-import { computeBucketCostParts, DAY_MS, HOUR_MS, roundPct, roundUsd } from './pricing-format.mjs';
+import { computeBucketCostParts, DAY_MS, HOUR_MS, roundPct, roundQuotaDisplayPct, roundUsd } from './pricing-format.mjs';
 
 const QUOTA_EPOCH_SENTINEL_MS = 86_400_000;
 
@@ -560,6 +560,40 @@ export async function loadAllSubscriptionQuotas(db, now = Date.now(), membersRaw
   }
 }
 
+/** Member columns holding the optional per-pool share override (`NULL` = inherit `quota_pct`). */
+export const MEMBER_POOL_QUOTA_COLUMNS = Object.freeze({ gemini: 'quota_pct_gemini', thirdParty: 'quota_pct_3p' });
+const MEMBER_POOL_QUOTA_FIELDS = Object.freeze({ gemini: 'quotaPctGemini', thirdParty: 'quotaPct3p' });
+
+/** Parse a stored share percentage: `null` when unset / invalid, otherwise a number `>= 0`. */
+export function parsePinnedQuotaPct(rawVal) {
+  if (rawVal === null || rawVal === undefined || rawVal === '') return null;
+  const num = Number(rawVal);
+  return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
+function memberPoolQuotaOverride(m, pool) {
+  const column = MEMBER_POOL_QUOTA_COLUMNS[pool];
+  if (!column) return null;
+  return m[column] !== undefined ? m[column] : m[MEMBER_POOL_QUOTA_FIELDS[pool]];
+}
+
+/**
+ * Resolve a member row's manually pinned share for one scope: `null` scope = total `quota_pct`,
+ * `'gemini'` / `'thirdParty'` = that pool's override falling back to `quota_pct`. Returns `null` for auto.
+ */
+export function memberPinnedQuotaPct(m, pool = null) {
+  if (!m) return null;
+  return parsePinnedQuotaPct(memberPoolQuotaOverride(m, pool)) ?? parsePinnedQuotaPct(m.quota_pct !== undefined ? m.quota_pct : m.quotaPct);
+}
+
+/** Per-pool share allocation for subscription mode; each pool independently sums to 100%. */
+export function resolveFamilyPoolQuotas(membersRaw = []) {
+  return {
+    gemini: resolveFamilyQuotas(membersRaw, { pool: 'gemini' }),
+    thirdParty: resolveFamilyQuotas(membersRaw, { pool: 'thirdParty' }),
+  };
+}
+
 /**
  * Resolve per-member percentage quota allocation across active family members.
  * - Members with explicit `quota_pct > 0` keep their pinned percentage.
@@ -567,16 +601,17 @@ export async function loadAllSubscriptionQuotas(db, now = Date.now(), membersRaw
  *   and are excluded from automatic remainder splitting.
  * - Members with `quota_pct == null` (default) automatically split the remaining `(100 - pinnedSum)%` equally.
  * - If pinned percentages exceed 100%, positive shares are normalized proportionally to 100% while `0%` stays `0%`.
+ * - `pool` (`'gemini'` / `'thirdParty'`, subscription mode only) resolves that weekly pool on its own: a member's
+ *   `quota_pct_gemini` / `quota_pct_3p` override wins when set (`0` disables the pool), otherwise `quota_pct` applies.
  */
-export function resolveFamilyQuotas(membersRaw = []) {
+export function resolveFamilyQuotas(membersRaw = [], { pool = null } = {}) {
   const active = (membersRaw || []).filter((m) => m && (m.active === undefined || Boolean(m.active)));
   const result = new Map();
   if (active.length === 0) return result;
 
   const entries = active.map((m) => {
-    const rawVal = m.quota_pct !== undefined ? m.quota_pct : m.quotaPct;
-    const num = rawVal === null || rawVal === undefined || rawVal === '' ? NaN : Number(rawVal);
-    const hasCustom = Number.isFinite(num) && num >= 0;
+    const num = memberPinnedQuotaPct(m, pool);
+    const hasCustom = num !== null;
     return {
       id: m.id,
       pinnedPct: hasCustom ? Math.min(100, Math.max(0, num)) : null,
@@ -646,14 +681,16 @@ export function classifyQuotaPoolForModel(rawModel) {
  *   consumption resets automatically to 0% while all historical `usage_buckets` stay intact in the DB.
  */
 export function computeSubscriptionQuotaAllocation({
-  masterSubscriptionQuota, buckets = [], membersRaw = [], devices = [], changes = [], quotasMap = new Map(), settings = {}, now = Date.now(),
+  masterSubscriptionQuota, buckets = [], membersRaw = [], devices = [], changes = [], quotasMap = new Map(), quotasByPool = null, settings = {}, now = Date.now(),
 } = {}) {
   const members = membersRaw.filter((m) => m && (m.active === undefined || m.active));
+  // Each weekly pool may carry its own member shares (`resolveFamilyPoolQuotas`); fall back to the shared `quotasMap`.
+  const poolQuotas = { gemini: quotasByPool?.gemini || quotasMap, thirdParty: quotasByPool?.thirdParty || quotasMap };
   const costOf = (b) => {
     const parts = computeBucketCostParts(b, settings);
     return parts.inputUsd + parts.outputUsd + parts.cacheReadUsd;
   };
-  const windows = assessQuotaWindows({ quota: masterSubscriptionQuota, changes, devices, members, buckets, now, quotasMap,
+  const windows = assessQuotaWindows({ quota: masterSubscriptionQuota, changes, devices, members, buckets, now, quotasByPool: poolQuotas,
     classify: (model) => classifyQuotaPoolForModel(normalizeModelName(model)), costOf });
   const quotaWindows = Object.values(windows).map((w) => w.info);
   const active = members.length > 0 && quotaWindows.length > 0;
@@ -664,16 +701,20 @@ export function computeSubscriptionQuotaAllocation({
     resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null } : { available: false };
   const byMemberId = new Map();
   for (const m of members) {
-    const rawQuota = quotasMap.get(m.id)?.quotaPct;
-    const isZeroQuota = rawQuota === 0;
-    const quota = isZeroQuota
-      ? 0
-      : Number.isFinite(rawQuota) && rawQuota > 0
-        ? rawQuota
-        : 100 / members.length;
     const evaluatePool = (poolKey, key) => {
+      const alloc = poolQuotas[poolKey].get(m.id);
+      const rawQuota = alloc?.quotaPct;
+      const isAutoQuota = alloc ? Boolean(alloc.isAutoQuota) : true;
+      const isZeroQuota = rawQuota === 0;
+      const quota = isZeroQuota
+        ? 0
+        : Number.isFinite(rawQuota) && rawQuota > 0
+          ? rawQuota
+          : 100 / members.length;
+      // Exact share drives the maths; the reported share is display-rounded like the top-level `quotaPct`.
+      const quotaPct = roundQuotaDisplayPct(quota);
       const w = windows[key];
-      if (!w) return { available: false, poolKey };
+      if (!w) return { available: false, poolKey, quotaPct, isAutoQuota };
       const { info, totals, usage } = w;
       const consumed = roundPct(100 - info.remainingPct);
       const denom = totals || info;
@@ -702,7 +743,7 @@ export function computeSubscriptionQuotaAllocation({
               ? 'warn'
               : 'ok';
       const pendingMembers = provisional && Array.isArray(info.uncoveredMembers) ? info.uncoveredMembers : [];
-      return { available: true, poolKey, poolRemainingPct: info.remainingPct, poolConsumedPct: consumed,
+      return { available: true, poolKey, quotaPct, isAutoQuota, poolRemainingPct: info.remainingPct, poolConsumedPct: consumed,
         cycleStartMs: info.cycleStartMs, resetAt: info.resetAt, resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null,
         memberPoolPct, quotaUsedPct, status, provisional, basis,
         memberUsd: roundUsd(memberUsage.usd), memberTokens: memberUsage.tokens, memberSteps: memberUsage.steps,
@@ -710,7 +751,10 @@ export function computeSubscriptionQuotaAllocation({
     };
     const gemini = evaluatePool('gemini', 'gemini-weekly');
     const thirdParty = evaluatePool('thirdParty', '3p-weekly');
-    const ranked = [gemini, thirdParty].filter((p) => p.available).sort((a, b) => (b.quotaUsedPct ?? -1) - (a.quotaUsedPct ?? -1));
+    // Ties (e.g. no usage yet) favour the pool with the larger share, so a single disabled (0%) pool never
+    // makes the member look like a web-only 0% member at the top level.
+    const ranked = [gemini, thirdParty].filter((p) => p.available)
+      .sort((a, b) => (b.quotaUsedPct ?? -1) - (a.quotaUsedPct ?? -1) || b.quotaPct - a.quotaPct);
     const limiting = ranked.find((p) => p.status === 'over' || p.status === 'warn') || ranked.find((p) => p.status === 'pending') || ranked[0];
     const isPending = !limiting || limiting.status === 'pending';
     const isProvisional = Boolean(isPending || limiting?.provisional || weeklyWaitingForDevices);
@@ -728,7 +772,10 @@ export function computeSubscriptionQuotaAllocation({
       }
     }
     const pendingMembers = Array.from(pendingMemberSet);
+    // Top-level share mirrors the limiting pool so older clients reading `quotaPct` stay consistent with `quotaUsedPct`.
+    const sharePool = limiting || gemini;
     byMemberId.set(m.id, { gemini, thirdParty, limitingPool: limiting?.poolKey ?? null,
+      quotaPct: sharePool.quotaPct, isAutoQuota: sharePool.isAutoQuota,
       poolUsedPct: isPending ? null : limiting.memberPoolPct, quotaUsedPct: isPending ? null : limiting.quotaUsedPct,
       quotaStatus: isPending ? 'pending' : limiting.status, provisional: isProvisional, pendingMembers,
       resetAt: limiting?.resetAt ?? null, resetInMs: limiting?.resetInMs ?? null });

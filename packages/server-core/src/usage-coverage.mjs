@@ -54,7 +54,7 @@ export async function recordPoolChanges(db, before, after) {
 export const deviceCoverageSql = `SELECT d.*, c.through_at FROM member_devices d LEFT JOIN device_sync_coverage c
   ON c.member_id=d.member_id AND c.device_id=d.device_id ORDER BY d.last_seen_at DESC`;
 
-export function assessQuotaWindows({ quota, changes, devices, members, buckets, classify, costOf, now, quotasMap = null }) {
+export function assessQuotaWindows({ quota, changes, devices, members, buckets, classify, costOf, now, quotasMap = null, quotasByPool = null }) {
   const byMember = new Map(members.map((m) => [m.id, new Map()]));
   const memberNameById = new Map(members.map((m) => [m.id, String(m.name || m.id).trim() || m.id]));
   for (const d of devices) {
@@ -77,6 +77,8 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     const previousPct = change?.previous_pct ?? null;
     const cycleStartMs = Math.floor(((resetAt || observedAt) - hours * HOUR) / HOUR) * HOUR;
     const evidenceStart = change?.previous_at ? Math.floor(change.previous_at / HOUR) * HOUR : cycleStartMs;
+    // Shares are per pool family (`gemini` / `thirdParty`), so a member disabled in one pool still counts in the other.
+    const poolQuotas = quotasByPool?.[family] || quotasMap;
     const usage = new Map();
     const cycleDevicesByMember = new Map();
     let usd = 0, tokens = 0, steps = 0, matchingActivity = false;
@@ -108,11 +110,11 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     const uncoveredMembers = [];
     for (const [memberId, knownDevices] of byMember.entries()) {
       const cycleUsedIds = cycleDevicesByMember.get(memberId) || new Set();
-      // Members explicitly assigned 0% (e.g. web-only Google Family members or admins with 0% share)
+      // Members explicitly assigned 0% in this pool (e.g. web-only Google Family members or admins with 0% share)
       // with zero usage in the current cycle should not stall family pool reconciliation — even if
       // they previously registered a device. If they do consume quota, `cycleUsedIds.size > 0`
       // immediately brings them back into coverage and triggers over-quota alerts.
-      const isZeroQuota = quotasMap?.get(memberId)?.quotaPct === 0;
+      const isZeroQuota = poolQuotas?.get(memberId)?.quotaPct === 0;
       if (isZeroQuota && cycleUsedIds.size === 0) continue;
       expectedMembers++;
       const relevant = [];

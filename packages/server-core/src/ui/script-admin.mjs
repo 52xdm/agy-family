@@ -246,10 +246,14 @@ async function loadAdmin() {
       const isMgr = m.role === 'manager';
       const effPct = m.effective_quota_pct ?? (m.quota_pct ?? 0);
       const isZeroMember = Number(effPct) === 0 && !m.is_auto_quota;
+      const hasPoolOverride = m.quota_pct_gemini != null || m.quota_pct_3p != null;
+      const poolHint = hasPoolOverride
+        ? ' · G ' + (m.effective_quota_pct_gemini ?? 0) + '% · C ' + (m.effective_quota_pct_3p ?? 0) + '%'
+        : '';
       const qHint = m.active
         ? (lang === 'zh'
-            ? '份额 ' + effPct + '%' + (isZeroMember ? ' (不分配)' : (m.is_auto_quota ? ' (均分)' : ' (指定)'))
-            : 'Quota ' + effPct + '%' + (isZeroMember ? ' (none)' : (m.is_auto_quota ? ' (eq)' : ' (pin)')))
+            ? '份额 ' + effPct + '%' + (isZeroMember ? ' (不分配)' : (m.is_auto_quota ? ' (均分)' : ' (指定)')) + poolHint
+            : 'Quota ' + effPct + '%' + (isZeroMember ? ' (none)' : (m.is_auto_quota ? ' (eq)' : ' (pin)')) + poolHint)
         : '';
       const adminEmail = m.email_address || m.email_hint || '';
       const emailInfo = adminEmail ? ' · ' + adminEmail : '';
@@ -380,6 +384,11 @@ async function loadAdmin() {
             '</div>' +
             '<div class="field"><label>' + esc(t('color')) + '</label><input data-f="color" type="color" value="' + esc(m.color || '#0891b2') + '" style="height:34px;padding:3px" /></div>' +
           '</div>' +
+          '<div class="row-2">' +
+            '<div class="field"><label>' + esc(t('quotaPctGeminiLbl')) + '</label><input data-f="quotaPctGemini" class="mono" type="number" min="0" max="100" step="0.5" placeholder="' + esc(t('poolQuotaPh')) + '" value="' + (m.quota_pct_gemini ?? '') + '" /></div>' +
+            '<div class="field"><label>' + esc(t('quotaPct3pLbl')) + '</label><input data-f="quotaPct3p" class="mono" type="number" min="0" max="100" step="0.5" placeholder="' + esc(t('poolQuotaPh')) + '" value="' + (m.quota_pct_3p ?? '') + '" /></div>' +
+          '</div>' +
+          '<div class="quota-live-hint mono" style="margin-top:-4px">' + esc(t('poolQuotaNote')) + '</div>' +
           manualLockHintHtml +
           '<div class="row-2">' +
             '<div class="field"><label>' + esc(t('lockModeLbl')) + '</label><select data-f="lockMode"><option value="auto"' + (curLockMode === 'auto' ? ' selected' : '') + '>' + esc(lang === 'zh' ? '跟随全局策略（默认）' : 'Follow group policy') + '</option><option value="locked"' + (curLockMode === 'locked' ? ' selected' : '') + '>' + esc(lang === 'zh' ? '手动锁定（客户端拦截）' : 'Manual lock (block client)') + '</option><option value="unlocked"' + (curLockMode === 'unlocked' ? ' selected' : '') + '>' + esc(lang === 'zh' ? '豁免自动锁（允许继续用）' : 'Exempt from auto-lock') + '</option></select></div>' +
@@ -1547,6 +1556,8 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
       setVal('role', savedM.role === 'manager' ? 'manager' : 'member');
       setVal('color', savedM.color || '#0891b2');
       setVal('quotaPct', savedM.quota_pct ?? '');
+      setVal('quotaPctGemini', savedM.quota_pct_gemini ?? '');
+      setVal('quotaPct3p', savedM.quota_pct_3p ?? '');
       setVal('lockMode', (savedM.lock && savedM.lock.rawMode) || savedM.lock_mode || 'auto');
       setVal('lockReason', savedM.lock_reason || '');
       setVal('email', '');
@@ -1594,6 +1605,13 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
       return;
     }
     const numOrNull = (f) => { const v = val(f).trim(); return v === '' ? null : Number(v); };
+    for (const f of ['quotaPctGemini', 'quotaPct3p']) {
+      const pv = numOrNull(f);
+      if (pv !== null && !(Number.isFinite(pv) && pv >= 0 && pv <= 100)) {
+        if (errSpan) errSpan.textContent = lang === 'zh' ? '池份额需为 0 到 100 之间的数字' : 'Pool share must be between 0 and 100';
+        return;
+      }
+    }
     const emailInput = val('email').trim();
     const clearManualChk = form.querySelector('input[data-f="clearManualLock"]');
     const restoreAutoFromManual = Boolean(clearManualChk && clearManualChk.checked);
@@ -1605,6 +1623,8 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
       role: val('role'),
       color: val('color'),
       quotaPct: numOrNull('quotaPct'),
+      quotaPctGemini: numOrNull('quotaPctGemini'),
+      quotaPct3p: numOrNull('quotaPct3p'),
       lockMode: effectiveLockMode,
       lockReason: clearingManualLock ? '' : val('lockReason').trim(),
       ...(clearingManualLock ? { lockUntil: null } : {}),

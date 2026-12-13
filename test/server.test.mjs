@@ -5,6 +5,8 @@ import vm from 'node:vm';
 import { safeVersion } from '../packages/core/src/version-recovery.mjs';
 import { checkOfflineMembersAndAlert, createApp, evaluateQuotaProgress, resolveFamilyQuotas } from '../packages/server-core/src/index.mjs';
 import { ensureSchema } from '../packages/server-core/src/schema.mjs';
+import { evaluateMemberLockState, resolveFamilyPoolQuotas } from '../packages/server-core/src/stats.mjs';
+import { assessQuotaWindows } from '../packages/server-core/src/usage-coverage.mjs';
 import { renderDashboardHtml } from '../packages/server-core/src/ui.mjs';
 import { renderVersionReports } from '../packages/server-core/src/ui/version-recovery.mjs';
 import { deviceVersionReports } from '../packages/server-core/src/version-reports.mjs';
@@ -5894,4 +5896,179 @@ test('resolveFamilyQuotas (#21): splits exact remainder to 100%, returns 0% when
   const autoRows = board.members.filter((m) => m.isAutoQuota);
   assert.equal(autoRows.length, 5);
   for (const row of autoRows) assert.equal(row.quotaPct, 0.02);
+});
+
+test('subscription per-pool member shares: overrides inherit quota_pct, validate per pool, and scope coverage / auto-lock per pool (#20)', async (t) => {
+  // 1. resolveFamilyQuotas({ pool }): override wins, NULL inherits quota_pct, explicit 0 disables the pool.
+  const members = [
+    { id: 'a', quota_pct: null, quota_pct_gemini: null, quota_pct_3p: 60, active: 1 },
+    { id: 'b', quota_pct: null, quota_pct_3p: 0, active: 1 },
+    { id: 'c', quota_pct: 20, quota_pct_gemini: 10, active: 1 },
+  ];
+  const pools = resolveFamilyPoolQuotas(members);
+  const total = resolveFamilyQuotas(members);
+  assert.deepEqual([...total.values()].map((x) => x.quotaPct), [40, 40, 20]);
+  assert.deepEqual([...pools.gemini.values()].map((x) => x.quotaPct), [45, 45, 10]);
+  assert.deepEqual([...pools.thirdParty.values()].map((x) => x.quotaPct), [60, 0, 20]);
+  assert.equal(pools.thirdParty.get('b').isAutoQuota, false);
+  assert.equal(pools.gemini.get('a').isAutoQuota, true);
+  // Legacy rows (no override columns) resolve every pool exactly like the single share.
+  const legacy = [{ id: 'x', quota_pct: 30, active: 1 }, { id: 'y', quota_pct: null, active: 1 }, { id: 'z', quota_pct: 0, active: 1 }];
+  const legacyPools = resolveFamilyPoolQuotas(legacy);
+  assert.deepEqual(legacyPools.gemini, resolveFamilyQuotas(legacy));
+  assert.deepEqual(legacyPools.thirdParty, resolveFamilyQuotas(legacy));
+
+  // 2. Coverage: a member with 0% in one pool and no usage only drops out of that pool's coverage.
+  const now = Date.UTC(2026, 11, 10, 12, 0, 0);
+  const observedAt = now - 10 * 60_000;
+  const resetAt = now + 3 * 24 * 3_600_000;
+  const windows = assessQuotaWindows({
+    quota: { configured: true, observedAt, gemini: { weeklyPct: 90, weeklyResetAt: resetAt }, thirdParty: { weeklyPct: 80, weeklyResetAt: resetAt } },
+    changes: [],
+    devices: [
+      { member_id: 'a', device_id: 'dev_a', through_at: now, last_seen_at: now },
+      { member_id: 'b', device_id: 'dev_b', through_at: now - 48 * 3_600_000, last_seen_at: null },
+    ],
+    members: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }],
+    buckets: [
+      { member_id: 'a', device_id: 'dev_a', bucket_hour_ms: now - 2 * 3_600_000, model: 'claude', input_tokens: 1000, steps: 3 },
+      { member_id: 'a', device_id: 'dev_a', bucket_hour_ms: now - 2 * 3_600_000, model: 'gemini', input_tokens: 1000, steps: 3 },
+    ],
+    classify: (model) => (String(model).includes('claude') ? 'thirdParty' : 'gemini'),
+    costOf: () => 0,
+    now,
+    quotasByPool: {
+      gemini: new Map([['a', { quotaPct: 50 }], ['b', { quotaPct: 50 }]]),
+      thirdParty: new Map([['a', { quotaPct: 100 }], ['b', { quotaPct: 0 }]]),
+    },
+  });
+  assert.equal(windows['3p-weekly'].info.status, 'ready');
+  assert.equal(windows['3p-weekly'].info.memberCount, 1);
+  assert.equal(windows['gemini-weekly'].info.reason, 'coverage');
+  assert.deepEqual(windows['gemini-weekly'].info.uncoveredMemberIds, ['b']);
+
+  // 3. Auto-lock: a single-pool 0% share only locks that pool; both pools at 0% (or legacy payloads) lock everything.
+  const lockArgs = (gShare, cShare) => ({
+    member: { role: 'member' },
+    settings: { overQuotaAction: 'auto-lock' },
+    quotaMode: 'subscription',
+    quotaStatus: 'over',
+    quotaPct: cShare ?? 0,
+    subscriptionUsage: {
+      gemini: { available: true, poolKey: 'gemini', status: 'ok', provisional: false, resetAt, ...(gShare === undefined ? {} : { quotaPct: gShare }) },
+      thirdParty: { available: true, poolKey: 'thirdParty', status: 'over', provisional: false, resetAt, ...(cShare === undefined ? {} : { quotaPct: cShare }) },
+    },
+    now,
+  });
+  assert.deepEqual(evaluateMemberLockState(lockArgs(50, 0)).lockedPools, ['thirdParty']);
+  const bothZero = evaluateMemberLockState(lockArgs(0, 0));
+  assert.equal(bothZero.locked, true);
+  assert.equal(bothZero.lockedPools, undefined);
+  const legacyZero = evaluateMemberLockState(lockArgs(undefined, undefined));
+  assert.equal(legacyZero.locked, true);
+  assert.equal(legacyZero.lockedPools, undefined);
+
+  // 4. End to end: admin API stores overrides, validates each pool, and the board evaluates each pool on its own share.
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  const clock = Date.UTC(2026, 11, 5, 12, 0, 0);
+  const weeklyResetAt = clock + 5 * 24 * 3_600_000;
+  const curHour = Math.floor(clock / 3_600_000) * 3_600_000;
+  const app = createApp({ db, adminKey: 'adm-pool-secret', publicBaseUrl: 'https://pools.example.com', nowFn: () => clock });
+  const req = (path, { method = 'GET', body } = {}) =>
+    app(
+      new Request(`https://pools.example.com${path}`, {
+        method,
+        headers: { 'X-Admin-Key': 'adm-pool-secret', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+    );
+  const mgrRes = await req('/api/admin/members', { method: 'POST', body: { name: 'Master', role: 'manager', quotaPct: 50, quotaPct3p: 10 } });
+  assert.equal(mgrRes.status, 201);
+  const mgr = await mgrRes.json();
+  assert.equal(mgr.member.quotaPct3p, 10);
+  assert.equal(mgr.member.quotaPctGemini, null);
+  const mate = await (await req('/api/admin/members', { method: 'POST', body: { name: 'Mate', quotaPct: 50, quotaPct3p: 90 } })).json();
+
+  const syncRes = await app(
+    new Request('https://pools.example.com/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mgr.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        usageThroughAt: clock,
+        syncedAt: clock,
+        lookbackDays: 31,
+        odometer: { dbFiles: 1, allTimeSteps: 20, allTimeTokens: 6_000_000 },
+        deviceId: 'dev_master',
+        buckets: [
+          { hourMs: curHour, source: 'desktop', model: 'Gemini 4 Neon', inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, steps: 5 },
+          { hourMs: curHour, source: 'desktop', model: 'Claude Opus 5.5', inputTokens: 5_000_000, outputTokens: 0, cacheReadTokens: 0, steps: 15 },
+        ],
+        subscriptionQuota: {
+          planTier: 'Google AI Ultra',
+          observedAt: clock,
+          buckets: {
+            'gemini-weekly': { remainingFraction: 0.964, resetTime: new Date(weeklyResetAt).toISOString() },
+            '3p-weekly': { remainingFraction: 0.85, resetTime: new Date(weeklyResetAt).toISOString() },
+          },
+        },
+      }),
+    }),
+  );
+  assert.equal(syncRes.status, 200);
+  const board = await (await req('/api/board?period=7d')).json();
+  const row = board.members.find((m) => m.id === mgr.member.id);
+  assert.equal(row.subscriptionUsage.gemini.quotaPct, 50);
+  assert.equal(row.subscriptionUsage.gemini.quotaUsedPct, 7.2);
+  assert.equal(row.subscriptionUsage.gemini.status, 'ok');
+  assert.equal(row.subscriptionUsage.thirdParty.quotaPct, 10);
+  assert.equal(row.subscriptionUsage.thirdParty.quotaUsedPct, 150);
+  assert.equal(row.subscriptionUsage.thirdParty.status, 'over');
+  assert.equal(row.limitingQuotaPool, 'thirdParty');
+  assert.equal(row.quotaPct, 10, 'top-level share mirrors the limiting pool');
+  assert.equal(row.quotaStatus, 'over');
+
+  // Per-pool validation: Claude pool would reach 105%.
+  const overPool = await req(`/api/admin/members/${mate.member.id}`, { method: 'PATCH', body: { quotaPct3p: 95 } });
+  assert.equal(overPool.status, 400);
+  const overPoolBody = await overPool.json();
+  assert.equal(overPoolBody.quotaScope, 'thirdParty');
+  assert.equal(overPoolBody.availableQuotaPct, 90);
+
+  // A new member's total share is inherited by pools without an override (Claude: 10 + 90 + 10 > 100).
+  assert.equal((await req(`/api/admin/members/${mgr.member.id}`, { method: 'PATCH', body: { quotaPct: 40 } })).status, 200);
+  const inherited = await req('/api/admin/members', { method: 'POST', body: { name: 'Kid', quotaPct: 10 } });
+  assert.equal(inherited.status, 400);
+  assert.equal((await inherited.json()).quotaScope, 'thirdParty');
+  const kidRes = await req('/api/admin/members', { method: 'POST', body: { name: 'Kid', quotaPct: 10, quotaPct3p: 0 } });
+  assert.equal(kidRes.status, 201);
+  const kid = await kidRes.json();
+
+  // Batch update that only sends quotaPct keeps the stored pool overrides.
+  const batch = await req('/api/admin/members/quotas', {
+    method: 'PUT',
+    body: { items: [{ id: mgr.member.id, quotaPct: 45 }, { id: mate.member.id, quotaPct: 45 }, { id: kid.member.id, quotaPct: 10 }] },
+  });
+  assert.equal(batch.status, 200);
+  assert.deepEqual((await batch.json()).pinnedSums, { total: 100, gemini: 100, thirdParty: 100 });
+  const overview = (await (await req('/api/admin/overview')).json()).members;
+  const kidRow = overview.find((m) => m.id === kid.member.id);
+  assert.equal(kidRow.quota_pct_3p, 0);
+  assert.equal(kidRow.effective_quota_pct_3p, 0);
+  assert.equal(kidRow.effective_quota_pct_gemini, 10);
+  assert.equal(overview.find((m) => m.id === mgr.member.id).effective_quota_pct_3p, 10);
+
+  // Clearing an override (null) falls back to the overall share.
+  assert.equal((await req(`/api/admin/members/${mate.member.id}`, { method: 'PATCH', body: { quotaPct3p: null } })).status, 200);
+  const afterClear = (await (await req('/api/admin/overview')).json()).members.find((m) => m.id === mate.member.id);
+  assert.equal(afterClear.quota_pct_3p, null);
+  assert.equal(afterClear.effective_quota_pct_3p, 45);
+
+  // Tie on 0% used: the top-level share prefers the enabled pool, so a Gemini-0% member does not look web-only.
+  assert.equal((await req(`/api/admin/members/${kid.member.id}`, { method: 'PATCH', body: { quotaPctGemini: 0, quotaPct3p: 10 } })).status, 200);
+  const kidBoardRow = (await (await req('/api/board?period=7d')).json()).members.find((m) => m.id === kid.member.id);
+  assert.equal(kidBoardRow.subscriptionUsage.gemini.quotaPct, 0);
+  assert.equal(kidBoardRow.subscriptionUsage.thirdParty.quotaPct, 10);
+  assert.equal(kidBoardRow.quotaPct, 10);
+  assert.equal(kidBoardRow.isAutoQuota, false);
 });

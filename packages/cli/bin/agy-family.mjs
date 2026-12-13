@@ -218,7 +218,7 @@ Host Your Own Board (Family Manager — supports multiple family groups):
                                                 List, switch, link, or unlink hosted family group boards on this machine
   agy-family master [bind|sync|set|status|unlink] [--group <group>] [--email <gmail>] [--refresh]
                                                 Bind master account & auto-refresh live 5h / weekly quota on each sync (0 tokens, zero secrets)
-  agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--since <now|ISO|YYYY-MM-DD|none>] [--role member|manager]
+  agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--quota-gemini <pct>] [--quota-claude <pct>] [--since <now|ISO|YYYY-MM-DD|none>] [--role member|manager]
                                                 Create a member and print their ready-to-paste one-line join command
   agy-family serve [--port 8787] [--db path] [--admin-key <key>] [--title "..."]
                                                 Start a self-hosted Node.js + SQLite board server locally or on a VPS
@@ -542,13 +542,17 @@ async function uploadUsage({
     }
     const acctNote = m.accountStatus === 'verified' ? ' [✓ family account]' : '';
     const isZeroQuota = m.quotaPct === 0;
+    // Subscription mode reports the limiting weekly pool's share; name it when known.
+    const poolTag = m.quotaMode === 'subscription' && m.limitingQuotaPool
+      ? (m.limitingQuotaPool === 'thirdParty' ? ' Claude' : ' Gemini')
+      : '';
     const quotaSummary = m.quotaStatus === 'pending' ? 'Personal share pending reconciliation' :
       isZeroQuota
         ? (m.quotaMode === 'subscription'
             ? `0% quota share (web-only) · consumed ${m.poolUsedPct ?? 0}% of pool (ref $${Number(m.dailyUsedUsd || 0).toFixed(2)})`
             : `0% quota share (web-only) · share ${m.sharePct ?? 0}% (ref $${Number(m.dailyUsedUsd || 0).toFixed(2)})`)
         : m.quotaMode === 'subscription'
-          ? `Estimated weekly limit used ${m.quotaUsedPct ?? 0}% (pool ${m.poolUsedPct ?? 0}% / quota ${m.quotaPct ?? 100}% · today ref $${Number(m.dailyUsedUsd || 0).toFixed(2)})`
+          ? `Estimated${poolTag} weekly limit used ${m.quotaUsedPct ?? 0}% (pool ${m.poolUsedPct ?? 0}% / quota ${m.quotaPct ?? 100}% · today ref $${Number(m.dailyUsedUsd || 0).toFixed(2)})`
           : `Today share ${m.sharePct ?? 0}% (quota ${m.quotaPct ?? 100}% · ref $${Number(m.dailyUsedUsd || 0).toFixed(2)})`;
     console.log(
       `${logPrefix}✓ Synced ${res.acceptedBuckets}/${stats.totalBuckets} buckets (${payload.syncMode}) as "${m.name || cfg.memberName || 'member'}"${acctNote} · ${quotaSummary}`,
@@ -563,13 +567,13 @@ async function uploadUsage({
       const msg = isZeroQuota
         ? `⚠ Your quota share is set to 0% (web-only / no Antigravity pool share), but Antigravity usage (${m.quotaMode === 'subscription' ? `pool ${m.poolUsedPct ?? 0}%` : `share ${m.sharePct ?? 0}%`}) was detected.`
         : m.quotaMode === 'subscription'
-          ? `⚠ Weekly subscription limit (${m.quotaUsedPct ?? 0}% of your ${m.quotaPct ?? 100}% share) is over quota.`
+          ? `⚠ Weekly subscription limit (${m.quotaUsedPct ?? 0}% of your ${m.quotaPct ?? 100}%${poolTag} share) is over quota.`
           : `⚠ Usage share (${m.sharePct ?? 0}%) is above allocated family quota (${m.quotaPct ?? 100}%).`;
       console.warn(`${logPrefix}${msg}`);
     } else if (m.quotaStatus === 'warn') {
       const msg =
         m.quotaMode === 'subscription'
-          ? `! Weekly subscription limit (${m.quotaUsedPct ?? 0}% of your ${m.quotaPct ?? 100}% share) is approaching quota.`
+          ? `! Weekly subscription limit (${m.quotaUsedPct ?? 0}% of your ${m.quotaPct ?? 100}%${poolTag} share) is approaching quota.`
           : `! Usage share (${m.sharePct ?? 0}%) is approaching/exceeding allocated family quota (${m.quotaPct ?? 100}%).`;
       console.warn(`${logPrefix}${msg}`);
     }
@@ -1928,7 +1932,7 @@ async function main() {
   }
 
   if (cmd === 'invite') {
-    const valueFlags = new Set(['--email', '--quota', '--role', '--color', '--since', '--url', '--admin-key', '--group', '--host']);
+    const valueFlags = new Set(['--email', '--quota', '--quota-gemini', '--quota-claude', '--role', '--color', '--since', '--url', '--admin-key', '--group', '--host']);
     const pos = [];
     for (let i = 1; i < args.length; i++) {
       const a = args[i];
@@ -1941,7 +1945,7 @@ async function main() {
     }
     const memberName = pos.join(' ').trim();
     if (!memberName) {
-      console.error('Usage: agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--since <now|ISO|YYYY-MM-DD|none>] [--role member|manager]');
+      console.error('Usage: agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--quota-gemini <pct>] [--quota-claude <pct>] [--since <now|ISO|YYYY-MM-DD|none>] [--role member|manager]');
       process.exit(1);
     }
     const groupSelector = readFlag(args, '--group') || readFlag(args, '--host');
@@ -1962,6 +1966,8 @@ async function main() {
     }
     const email = readFlag(args, '--email');
     const quotaRaw = readFlag(args, '--quota');
+    const quotaGeminiRaw = readFlag(args, '--quota-gemini');
+    const quotaClaudeRaw = readFlag(args, '--quota-claude');
     const sinceRaw = readFlag(args, '--since');
     const role = readFlag(args, '--role') || 'member';
     const color = readFlag(args, '--color');
@@ -1980,6 +1986,8 @@ async function main() {
       role,
       email,
       quotaPct: quotaRaw !== null && quotaRaw !== undefined && quotaRaw !== '' ? Number(quotaRaw) : null,
+      quotaPctGemini: quotaGeminiRaw,
+      quotaPct3p: quotaClaudeRaw,
       color,
       ...(usageSinceArg !== undefined ? { usageSince: usageSinceArg } : {}),
     });
@@ -1997,6 +2005,10 @@ async function main() {
           ? '  Quota Share        : 0% (web-only / no Antigravity pool share)'
           : `  Quota Share        : ${m.quotaPct}%`,
       );
+    }
+    // Subscription-mode pool overrides (unset = inherit the overall share above).
+    for (const [label, val] of [['Gemini Pool Share  ', m.quotaPctGemini], ['Claude Pool Share  ', m.quotaPct3p]]) {
+      if (val != null) console.log(`  ${label}: ${val}%${val === 0 ? ' (pool disabled)' : ''}`);
     }
     console.log('\nOption 1 — Paste into Antigravity / AI chat (recommended for non-technical or Windows members):');
     console.log(`  帮我安装并加入 Antigravity 家庭组看板：先确认本机 Node.js >= 22.13，然后执行 ${res.joinCommand}，完成后跑一次 agy-family status 确认同步正常。`);

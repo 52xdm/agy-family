@@ -25,7 +25,7 @@ Detailed command reference, deployment alternatives, multi-group management, quo
   - Link an existing browser-deployed or Docker board:
     `agy-family host link --url https://<your-board> --admin-key <adm_key> [--name <alias>]`
 - `agy-family master [bind|sync|set|status|unlink] [--group <group>] [--email <gmail>] [--refresh]` — Bind master Google account, chain the passive `statusLine` tap without overwriting existing status bars (e.g. `agy-bar`), or push/inspect master subscription quota.
-- `agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--role member|manager]` — Create a member slot (max 6 active members: 1 manager + up to 5 members) and print a ready-to-paste join command.
+- `agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--quota-gemini <pct>] [--quota-claude <pct>] [--role member|manager]` — Create a member slot (max 6 active members: 1 manager + up to 5 members) and print a ready-to-paste join command. `--quota-gemini` / `--quota-claude` optionally override the share for one subscription weekly pool (omitted = inherit `--quota`, `0` = no share in that pool).
 - `agy-family serve [--port 8787] [--db path] [--admin-key <key>] [--title "..."]` — Run the zero-dependency Node.js built-in SQLite server locally or on a VPS.
 
 ## 2. Alternative Deployment Options

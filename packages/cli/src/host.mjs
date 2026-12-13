@@ -494,15 +494,20 @@ export async function createMemberInvite({
   role = 'member',
   email = '',
   quotaPct = null,
+  quotaPctGemini = null,
+  quotaPct3p = null,
   color = '',
   usageSince = undefined,
   fetchFn = globalThis.fetch,
 }) {
+  const hasPct = (v) => v !== null && v !== undefined && v !== '';
   const payload = {
     name: String(name || '').trim(),
     role: role === 'manager' ? 'manager' : 'member',
     ...(email ? { email: String(email).trim() } : {}),
-    ...(quotaPct !== null && quotaPct !== undefined && quotaPct !== '' ? { quotaPct: Number(quotaPct) } : {}),
+    ...(hasPct(quotaPct) ? { quotaPct: Number(quotaPct) } : {}),
+    ...(hasPct(quotaPctGemini) ? { quotaPctGemini: Number(quotaPctGemini) } : {}),
+    ...(hasPct(quotaPct3p) ? { quotaPct3p: Number(quotaPct3p) } : {}),
     ...(color ? { color: String(color).trim() } : {}),
     ...(usageSince !== undefined ? { usageSince } : {}),
   };

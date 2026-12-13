@@ -9,6 +9,8 @@ export const MAX_FAMILY_MEMBERS = 6;
 // settings.key = 'schema_version' and cold starts then cost a single D1 round-trip.
 // .1 = v0.7.7 upstream columns (members.quota_pct_gemini / members.quota_pct_3p).
 export const SCHEMA_VERSION = '2026-12-13.1';
+export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
+export const INTERNAL_SETTING_KEYS = new Set([SCHEMA_VERSION_SETTING_KEY]);
 
 export const SCHEMA_STATEMENTS = Object.freeze([
   `CREATE TABLE IF NOT EXISTS settings (
@@ -238,9 +240,39 @@ export const DEFAULT_SETTINGS = Object.freeze({
   deployHookToken: '',
 });
 
+const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
+  [
+    'members',
+    [
+      ['role', "ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'member'"],
+      ['quota_pct', 'ALTER TABLE members ADD COLUMN quota_pct REAL'],
+      ['expected_email_hash', 'ALTER TABLE members ADD COLUMN expected_email_hash TEXT'],
+      ['email_hint', 'ALTER TABLE members ADD COLUMN email_hint TEXT'],
+      ['email_address', 'ALTER TABLE members ADD COLUMN email_address TEXT'],
+      ['last_email_hash', 'ALTER TABLE members ADD COLUMN last_email_hash TEXT'],
+      ['last_account_status', 'ALTER TABLE members ADD COLUMN last_account_status TEXT'],
+      ['lock_mode', "ALTER TABLE members ADD COLUMN lock_mode TEXT NOT NULL DEFAULT 'auto'"],
+      ['lock_reason', 'ALTER TABLE members ADD COLUMN lock_reason TEXT'],
+      ['lock_until', 'ALTER TABLE members ADD COLUMN lock_until INTEGER'],
+      ['locked_at', 'ALTER TABLE members ADD COLUMN locked_at INTEGER'],
+      ['usage_since', 'ALTER TABLE members ADD COLUMN usage_since INTEGER'],
+      ['quota_pct_gemini', 'ALTER TABLE members ADD COLUMN quota_pct_gemini REAL'],
+      ['quota_pct_3p', 'ALTER TABLE members ADD COLUMN quota_pct_3p REAL'],
+    ],
+  ],
+  [
+    'device_odometers',
+    [['session_watermarks_json', 'ALTER TABLE device_odometers ADD COLUMN session_watermarks_json TEXT']],
+  ],
+]);
+
 export async function ensureSchema(db) {
-  for (const sql of SCHEMA_STATEMENTS) {
-    await db.run(sql);
+  if (typeof db.batch === 'function') {
+    await db.batch(SCHEMA_STATEMENTS.map((sql) => ({ sql, params: [] })));
+  } else {
+    for (const sql of SCHEMA_STATEMENTS) {
+      await db.run(sql);
+    }
   }
   // Import old audit records once. Commits the table and its history together.
   const migrated = await db.get("SELECT name FROM sqlite_master WHERE type='table' AND name='device_version_state'");
@@ -275,48 +307,48 @@ export async function ensureSchema(db) {
   }
   // Legacy column upgrades for old self-hosted SQLite / Docker databases created before
   // these columns were added to CREATE TABLE above. packages/worker/migrations only runs
-  // during Cloudflare deploys, so the Node/Docker path needs them here. They are part of
-  // the one-time ensureSchema() migration and cost nothing on sentinel-skipped cold starts.
-  for (const colSql of [
-    "ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'member'",
-    'ALTER TABLE members ADD COLUMN quota_pct REAL',
-    'ALTER TABLE members ADD COLUMN expected_email_hash TEXT',
-    'ALTER TABLE members ADD COLUMN email_hint TEXT',
-    'ALTER TABLE members ADD COLUMN email_address TEXT',
-    'ALTER TABLE members ADD COLUMN last_email_hash TEXT',
-    'ALTER TABLE members ADD COLUMN last_account_status TEXT',
-    "ALTER TABLE members ADD COLUMN lock_mode TEXT NOT NULL DEFAULT 'auto'",
-    'ALTER TABLE members ADD COLUMN lock_reason TEXT',
-    'ALTER TABLE members ADD COLUMN lock_until INTEGER',
-    'ALTER TABLE members ADD COLUMN locked_at INTEGER',
-    'ALTER TABLE members ADD COLUMN usage_since INTEGER',
-    'ALTER TABLE members ADD COLUMN quota_pct_gemini REAL',
-    'ALTER TABLE members ADD COLUMN quota_pct_3p REAL',
-    'ALTER TABLE device_odometers ADD COLUMN session_watermarks_json TEXT',
-  ]) {
-    try {
-      await db.run(colSql);
-    } catch {
-      // Column already exists.
+  // during Cloudflare deploys, so the Node/Docker path needs them here. Inspect existing
+  // columns with PRAGMA table_info first so an already-current database runs zero ALTERs
+  // even on the one-time transitional upgrade request (keeping D1 round-trips well below
+  // Cloudflare Free Tier's 50-subrequest limit).
+  for (const [table, cols] of LEGACY_COLUMN_MIGRATIONS) {
+    let existing = null;
+    if (typeof db.all === 'function') {
+      try {
+        const info = await db.all(`PRAGMA table_info('${table}')`);
+        if (Array.isArray(info) && info.length > 0) {
+          existing = new Set(info.map((row) => row?.name).filter(Boolean));
+        }
+      } catch {
+        // Fall back to attempting each ALTER TABLE below if driver rejects PRAGMA table_info.
+      }
+    }
+    for (const [name, colSql] of cols) {
+      if (existing && existing.has(name)) continue;
+      try {
+        await db.run(colSql);
+      } catch {
+        // Column already exists.
+      }
     }
   }
 }
 
-// Cheap cold-start sentinel: one settings lookup instead of the full ~45-statement
-// ensureSchema() pass. A missing settings table (brand-new database) or any lookup error
-// falls through to a full migration, then persists the version for later cold starts.
+// Cheap cold-start sentinel: one settings lookup instead of the full ensureSchema() pass.
+// A missing settings table (brand-new database) or any lookup error falls through to a
+// full migration, then persists the version for later cold starts.
 export async function ensureSchemaVersioned(db) {
   try {
-    const row = await db.get("SELECT value FROM settings WHERE key = 'schema_version'");
+    const row = await db.get('SELECT value FROM settings WHERE key = ?', [SCHEMA_VERSION_SETTING_KEY]);
     if (row && String(row.value) === SCHEMA_VERSION) return false;
   } catch {
     // Settings table does not exist yet on a fresh database.
   }
   await ensureSchema(db);
   await db.run(
-    `INSERT INTO settings (key, value, updated_at) VALUES ('schema_version', ?, ?)
+    `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
      ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-    [SCHEMA_VERSION, Date.now()],
+    [SCHEMA_VERSION_SETTING_KEY, SCHEMA_VERSION, Date.now()],
   );
   return true;
 }

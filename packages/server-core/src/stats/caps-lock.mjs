@@ -2,7 +2,7 @@
 // and shared AI Credits reconciliation.
 
 import { clampSyncIntervalSeconds } from '../../../core/src/sync-interval-policy.mjs';
-import { DEFAULT_SETTINGS } from '../schema.mjs';
+import { DEFAULT_SETTINGS, INTERNAL_SETTING_KEYS } from '../schema.mjs';
 import { computeBucketUsdServer, DAY_MS, HOUR_MS, roundPct, roundUsd } from './pricing-format.mjs';
 
 export function computeCycleInfo({ now = Date.now(), timezoneOffsetMin = 480, cycleResetDay = 1 } = {}) {
@@ -203,7 +203,7 @@ export async function loadSettings(db, envDefaults = {}) {
   const rows = await db.all('SELECT key, value FROM settings');
   const merged = { ...DEFAULT_SETTINGS, ...envDefaults };
   for (const row of rows || []) {
-    if (!row || !row.key) continue;
+    if (!row || !row.key || INTERNAL_SETTING_KEYS.has(row.key)) continue;
     try {
       merged[row.key] = JSON.parse(row.value);
     } catch {

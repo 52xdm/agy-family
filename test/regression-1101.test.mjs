@@ -6,7 +6,8 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createApp } from '../packages/server-core/src/index.mjs';
 import { jsonRes } from '../packages/server-core/src/http-utils.mjs';
-import { ensureSchemaVersioned, SCHEMA_VERSION } from '../packages/server-core/src/schema.mjs';
+import { ensureSchemaVersioned, SCHEMA_VERSION, SCHEMA_VERSION_SETTING_KEY } from '../packages/server-core/src/schema.mjs';
+import { loadSettings } from '../packages/server-core/src/stats/caps-lock.mjs';
 import { createSqliteAdapter } from '../packages/server-node/src/db-sqlite.mjs';
 import workerEntry from '../packages/worker/src/index.mjs';
 
@@ -286,5 +287,55 @@ test('createApp reuses the schema version sentinel on a migrated database', asyn
     );
   } finally {
     base.close();
+  }
+});
+
+test('first cold /api/board request on a fresh or pre-sentinel D1 stays well under Cloudflare 50-subrequest limit', async () => {
+  const d1 = createCountingD1();
+  try {
+    const env = { DB: d1, AGY_FAMILY_ADMIN_KEY: 'admin-test' };
+
+    // Case 1: brand-new empty D1 receiving /api/board as the very first request.
+    d1.stats.roundTrips = 0;
+    const firstBoard = await workerEntry.fetch(new Request('https://board.test/api/board'), env);
+    assert.equal(firstBoard.status, 200);
+    assert.ok(
+      d1.stats.roundTrips < 30,
+      `fresh-DB cold /api/board must stay well below 50 D1 subrequests, used ${d1.stats.roundTrips}`,
+    );
+
+    // Case 2: existing v0.7.7 D1 upgrading to sentinel (schema_version absent) on a fresh isolate.
+    await d1.prepare('DELETE FROM settings WHERE key = ?').bind(SCHEMA_VERSION_SETTING_KEY).run();
+    env.DB = { prepare: (sql) => d1.prepare(sql), batch: (stmts) => d1.batch(stmts) };
+    d1.stats.roundTrips = 0;
+    const upgradeBoard = await workerEntry.fetch(new Request('https://board.test/api/board'), env);
+    assert.equal(upgradeBoard.status, 200);
+    assert.ok(
+      d1.stats.roundTrips < 30,
+      `pre-sentinel upgrade cold /api/board must stay well below 50 D1 subrequests, used ${d1.stats.roundTrips}`,
+    );
+  } finally {
+    d1.close();
+  }
+});
+
+test('loadSettings and /api/admin/overview do not expose internal schema_version sentinel', async () => {
+  const db = createSqliteAdapter(':memory:');
+  try {
+    await ensureSchemaVersioned(db);
+    const settings = await loadSettings(db);
+    assert.equal(Object.hasOwn(settings, SCHEMA_VERSION_SETTING_KEY), false);
+
+    const app = createApp({ db, adminKey: 'admin-secret' });
+    const res = await app(
+      new Request('https://board.test/api/admin/overview', {
+        headers: { 'X-Admin-Key': 'admin-secret' },
+      }),
+    );
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(Object.hasOwn(body.settings, SCHEMA_VERSION_SETTING_KEY), false);
+  } finally {
+    db.close();
   }
 });

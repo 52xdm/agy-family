@@ -304,11 +304,10 @@ function collectUniquePendingNames(...lists) {
  * - Manual `locked` always blocks the bound family account until unlocked or `lock_until` expires.
  * - Manual `unlocked` explicitly exempts the member from `auto-lock` until cleared or `lock_until` expires.
  * - Under global `overQuotaAction === 'auto-lock'`, non-manager members reaching confirmed `over` quota,
- *   substantial provisional `over` quota (self-confirmed by significant reported usage in the exceeded pool,
- *   which auto-releases if offline peers later sync and dilute share below 100%), or explicit USD cap `over`
- *   are automatically locked until `resetAt`.
- * - Low-usage provisional `over` estimates are explicitly deferred (`deferred: true`, `deferReason: 'provisional'`,
- *   with `pendingMembers`) so the board surfaces why auto-lock is held back instead of failing silently.
+ *   or an explicit USD cap are automatically locked. By default substantial provisional usage also locks
+ *   until peers sync and dilute the member's share or the pool resets.
+ * - `autoLockRequireFullSync` defers all provisional subscription overages, not just low-usage ones.
+ *   Each pool is evaluated independently so a pending pool cannot delay a confirmed lock in another.
  */
 export function evaluateMemberLockState({
   member = {},
@@ -389,10 +388,9 @@ export function evaluateMemberLockState({
       const cOver = cAvail && tpPool.status === 'over';
       const gProvisional = Boolean(gPool?.provisional);
       const cProvisional = Boolean(tpPool?.provisional);
-      const gSubstantial = gOver && gProvisional && isSubstantialProvisionalPoolUsage(gPool, { isZeroQuota });
-      const cSubstantial = cOver && cProvisional && isSubstantialProvisionalPoolUsage(tpPool, { isZeroQuota });
-      const gLockable = gOver && (!gProvisional || gSubstantial);
-      const cLockable = cOver && (!cProvisional || cSubstantial);
+      const allowProvisional = settings.autoLockRequireFullSync !== true;
+      const gLockable = gOver && (!gProvisional || (allowProvisional && isSubstantialProvisionalPoolUsage(gPool, { isZeroQuota })));
+      const cLockable = cOver && (!cProvisional || (allowProvisional && isSubstantialProvisionalPoolUsage(tpPool, { isZeroQuota })));
       const gDeferred = gOver && !gLockable;
       const cDeferred = cOver && !cLockable;
       const deferredPools = [];

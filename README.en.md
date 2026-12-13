@@ -61,7 +61,7 @@ Beyond transparent tracking and Webhook alerts, `agy-family` can **automatically
 - **Key safeguards**:
   - **Per-pool enforcement**: In dual-pool mode, hitting your Gemini limit only pauses Gemini while allowing explicit Claude models (and vice versa).
   - **Instant unlock &amp; automatic reset**: Automatically clears when the weekly pool resets; raising a member's quota or clicking Unlock in Admin Console takes effect on their very next request.
-  - **Works even when peers are offline**: Members with substantial confirmed usage over limit still auto-lock without being stalled by offline peers, and auto-release if peers later sync and dilute their share back under limit.
+  - **Auto-lock while devices are offline**: By default, substantial reported usage can trigger a provisional lock, which clears if later syncs bring usage under the limit. To avoid these locks, enable **Quotas & rules → Auto-lock → Wait for usage sync before auto-locking** (`autoLockRequireFullSync`, off by default). For subscriptions, provisional overages then trigger alerts and show who still needs to sync. Gemini and Claude are verified separately. Offline devices can delay a pool lock, but manual locks and individual spending caps still apply.
   - **Safe exemptions &amp; bypass detection**: Family managers are exempt by default, personal non-family Google accounts pass through automatically, and `/family` always works. Removing or disabling local hooks to keep consuming triggers a high-severity `lock.bypassed` audit event and Webhook alert after a 3-minute grace period.
 
 ---

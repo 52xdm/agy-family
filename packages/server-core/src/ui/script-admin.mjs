@@ -102,6 +102,8 @@ async function loadAdmin() {
   document.getElementById('setBoardTitle').value = data.settings.boardTitle || '';
   const oqaSel = document.getElementById('setOverQuotaAction');
   if (oqaSel) oqaSel.value = ['auto-lock', 'manual-lock', 'notify'].includes(data.settings.overQuotaAction) ? data.settings.overQuotaAction : 'notify';
+  const fullSyncChk = document.getElementById('setAutoLockRequireFullSync');
+  if (fullSyncChk) fullSyncChk.checked = data.settings.autoLockRequireFullSync === true;
   const amSel = document.getElementById('setAccessMode');
   if (amSel) amSel.value = data.settings.boardAccessMode === 'cli-only' ? 'cli-only' : 'public';
   const meChk = document.getElementById('setMaskEmail');

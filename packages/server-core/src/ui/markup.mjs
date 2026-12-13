@@ -434,6 +434,18 @@ export function renderBodyMarkup({ safeTitle, faviconSvg }) {
                   <span class="policy-card-desc" data-i18n="policyManualLockDesc">仅拦截管理员手动锁定的成员</span>
                 </button>
               </div>
+              <div id="autoLockFullSyncRow" hidden>
+                <label class="setting-row setting-switch-row" for="setAutoLockRequireFullSync">
+                  <span class="setting-row-copy">
+                    <span class="setting-row-title" data-i18n="autoLockFullSyncLbl">用量同步核实后再自动锁定</span>
+                    <span class="setting-row-desc" data-i18n="autoLockFullSyncDesc">仅限订阅模式。开启后，暂估超额只提醒，Gemini 和 Claude 分别核实。设备长期离线会推迟该池的自动锁定，不影响手动锁定和独立费用上限。</span>
+                  </span>
+                  <span class="agf-switch">
+                    <input type="checkbox" role="switch" id="setAutoLockRequireFullSync" class="agf-switch-input" />
+                    <span class="agf-switch-track" aria-hidden="true"><span class="agf-switch-thumb"></span></span>
+                  </span>
+                </label>
+              </div>
               <div class="settings-inline-hint" data-i18n="overQuotaActionHint">仅作用于家庭组绑定账号（切个人号自动放行、主号/管理员默认豁免）；双池订阅模式下单池超额（如 Claude）仅暂停该池模型，切回仍有额度的池子（如 Gemini）可继续使用；绕过本地拦截继续消耗将触发 lock.bypassed 高危告警。</div>
             </div>
           </section>

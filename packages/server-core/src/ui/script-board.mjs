@@ -427,14 +427,14 @@ async function loadMemberDetail(memberId, opts) {
         (!Array.isArray(detailLock.lockedPools) || detailLock.lockedPools.length === 0 || (poolKey && detailLock.lockedPools.includes(poolKey))),
       );
       const poolDeferredHere = Boolean(
-        !detailLock?.locked &&
-        detailLock?.deferred &&
-        (!Array.isArray(detailLock.deferredPools) || detailLock.deferredPools.length === 0 || (poolKey && detailLock.deferredPools.includes(poolKey))),
+        !poolLockedHere && (detailLock?.deferredPools?.length
+          ? detailLock.deferredPools.includes(poolKey)
+          : detailLock?.deferred),
       );
       const poolLockBadge = poolLockedHere
         ? '<span class="ntag ntag-over" title="' + esc(detailLock.source === 'manual' ? (lang === 'zh' ? '管理员已手动锁定' : 'Manually locked') : (lang === 'zh' ? '该模型池已触发超额自动锁定' : 'Auto-locked for this pool')) + '">' + esc(detailLock.source === 'manual' ? (lang === 'zh' ? '手动锁' : 'Manual') : (lang === 'zh' ? '已锁' : 'Locked')) + '</span>'
         : poolDeferredHere
-          ? '<span class="ntag ntag-warn" title="' + esc(poolPendingFull ? (lang === 'zh' ? '低消耗暂缓自动锁 · 待 ' + poolPendingFull + ' 同步' : 'Auto-lock held · awaiting ' + poolPendingFull) : (lang === 'zh' ? '低消耗暂缓自动锁' : 'Auto-lock held')) + '">' + esc(lang === 'zh' ? '暂缓锁' : 'Held') + '</span>'
+          ? '<span class="ntag ntag-warn" title="' + esc(poolPendingFull ? (lang === 'zh' ? '暂缓自动锁 · 待 ' + poolPendingFull + ' 同步' : 'Auto-lock held · awaiting ' + poolPendingFull) : (lang === 'zh' ? '暂缓自动锁' : 'Auto-lock held')) + '">' + esc(lang === 'zh' ? '暂缓锁' : 'Held') + '</span>'
           : '';
       const cardStateCls = st === 'over' ? ' is-over' : (st === 'warn' || relPct >= 100 ? ' is-warn' : '');
       return '<div class="detail-pool-card' + cardStateCls + '">' +
@@ -1463,7 +1463,7 @@ function renderBoard(d) {
         bHtml = infoIco + '<span class="my-banner-text"><span class="callout-strong">' +
           esc(lang === 'zh' ? '你的本轮估算用量已超限（暂缓自动锁）' : 'Your estimated usage is over limit (auto-lock held)') + '</span>' +
           esc(lang === 'zh'
-            ? '，因已上报消耗较少暂未锁定' + (pendShort ? '（待 ' + pendShort + ' 同步核实）' : '') + '，建议留意用量。'
+            ? '，待 ' + (pendShort || '其他成员') + ' 同步核实，建议留意用量。'
             : ' while awaiting ' + (pendShort || 'peer') + ' sync.') + '</span>';
       } else if (me.quotaStatus === 'over') {
         bCls = 'callout show amber-box';

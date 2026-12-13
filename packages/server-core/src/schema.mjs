@@ -224,6 +224,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   maskPublicIp: true,
   minClientVersion: '',
   overQuotaAction: 'notify',
+  autoLockRequireFullSync: false,
   deployHookUrl: '',
   deployHookToken: '',
 });

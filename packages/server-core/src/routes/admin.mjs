@@ -800,6 +800,9 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       }
       body.overQuotaAction = rawAct;
     }
+    if (body?.autoLockRequireFullSync !== undefined && typeof body.autoLockRequireFullSync !== 'boolean') {
+      return adminJsonRes({ error: 'Invalid autoLockRequireFullSync (expected a boolean).' }, 400);
+    }
     const stmts = [];
     for (const [k, v] of Object.entries(body || {})) {
       if (!ALLOWED_SETTINGS_KEYS.has(k)) continue;

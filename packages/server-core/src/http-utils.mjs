@@ -79,6 +79,7 @@ export const ALLOWED_SETTINGS_KEYS = new Set([
   'maskPublicIp',
   'minClientVersion',
   'overQuotaAction',
+  'autoLockRequireFullSync',
   'unlimitedQuotaPools',
   'deployHookUrl',
   'deployHookToken',

@@ -577,6 +577,8 @@ function markRulesDirty() {
 
 function syncRulesControlsUi() {
   const policyVal = document.getElementById('setOverQuotaAction')?.value || 'notify';
+  const fullSyncRow = document.getElementById('autoLockFullSyncRow');
+  if (fullSyncRow) fullSyncRow.hidden = policyVal !== 'auto-lock';
   document.querySelectorAll('#overQuotaActionGrid .policy-card').forEach((btn) => {
     const active = btn.getAttribute('data-policy') === policyVal;
     btn.classList.toggle('is-active', active);
@@ -682,7 +684,7 @@ function syncRulesControlsUi() {
     document.getElementById(id)?.addEventListener('change', markRulesDirty);
   });
 
-  ['setBoardTitle', 'setSyncInterval', 'setWarnPct', 'setOfflineHrs', 'setTimezone', 'setViewKey', 'setMinClientVer'].forEach((id) => {
+  ['setBoardTitle', 'setSyncInterval', 'setAutoLockRequireFullSync', 'setWarnPct', 'setOfflineHrs', 'setTimezone', 'setViewKey', 'setMinClientVer'].forEach((id) => {
     const el = document.getElementById(id);
     if (!el) return;
     el.addEventListener('input', markRulesDirty);
@@ -1403,6 +1405,7 @@ document.getElementById('saveSettingsBtn').addEventListener('click', async () =>
         body: JSON.stringify({
           boardTitle: document.getElementById('setBoardTitle').value.trim(),
           overQuotaAction: document.getElementById('setOverQuotaAction')?.value || 'notify',
+          autoLockRequireFullSync: Boolean(document.getElementById('setAutoLockRequireFullSync')?.checked),
           boardAccessMode: document.getElementById('setAccessMode')?.value === 'cli-only' ? 'cli-only' : 'public',
           maskPublicEmail: Boolean(document.getElementById('setMaskEmail')?.checked),
           maskPublicIp: Boolean(document.getElementById('setMaskIp')?.checked),

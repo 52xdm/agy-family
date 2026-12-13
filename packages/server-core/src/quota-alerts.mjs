@@ -873,9 +873,29 @@ export async function maybeAlertMemberQuotaThresholds({
   fetchFn,
 }) {
   const isSubQuotaMode = todayBoard.summary.quotaMode === 'subscription';
+  const requireFullSync = isSubQuotaMode && settings.overQuotaAction === 'auto-lock' && settings.autoLockRequireFullSync === true;
+  const alerts = [];
   for (const tm of targetMembers || []) {
     if (!tm || (tm.quotaStatus !== 'over' && tm.quotaStatus !== 'warn')) continue;
     const isOver = tm.quotaStatus === 'over';
+    // One pool can already be locked while the other is provisional. Neither the aggregate
+    // provisional flag nor the most depleted pool is sufficient to describe both decisions.
+    if (requireFullSync && isOver && tm.subscriptionUsage && (tm.lock?.deferred || tm.lock?.source === 'auto-quota')) {
+      for (const pool of [tm.subscriptionUsage.gemini, tm.subscriptionUsage.thirdParty]) {
+        if (!pool?.available || pool.status !== 'over') continue;
+        // A confirmed full lock (e.g. 0% share) leaves no usable pool to defer.
+        if (pool.provisional && tm.lock.locked && !tm.lock.lockedPools?.length) continue;
+        // Keep the message and generic webhook fields scoped to the same pool.
+        alerts.push({
+          ...tm,
+          alertPool: pool.poolKey,
+          poolUsedPct: pool.memberPoolPct,
+          quotaUsedPct: pool.quotaUsedPct,
+          quotaProvisional: pool.provisional,
+        });
+      }
+      continue;
+    }
     const isProvisionalAutoLock = Boolean(
       isOver &&
       tm.lock?.locked &&
@@ -886,6 +906,13 @@ export async function maybeAlertMemberQuotaThresholds({
     // unless substantial provisional usage actually activated auto-lock (manager should be notified).
     if (isSubQuotaMode && tm.quotaProvisional && !isProvisionalAutoLock) continue;
     if (!(isSubQuotaMode || Number(settings.poolTotalCredits) > 0 || !tm.isAutoQuota)) continue;
+    alerts.push(tm);
+  }
+
+  for (const tm of alerts) {
+    const pool = tm.alertPool ? tm.subscriptionUsage[tm.alertPool] : null;
+    const isOver = tm.quotaStatus === 'over';
+    const deferred = pool?.provisional;
     const isZeroQuota = Number(tm.quotaPct) === 0;
     let modeLabel = isZeroQuota
       ? `未分配 Antigravity 份额（0%），但今日已产生组内占比 ${tm.sharePct}%`
@@ -902,12 +929,17 @@ export async function maybeAlertMemberQuotaThresholds({
     if (todayBoard.summary.quotaMode === 'pool') {
       modeLabel = poolProgressNote;
     } else if (isSubQuotaMode) {
-      const limPool = tm.limitingQuotaPool || 'gemini';
+      const limPool = pool?.poolKey || tm.limitingQuotaPool || 'gemini';
       const poolLabel = limPool === 'thirdParty' ? 'Claude 周额度' : 'Gemini 周额度';
-      const poolResetAt = todayBoard.summary.subscriptionPools?.[limPool]?.resetAt || weekKey;
+      const poolResetAt = pool?.resetAt || todayBoard.summary.subscriptionPools?.[limPool]?.resetAt || weekKey;
       alertKey = `quota:sub:${limPool}:${tm.id}:${poolResetAt}:${tm.quotaStatus}`;
       alertPrefix = `本轮${poolLabel}`;
       modeLabel = poolProgressNote;
+      if (deferred) {
+        alertKey += ':provisional';
+        const pending = pool.pendingMembers?.join('、') || '其他成员';
+        modeLabel = `暂估超额（占总池 ${tm.poolUsedPct}% / 份额 ${tm.quotaPct}%），该池暂缓自动锁定，待 ${pending} 同步核实`;
+      }
     }
     const lockedPools = Array.isArray(tm.lock?.lockedPools) && tm.lock.lockedPools.length === 1 ? tm.lock.lockedPools[0] : null;
     const provPendingList = Array.isArray(tm.lock?.pendingMembers) ? tm.lock.pendingMembers.filter(Boolean).slice(0, 3) : [];
@@ -917,7 +949,7 @@ export async function maybeAlertMemberQuotaThresholds({
           : '；当前按大量已上报消耗触发，待其他成员同步后自动复核')
       : '';
     const autoLockedSuffix =
-      isOver && tm.lock?.locked && tm.lock.source === 'auto-quota'
+      !deferred && isOver && tm.lock?.locked && tm.lock.source === 'auto-quota'
         ? lockedPools === 'thirdParty'
           ? `（已自动在客户端暂停该成员的 Claude 模型，切回 Gemini 仍可继续使用，额度重置后自动恢复${provRecheckNote}）`
           : lockedPools === 'gemini'
@@ -927,8 +959,10 @@ export async function maybeAlertMemberQuotaThresholds({
     await sendDedupedAlert({
       db,
       alertKey,
-      kind: isSubQuotaMode ? `quota.subscription.${tm.quotaStatus}` : `quota.today.${tm.quotaStatus}`,
-      title: `[${settings.boardTitle}] 家庭成员配额比例${isOver ? '超出' : '预警'}`,
+      kind: isSubQuotaMode
+        ? `quota.subscription.${deferred ? 'provisional' : tm.quotaStatus}`
+        : `quota.today.${tm.quotaStatus}`,
+      title: `[${settings.boardTitle}] 家庭成员配额比例${deferred ? '暂估超额' : isOver ? '超出' : '预警'}`,
       message: `${tm.name} ${alertPrefix}${modeLabel}${autoLockedSuffix}`,
       settings,
       payload: { memberName: tm.name, quotaMode: todayBoard.summary.quotaMode, ...tm },

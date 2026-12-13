@@ -964,7 +964,7 @@ function formatSingleSyncOutcome({ res, cfg, fullSync, now }) {
           : ''
       }。`
     : m.lock?.deferred
-      ? `\n\n⏳ 超额自动锁定已暂缓：本轮已上报消耗较少，等待 ${syncPending.length ? syncPending.join('、') : '其他成员'} 同步核实。`
+      ? `\n\n⏳ 暂估超额，已暂缓自动锁定，等待 ${syncPending.length ? syncPending.join('、') : '其他成员'} 同步核实。`
       : '';
   return `✅ 同步完成（${fullSync ? '全量' : '增量'} ${numSafe(res?.acceptedBuckets)} 桶）· ${sanitizePlainInline(m.name || cfg.memberName || '本人', 40)}${acctSuffix} ${quotaDetail}${lockSuffix}${verSuffix}${res?.expiredBucketCount ? '\n\n' + expiredUsageNotice(res.expiredBucketCount, cfg) : ''}${res?.lowerBoundBucketCount ? '\n\n' + recoveryLimitNotice(res.lowerBoundBucketCount) : ''}`;
 }

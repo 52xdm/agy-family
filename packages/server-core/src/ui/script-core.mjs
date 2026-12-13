@@ -65,7 +65,9 @@ const I18N = {
     policyManualLockTitle: '仅手动锁定',
     policyManualLockDesc: '仅拦截管理员手动锁定的成员',
     recommendedTag: '推荐',
-    overQuotaActionHint: '仅作用于家庭组绑定账号（切个人号自动放行、主号/管理员默认豁免）；双池订阅模式下单池超额（如 Claude 或 Gemini）仅暂停该池模型，切回仍有额度的池子可继续使用；当成员已产生可观真实上报消耗且估算超额时，即使其他成员离线也会自动锁定（待离线成员同步后若未超额将自动解除），低消耗估算则暂缓并在看板标注等待对象；绕过本地拦截继续消耗将触发 lock.bypassed 高危告警。',
+    autoLockFullSyncLbl: '用量同步核实后再自动锁定',
+    autoLockFullSyncDesc: '仅限订阅模式。开启后，暂估超额只提醒，Gemini 和 Claude 分别核实。设备长期离线会推迟该池的自动锁定，不影响手动锁定和独立费用上限。',
+    overQuotaActionHint: '仅限家庭组绑定账号，管理员默认豁免。双池订阅中，单池超额只暂停该池。默认情况下，暂估超额且已上报用量较大时也会自动锁定，补传后若未超额则自动解除。绕过拦截继续消耗将触发 lock.bypassed 高危告警。',
     maskEmailLbl: '页面邮箱脱敏', maskIpLbl: '页面 IP 脱敏',
     unlimitedPoolsLbl: '不限量周池（仅订阅模式）', unlimitedGeminiLbl: 'Gemini 周池不限量', unlimitedClaudeLbl: 'Claude / 第三方周池不限量',
     unlimitedPoolDesc: '照常统计用量，但不判超额、不提醒、不自动锁（独立费用上限仍生效）', unlimitedTag: '不限量',
@@ -136,7 +138,9 @@ const I18N = {
     policyManualLockTitle: 'Manual lock only',
     policyManualLockDesc: 'Block only manually locked members',
     recommendedTag: 'Recommended',
-    overQuotaActionHint: 'Applies only to bound family accounts (personal accounts pass through; manager is exempt from auto-lock). In dual-pool subscription mode, exceeding one pool (e.g. Claude or Gemini) pauses only that pool so members can switch to the remaining pool. Auto-lock activates on confirmed or substantial reported over-quota even while peers are offline (auto-releasing if peers later sync and dilute share below 100%), while low-usage provisional estimates are held and clearly labeled on the board. Bypassing local enforcement raises a lock.bypassed alert.',
+    autoLockFullSyncLbl: 'Wait for usage sync before auto-locking',
+    autoLockFullSyncDesc: 'Subscriptions only. Provisional overages trigger alerts only. Gemini and Claude are verified separately. Offline devices can delay a pool lock, but not manual locks or individual spending caps.',
+    overQuotaActionHint: 'Applies only to bound family accounts. Managers are exempt from auto-lock. Each subscription pool is enforced separately. By default, substantial reported usage can trigger a provisional lock that clears if later syncs bring usage under the limit. Bypassing enforcement raises a lock.bypassed alert.',
     maskEmailLbl: 'Mask emails on board', maskIpLbl: 'Mask IP addresses on board',
     unlimitedPoolsLbl: 'Unlimited weekly pools (subscription mode)', unlimitedGeminiLbl: 'Gemini weekly pool unlimited', unlimitedClaudeLbl: 'Claude / 3rd-party weekly pool unlimited',
     unlimitedPoolDesc: 'Usage is still tracked, but never flagged over, alerted or auto-locked (explicit USD caps still apply)', unlimitedTag: 'Unlimited',
@@ -295,8 +299,8 @@ function renderMemberLockTag(lockInfo, opts) {
       ? (pendingShort ? '暂缓自动锁（待 ' + pendingShort + ' 同步）' : '暂缓自动锁（待全员同步）')
       : (pendingShort ? 'Auto-lock held · awaiting ' + pendingShort : 'Auto-lock held · awaiting sync');
     const tip = lang === 'zh'
-      ? poolPrefix + '当前估算已超额，但本轮已上报消耗较少，为防其他成员离线烧额度造成误锁已暂缓自动锁定；等待 ' + (pendingFull || '未同步成员') + ' 同步核实（管理员也可在后台手动锁定）'
-      : poolPrefix + 'Estimated over quota with low reported usage; auto-lock held to avoid false lock while awaiting ' + (pendingFull || 'unsynced members') + ' (manager can still lock manually)';
+      ? poolPrefix + '当前估算已超额，暂缓自动锁定，等待 ' + (pendingFull || '未同步成员') + ' 同步核实（管理员也可在后台手动锁定）'
+      : poolPrefix + 'Estimated over quota; auto-lock held while awaiting sync from ' + (pendingFull || 'unsynced members') + ' (manager can still lock manually)';
     return '<span class="ntag ntag-warn ntag-lock-note" title="' + esc(tip) + '">' + clockSvg + '<span>' + esc(label) + '</span></span>';
   }
   if (opts && opts.showExempt && lockInfo.mode === 'unlocked') {

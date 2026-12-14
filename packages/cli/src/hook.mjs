@@ -799,14 +799,20 @@ function formatStatusText(board, cfg) {
     : '';
   const summaryLine = `家庭组总览：在线 ${numSafe(s.onlineCount)}/${numSafe(s.memberCount)}（上限 ${numSafe(s.maxMembers || 6)} 人） · 按百分比份额核算（折算参考 ${fmtUsd(s.totalUsd)}）`;
 
-  const pendingNotices = (s.quotaWindows || [])
-    .filter((w) => w.status === 'pending' && !w.unlimited && (w.reason === 'no-matching-usage' || String(w.pool || '').endsWith('weekly')))
-    .map((w) => {
+  const pendingRawWindows = (s.quotaWindows || [])
+    .filter((w) => w.status === 'pending' && !w.unlimited && (w.reason === 'no-matching-usage' || String(w.pool || '').endsWith('weekly')));
+  const pendingWinKeys = new Set(pendingRawWindows.map((w) => w.pool));
+  const pendingNotices = [
+    ...pendingRawWindows.map((w) => {
       const hasUsage = (Number(w.tokens) || 0) > 0 || (Number(w.steps) || 0) > 0;
       return w.reason === 'coverage' && hasUsage
         ? `ℹ️ 额度估算中（待核对） · ${formatPendingWindow(w)}`
         : `⚠️ 家庭额度待核对 · ${formatPendingWindow(w)}`;
-    });
+    }),
+    ...(s.quotaWindows || [])
+      .filter((w) => !w.unlimited && String(w.pool || '').endsWith('weekly') && Number(w.unattributedPct) > 0 && !pendingWinKeys.has(w.pool))
+      .map((w) => `⚠️ 家庭额度待核对 · ${String(w.pool).startsWith('gemini') ? 'Gemini' : 'Claude'} 周池含 ${w.unattributedPct}% 未归因消耗（已从个人分摊剥离，暂缓自动锁）`),
+  ];
 
   const lines = [
     `${sanitizePlainInline(board.boardTitle, 60) || 'Google 家庭组透明看板'} · ${periodLabel}`,
@@ -844,7 +850,9 @@ function formatStatusText(board, cfg) {
           ? ' · 🔒Gemini已锁'
           : ' · 🔒已锁定'
       : m.lock?.deferred
-        ? (lockPending.length ? ` · ⏳暂缓锁(待${lockPending.join('、')}同步)` : ' · ⏳暂缓自动锁')
+        ? m.lock.deferReason === 'unattributed'
+          ? ' · ⏳暂缓锁(未归因)'
+          : (lockPending.length ? ` · ⏳暂缓锁(待${lockPending.join('、')}同步)` : ' · ⏳暂缓自动锁')
         : '';
     const hasUnlimitedPool = Boolean(m.subscriptionUsage?.gemini?.unlimited || m.subscriptionUsage?.thirdParty?.unlimited);
     const isZeroQ = m.quotaPct === 0 && !m.isAutoQuota && !hasUnlimitedPool;

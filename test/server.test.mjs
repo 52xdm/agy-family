@@ -6756,3 +6756,223 @@ test('audit regressions (#2-#6): hosted fork upgrade re-baseline, 0%-pool covera
   const delEvents = await upgDb.all('SELECT kind FROM integrity_events WHERE member_id = ?', [devUser2.member.id]);
   assert.ok(delEvents.some((e) => e.kind === 'odometer.shrink'), 'deleting DB files during upgrade must still trigger odometer.shrink');
 });
+
+test('Issue #29: unattributed subscription drops separate unattributedPct, protect honest members from false auto-lock, and self-heal on backfill', async (t) => {
+  const { computeSubscriptionQuotaAllocation } = await import('../packages/server-core/src/stats/quota-reconcile.mjs');
+  const { evaluateMemberLockState } = await import('../packages/server-core/src/stats/caps-lock.mjs');
+
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  let now = Date.UTC(2026, 11, 10, 12, 0, 0);
+  const resetWk = now + 5 * 86_400_000;
+  const resetWkIso = new Date(resetWk).toISOString();
+  const webhooks = [];
+  const app = createApp({
+    db,
+    adminKey: 'issue29-key',
+    publicBaseUrl: 'https://issue29.example.test',
+    nowFn: () => now,
+    fetchFn: async (_url, init) => {
+      webhooks.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+  const req = (path, { method = 'GET', body, token } = {}) =>
+    app(
+      new Request(`https://issue29.example.test${path}`, {
+        method,
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : { 'X-Admin-Key': 'issue29-key' }),
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+    );
+
+  await req('/api/admin/settings', {
+    method: 'PATCH',
+    body: {
+      overQuotaAction: 'auto-lock',
+      autoLockRequireFullSync: false,
+      webhookUrl: 'https://hooks.example.test/feishu',
+      webhookType: 'generic',
+    },
+  });
+
+  // 4-member Google AI Ultra family, 25% share each
+  const mA = await (await req('/api/admin/members', { method: 'POST', body: { name: 'MemberA', role: 'manager', quotaPct: 25 } })).json();
+  const mB = await (await req('/api/admin/members', { method: 'POST', body: { name: 'MemberB', quotaPct: 25 } })).json();
+  const mC = await (await req('/api/admin/members', { method: 'POST', body: { name: 'MemberC', quotaPct: 25 } })).json();
+  const mD = await (await req('/api/admin/members', { method: 'POST', body: { name: 'MemberD', quotaPct: 25 } })).json();
+
+  const syncMember = async (m, devId, buckets = [], subQuota = null) =>
+    (
+      await req('/api/sync', {
+        method: 'POST',
+        token: m.token,
+        body: {
+          deviceId: devId,
+          client: { kind: 'cli', version: '0.7.8' },
+          syncMode: 'full',
+          syncedAt: now,
+          usageThroughAt: now,
+          lookbackDays: 31,
+          odometer: { dbFiles: 3, allTimeSteps: 100, allTimeTokens: 5_000_000 },
+          buckets,
+          ...(subQuota ? { subscriptionQuota: subQuota } : {}),
+        },
+      })
+    ).json();
+
+  // Day 1: Member D legitimately reports ~$16.32 (94 steps) of Claude Opus 4.6; A/B/C report $0;
+  //        Master Ultra Claude weekly is already down to 74.2% (25.8% consumed) due to unmonitored device usage.
+  const day1Hour = Math.floor(now / 3_600_000) * 3_600_000;
+  await syncMember(mD, 'dev_d', [
+    { hourMs: day1Hour, source: 'cli', model: 'Claude Opus 4.6', inputTokens: 2_000_000, outputTokens: 250_000, cacheReadTokens: 0, steps: 94 },
+  ]);
+  await syncMember(mB, 'dev_b', []);
+  await syncMember(mC, 'dev_c', []);
+  await syncMember(mA, 'dev_a', [], {
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    buckets: {
+      'gemini-weekly': { remainingFraction: 0.95, resetTime: resetWkIso },
+      '3p-weekly': { remainingFraction: 0.742, resetTime: resetWkIso },
+    },
+  });
+
+  const boardDay1 = await (await req('/api/board?period=7d')).json();
+  const dDay1 = boardDay1.members.find((m) => m.id === mD.member.id);
+  assert.equal(dDay1.subscriptionUsage.thirdParty.unattributedSuspected, true, 'Ultra $16.32 vs 25.8% consumed must flag unattributedSuspected');
+  assert.equal(dDay1.subscriptionUsage.thirdParty.provisional, true);
+  assert.equal(dDay1.lock.locked, false, 'honest Member D must NOT be auto-locked when Ultra pool has suspected unattributed drain');
+  assert.equal(dDay1.lock.deferred, true);
+  assert.equal(dDay1.lock.deferReason, 'unattributed');
+
+  // Day 3: All 4 members sync empty heartbeats (0 Claude usage today); unmonitored device burns another 8.3% (74.2% -> 65.9%).
+  now += 48 * 3_600_000;
+  const day3Hour = Math.floor(now / 3_600_000) * 3_600_000;
+  await syncMember(mB, 'dev_b', []);
+  await syncMember(mC, 'dev_c', []);
+  await syncMember(mD, 'dev_d', []);
+  await syncMember(mA, 'dev_a', [], {
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    buckets: {
+      'gemini-weekly': { remainingFraction: 0.95, resetTime: resetWkIso },
+      '3p-weekly': { remainingFraction: 0.659, resetTime: resetWkIso },
+    },
+  });
+
+  // Verify the zero-usage 8.3% drop was persisted into quota_drop_snapshots and separated from Member D!
+  const dropSnaps = await db.all("SELECT id, pool, mode, drop_pct, remaining_pct FROM quota_drop_snapshots WHERE pool = 'thirdParty'");
+  assert.ok(dropSnaps.some((s) => s.mode === 'unattributed' && s.drop_pct === 8.3), 'no-matching-usage drop must be persisted in quota_drop_snapshots');
+
+  const boardDay3 = await (await req('/api/board?period=7d')).json();
+  const dDay3 = boardDay3.members.find((m) => m.id === mD.member.id);
+  assert.equal(boardDay3.summary.subscriptionPools.thirdParty.unattributedPct, 8.3);
+  assert.equal(dDay3.subscriptionUsage.thirdParty.unattributedPct, 8.3);
+  assert.equal(dDay3.subscriptionUsage.thirdParty.memberPoolPct, 25.8, 'Day 3 unattributed 8.3% drop must NOT be stacked onto Member D (stays 25.8%, not 34.1%)');
+  assert.equal(dDay3.lock.locked, false, 'Member D must remain unlocked under auto-lock during unattributed drop');
+  assert.equal(dDay3.lock.deferred, true);
+  assert.equal(dDay3.lock.deferReason, 'unattributed');
+  assert.equal(dDay3.lock.unattributedPct, 8.3);
+  assert.ok(
+    !webhooks.some((w) => String(w.message || '').includes('已自动在客户端暂停')),
+    'must not emit an auto-lock webhook for Member D while unattributed consumption is present',
+  );
+
+  // Day 4: Member D sends 1 tiny prompt ($1.25) and master observes a fresh 1% drop (65.9% -> 64.9%),
+  // clearing live `no-matching-usage` to `ready`, yet Day 3's persisted 8.3% unattributed drop stays separated!
+  now += 24 * 3_600_000;
+  const day4Hour = Math.floor(now / 3_600_000) * 3_600_000;
+  await syncMember(mD, 'dev_d', [
+    { hourMs: day1Hour, source: 'cli', model: 'Claude Opus 4.6', inputTokens: 2_000_000, outputTokens: 250_000, cacheReadTokens: 0, steps: 94 },
+    { hourMs: day4Hour, source: 'cli', model: 'Claude Opus 4.6', inputTokens: 150_000, outputTokens: 20_000, cacheReadTokens: 0, steps: 2 },
+  ]);
+  await syncMember(mB, 'dev_b', []);
+  await syncMember(mC, 'dev_c', []);
+  await syncMember(mA, 'dev_a', [], {
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    buckets: {
+      'gemini-weekly': { remainingFraction: 0.95, resetTime: resetWkIso },
+      '3p-weekly': { remainingFraction: 0.649, resetTime: resetWkIso },
+    },
+  });
+  const boardDay4 = await (await req('/api/board?period=7d')).json();
+  const dDay4 = boardDay4.members.find((m) => m.id === mD.member.id);
+  const tpWinDay4 = boardDay4.summary.quotaWindows.find((w) => w.pool === '3p-weekly');
+  assert.equal(tpWinDay4.reason, null, 'Day 4 prompt clears live no-matching-usage window');
+  assert.equal(dDay4.subscriptionUsage.thirdParty.unattributedPct, 8.3, 'persisted Day 3 unattributed drop remains separated after later prompts');
+  assert.equal(dDay4.subscriptionUsage.thirdParty.memberPoolPct, 26.8, 'attributed consumption is 35.1% - 8.3% = 26.8%, not 35.1%');
+  assert.equal(dDay4.lock.locked, false);
+  assert.equal(dDay4.lock.deferReason, 'unattributed');
+  assert.equal(dDay4.lock.unattributedPct, 8.3);
+  const dStatusDay4 = await (await req('/api/member/status', { token: mD.token })).json();
+  assert.equal(dStatusDay4.lock.locked, false, '/api/member/status must match board lock state');
+  assert.equal(dStatusDay4.lock.deferReason, 'unattributed');
+  assert.equal(dStatusDay4.lock.unattributedPct, 8.3);
+  const dDetailDay4 = await (await req(`/api/board/member/${mD.member.id}?period=7d`)).json();
+  assert.equal(dDetailDay4.lock.locked, false, 'member detail must match board lock state');
+  assert.equal(dDetailDay4.lock.deferReason, 'unattributed');
+  assert.equal(dDetailDay4.quota.subscription.thirdParty.unattributedPct, 8.3);
+
+  // Self-healing backfill: Member B later syncs $45 of Claude usage inside Day 3's drop window -> 8.3% resolves cleanly to 0%!
+  await syncMember(mB, 'dev_b', [
+    { hourMs: day3Hour, source: 'cli', model: 'Claude Opus 4.6', inputTokens: 6_000_000, outputTokens: 600_000, cacheReadTokens: 0, steps: 120 },
+  ]);
+  const boardHealed = await (await req('/api/board?period=7d')).json();
+  const dHealed = boardHealed.members.find((m) => m.id === mD.member.id);
+  const bHealed = boardHealed.members.find((m) => m.id === mB.member.id);
+  assert.equal(boardHealed.summary.subscriptionPools.thirdParty.unattributedPct, 0, 'backfilling usage in the drop window must automatically clear unattributedPct');
+  assert.equal(dHealed.subscriptionUsage.thirdParty.unattributedSuspected, false);
+  assert.equal(dHealed.subscriptionUsage.thirdParty.status, 'ok', 'once Member B backfills, Member D drops cleanly back below 25%');
+  assert.ok(dHealed.subscriptionUsage.thirdParty.memberPoolPct < 15);
+  assert.ok(bHealed.subscriptionUsage.thirdParty.memberPoolPct > 20);
+  assert.equal(dHealed.lock.locked, false);
+
+  // Overlapping unattributed snapshots merge intervals without double-counting, and 0%-share violation still locks!
+  const mergedAlloc = computeSubscriptionQuotaAllocation({
+    masterSubscriptionQuota: {
+      configured: true,
+      planTier: 'Google AI Pro',
+      observedAt: now,
+      thirdParty: { weeklyPct: 60, weeklyResetAt: resetWk },
+    },
+    buckets: [
+      { member_id: 'u1', device_id: 'd1', bucket_hour_ms: day1Hour, model: 'Claude Opus 4.6', input_tokens: 1_000_000, output_tokens: 100_000, cache_read_tokens: 0, steps: 15, est_usd: 7.5 },
+    ],
+    membersRaw: [
+      { id: 'u1', name: 'ZeroMember', active: 1 },
+      { id: 'u2', name: 'NormalMember', active: 1 },
+    ],
+    devices: [
+      { member_id: 'u1', device_id: 'd1', last_seen_at: now, through_at: now },
+      { member_id: 'u2', device_id: 'd2', last_seen_at: now, through_at: now },
+    ],
+    dropSnapshots: [
+      { id: `unattr:thirdParty:${day3Hour}:${day3Hour + 600_000}`, pool: 'thirdParty', mode: 'unattributed', drop_pct: 10, remaining_pct: 60, reported_usd: 0, detected_at: day3Hour + 600_000 },
+      { id: `unattr:thirdParty:${day3Hour}:${day3Hour + 900_000}`, pool: 'thirdParty', mode: 'unattributed', drop_pct: 6, remaining_pct: 62, reported_usd: 0, detected_at: day3Hour + 900_000 },
+    ],
+    quotasByPool: {
+      gemini: new Map([['u1', { quotaPct: 50, isAutoQuota: false }], ['u2', { quotaPct: 50, isAutoQuota: false }]]),
+      thirdParty: new Map([['u1', { quotaPct: 0, isAutoQuota: false }], ['u2', { quotaPct: 100, isAutoQuota: false }]]),
+    },
+    settings: { warnPct: 80 },
+    now,
+  });
+  assert.equal(mergedAlloc.pools.thirdParty.unattributedPct, 10, 'overlapping [60,70] and [62,68] intervals must merge to 10%, not 16%');
+  const u1Sub = mergedAlloc.byMemberId.get('u1');
+  const u1Lock = evaluateMemberLockState({
+    member: { role: 'member' },
+    settings: { overQuotaAction: 'auto-lock', autoLockRequireFullSync: false },
+    quotaMode: 'subscription',
+    quotaStatus: u1Sub.quotaStatus,
+    quotaProvisional: u1Sub.provisional,
+    quotaPct: 0,
+    subscriptionUsage: u1Sub,
+    now,
+  });
+  assert.equal(u1Lock.locked, true, '0%-share member who directly consumed disallowed Claude pool still locks despite unattributed drops');
+});

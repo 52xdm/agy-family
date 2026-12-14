@@ -407,8 +407,18 @@ export function evaluateMemberLockState({
       const gZero = poolIsZero(gPool);
       const cZero = poolIsZero(tpPool);
       const allowProvisional = settings.autoLockRequireFullSync !== true;
-      const gLockable = gOver && (!gProvisional || (allowProvisional && isSubstantialProvisionalPoolUsage(gPool, { isZeroQuota: gZero })));
-      const cLockable = cOver && (!cProvisional || (allowProvisional && isSubstantialProvisionalPoolUsage(tpPool, { isZeroQuota: cZero })));
+      const isPoolUnattributed = (pool) =>
+        Boolean(pool?.unattributedSuspected || pool?.pendingReason === 'no-matching-usage' || pool?.pendingReason === 'unattributed');
+      // Never force-lock an honest member while the pool has unattributed consumption (#29):
+      // substantial-usage provisional locking only applies when waiting strictly on offline peer sync (`coverage`),
+      // or when a 0%-share member directly reported usage on a disallowed pool.
+      const canProvisionalLock = (pool, poolZero) => {
+        if (poolZero) return allowProvisional && isSubstantialProvisionalPoolUsage(pool, { isZeroQuota: true });
+        if (isPoolUnattributed(pool)) return false;
+        return allowProvisional && isSubstantialProvisionalPoolUsage(pool, { isZeroQuota: false });
+      };
+      const gLockable = gOver && (!gProvisional || canProvisionalLock(gPool, gZero));
+      const cLockable = cOver && (!cProvisional || canProvisionalLock(tpPool, cZero));
       const gDeferred = gOver && !gLockable;
       const cDeferred = cOver && !cLockable;
       const deferredPools = [];
@@ -487,6 +497,11 @@ export function evaluateMemberLockState({
 
       if (gDeferred || cDeferred) {
         const deferPending = scopedPending(gDeferred ? gPool : null, cDeferred ? tpPool : null);
+        const unattributedDefer = Boolean((gDeferred && isPoolUnattributed(gPool)) || (cDeferred && isPoolUnattributed(tpPool)));
+        const maxUnattributedPct = Math.max(
+          gDeferred ? Number(gPool?.unattributedPct) || 0 : 0,
+          cDeferred ? Number(tpPool?.unattributedPct) || 0 : 0,
+        );
         return {
           locked: false,
           source: 'none',
@@ -496,8 +511,9 @@ export function evaluateMemberLockState({
           until: null,
           lockedAt: null,
           deferred: true,
-          deferReason: 'provisional',
+          deferReason: unattributedDefer ? 'unattributed' : 'provisional',
           deferredPools,
+          ...(maxUnattributedPct > 0 ? { unattributedPct: maxUnattributedPct } : {}),
           pendingMembers: deferPending,
           policy,
         };

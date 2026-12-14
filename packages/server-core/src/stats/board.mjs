@@ -204,7 +204,7 @@ export async function buildBoardPayload(
   const queryStart = Math.min(win.startMs, trendStartMs, cycleInfo.cycleStartMs, prevStartMs, now - 8 * DAY_MS);
   const queryEnd = Math.max(win.endMs, trendEndMs, prevEndMs, now + HOUR_MS);
   const buckets = await db.all(
-    'SELECT member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
+    'SELECT member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
     [queryStart, queryEnd],
   );
 
@@ -465,6 +465,19 @@ export async function buildBoardPayload(
   const activeMemberCount = (membersRaw || []).length;
   const maskPublicEmail = Boolean(settings.maskPublicEmail);
   const maskPublicIp = Boolean(settings.maskPublicIp);
+  const subPoolChanges = masterSubscriptionQuota.configured ? await db.all('SELECT * FROM quota_pool_changes') : [];
+  let subDropSnapshots = [];
+  if (masterSubscriptionQuota.configured) {
+    try {
+      subDropSnapshots =
+        (await db.all(
+          "SELECT id, pool, mode, drop_pct, remaining_pct, reported_usd, detected_at FROM quota_drop_snapshots WHERE mode IN ('unattributed', 'acute', 'cycle') AND detected_at >= ? ORDER BY detected_at ASC",
+          [now - 8 * DAY_MS],
+        )) || [];
+    } catch {
+      subDropSnapshots = [];
+    }
+  }
   const subAlloc =
     poolTotalCredits === 0
       ? computeSubscriptionQuotaAllocation({
@@ -472,7 +485,8 @@ export async function buildBoardPayload(
           buckets,
           membersRaw,
           devices: knownDeviceRows,
-          changes: masterSubscriptionQuota.configured ? await db.all('SELECT * FROM quota_pool_changes') : [],
+          changes: subPoolChanges,
+          dropSnapshots: subDropSnapshots,
           quotasMap,
           quotasByPool: resolveFamilyPoolQuotas(membersRaw),
           settings,
@@ -934,7 +948,7 @@ export async function buildMemberDetailPayload(
   const earliestGroupWin = Math.min(todayWin.startMs, weeklyWin.startMs, cycleWin.startMs, win.startMs, now - 8 * DAY_MS);
   const latestGroupWin = Math.max(win.endMs, now + HOUR_MS);
   const groupRows = await db.all(
-    'SELECT member_id, device_id, bucket_hour_ms, model, input_tokens, output_tokens, cache_read_tokens, steps, est_usd FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
+    'SELECT member_id, device_id, bucket_hour_ms, model, input_tokens, output_tokens, cache_read_tokens, steps, est_usd, updated_at FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
     [earliestGroupWin, latestGroupWin],
   );
   let groupTodayUsd = 0;
@@ -1135,6 +1149,19 @@ export async function buildMemberDetailPayload(
     d.sharePct = daily7dTotalUsd > 0 ? roundPct(((Number(d.usd) || 0) / daily7dTotalUsd) * 100) : 0;
   }
 
+  const detailPoolChanges = masterSubscriptionQuota.configured ? await db.all('SELECT * FROM quota_pool_changes') : [];
+  let detailDropSnapshots = [];
+  if (masterSubscriptionQuota.configured) {
+    try {
+      detailDropSnapshots =
+        (await db.all(
+          "SELECT id, pool, mode, drop_pct, remaining_pct, reported_usd, detected_at FROM quota_drop_snapshots WHERE mode IN ('unattributed', 'acute', 'cycle') AND detected_at >= ? ORDER BY detected_at ASC",
+          [now - 8 * DAY_MS],
+        )) || [];
+    } catch {
+      detailDropSnapshots = [];
+    }
+  }
   const subAllocDetail =
     poolTotalCredits === 0
       ? computeSubscriptionQuotaAllocation({
@@ -1142,7 +1169,8 @@ export async function buildMemberDetailPayload(
           buckets: groupRows,
           membersRaw: activeMembers,
           devices: allDevices,
-          changes: masterSubscriptionQuota.configured ? await db.all('SELECT * FROM quota_pool_changes') : [],
+          changes: detailPoolChanges,
+          dropSnapshots: detailDropSnapshots,
           quotasMap,
           quotasByPool: resolveFamilyPoolQuotas(activeMembers),
           settings,

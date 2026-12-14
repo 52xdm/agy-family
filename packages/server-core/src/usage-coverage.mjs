@@ -75,8 +75,9 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     const change = changes.find((r) => r.pool === pool && r.remaining_pct === pct && sameReset(r.reset_at, resetAt));
     const observedAt = change?.observed_at || quota.windowObservedAt?.[pool] || quota.observedAt;
     const previousPct = change?.previous_pct ?? null;
+    const prevAt = Number(change?.previous_at) || 0;
     const cycleStartMs = Math.floor(((resetAt || observedAt) - hours * HOUR) / HOUR) * HOUR;
-    const evidenceStart = change?.previous_at ? Math.floor(change.previous_at / HOUR) * HOUR : cycleStartMs;
+    const evidenceStart = prevAt > 0 ? Math.floor(prevAt / HOUR) * HOUR : cycleStartMs;
     // Shares are per pool family (`gemini` / `thirdParty`), so a member disabled in one pool still counts in the other.
     const poolQuotas = quotasByPool?.[family] || quotasMap;
     const usage = new Map();
@@ -102,7 +103,14 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
       member.usd += u; member.tokens += t; member.steps += s;
       usage.set(b.member_id, member);
       usd += u; tokens += t; steps += s;
-      if (b.bucket_hour_ms >= evidenceStart) matchingActivity = true;
+      // Buckets finalized in the same hour as `previous_at` (with `updated_at <= previous_at`) predated the drop;
+      // only strictly later hours or buckets updated after `previous_at` count as matching activity (#29).
+      const hasFreshUpdate =
+        !prevAt ||
+        b.bucket_hour_ms > evidenceStart ||
+        (b.bucket_hour_ms === evidenceStart &&
+          (b.updated_at == null || !Number.isFinite(Number(b.updated_at)) || Number(b.updated_at) > prevAt));
+      if (hasFreshUpdate) matchingActivity = true;
     }
     let coveredMembers = 0;
     let expectedMembers = 0;
@@ -136,8 +144,8 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     }
     const coverageDenom = expectedMembers > 0 ? expectedMembers : members.length;
     const reason = pct >= 100 ? null : coveredMembers < coverageDenom ? 'coverage' : !matchingActivity ? 'no-matching-usage' : null;
-    out[pool] = { info: { pool, remainingPct: pct, previousPct, dropPct: previousPct == null ? null : Math.round((previousPct - pct) * 10) / 10,
-      observedAt, resetAt, cycleStartMs, coveredMembers, memberCount: coverageDenom,
+    out[pool] = { info: { pool, remainingPct: pct, previousPct, previousAt: prevAt || null, dropPct: previousPct == null ? null : Math.round((previousPct - pct) * 10) / 10,
+      observedAt, resetAt, cycleStartMs, evidenceStart, coveredMembers, memberCount: coverageDenom,
       uncoveredMemberIds: reason === 'coverage' ? uncoveredMemberIds : [],
       uncoveredMembers: reason === 'coverage' ? uncoveredMembers : [],
       usd: Math.round(usd * 10_000) / 10_000, tokens, steps,

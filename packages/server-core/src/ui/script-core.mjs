@@ -295,6 +295,18 @@ function renderMemberLockTag(lockInfo, opts) {
     const poolPrefix = defPools.length === 1
       ? (defPools[0] === 'thirdParty' ? 'Claude ' : 'Gemini ')
       : '';
+    if (lockInfo.deferReason === 'unattributed') {
+      const uPct = Number(lockInfo.unattributedPct) || 0;
+      const uNoteZh = uPct > 0 ? '（已剥离 ' + uPct + '%）' : '';
+      const uNoteEn = uPct > 0 ? ' (' + uPct + '% separated)' : '';
+      const label = lang === 'zh'
+        ? '暂缓自动锁（存在未归因消耗）'
+        : 'Auto-lock held · unattributed';
+      const tip = lang === 'zh'
+        ? poolPrefix + '该池存在未归因消耗' + uNoteZh + '，为避免误锁已上报成员已暂缓自动锁定（管理员可在后台核查未接入设备或手动锁定）'
+        : poolPrefix + 'Unattributed pool consumption detected' + uNoteEn + '; auto-lock is held to avoid locking reporting members (manager can inspect or lock manually)';
+      return '<span class="ntag ntag-warn ntag-lock-note" title="' + esc(tip) + '">' + clockSvg + '<span>' + esc(label) + '</span></span>';
+    }
     const label = lang === 'zh'
       ? (pendingShort ? '暂缓自动锁（待 ' + pendingShort + ' 同步）' : '暂缓自动锁（待全员同步）')
       : (pendingShort ? 'Auto-lock held · awaiting ' + pendingShort : 'Auto-lock held · awaiting sync');

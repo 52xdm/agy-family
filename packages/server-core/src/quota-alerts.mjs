@@ -17,6 +17,8 @@ import {
   classifyQuotaPoolForModel,
   computeBucketUsdServer,
   getPeriodWindow,
+  resolveMinUnattributedAcuteUsd,
+  resolveMinUnattributedCycleUsd,
   roundUsd,
 } from './stats.mjs';
 import { sendDedupedAlert } from './webhooks.mjs';
@@ -221,27 +223,47 @@ export async function maybeAlertLowMasterQuota({ db, masterQuota, settings, now,
 // reported usage; ordinary coverage lag is handled gently while keeping estimates visible.
 export async function reportQuotaChange({ db, board, prevMasterQuota, settings, now, fetchFn }) {
   const unattributed = (board.summary.quotaWindows || []).filter(
-    (w) => w.status === 'pending' && (w.reason === 'no-matching-usage' || (w.pool.endsWith('weekly') && !w.tokens && !w.steps)),
+    (w) => !w.unlimited && w.status === 'pending' && (w.reason === 'no-matching-usage' || (w.pool.endsWith('weekly') && !w.tokens && !w.steps)),
   );
-  let alerted = false;
+  const alertedPools = new Set();
   for (const w of unattributed) {
-    const previous = prevMasterQuota?.[w.pool.startsWith('gemini') ? 'gemini' : 'thirdParty'];
+    const poolKey = w.pool.startsWith('gemini') ? 'gemini' : 'thirdParty';
+    const previous = prevMasterQuota?.[poolKey];
     if (!(w.dropPct > 0) || previous?.[w.pool.endsWith('weekly') ? 'weeklyPct' : 'fiveHourPct'] !== w.previousPct) continue;
-    alerted = true;
-    const label = (w.pool.startsWith('gemini') ? 'Gemini' : 'Claude') + (w.pool.endsWith('weekly') ? ' 周额度' : ' 5 小时额度');
+    if (w.pool.endsWith('weekly')) alertedPools.add(poolKey);
+    const label = (poolKey === 'gemini' ? 'Gemini' : 'Claude') + (w.pool.endsWith('weekly') ? ' 周额度' : ' 5 小时额度');
     const reason = w.reason === 'coverage' ? `${w.coveredMembers}/${w.memberCount} 名成员的设备已同步至此次额度观测时间` : '该时段尚无同模型池的用量记录';
     const summary = `家庭待核对 · ${label}从 ${w.previousPct}% 降至 ${w.remainingPct}%（减少 ${w.dropPct} 个百分点）。${reason}。`;
     const device = `pool:${w.pool}`;
     const id = `pending:${w.pool}:${w.observedAt}`;
     await db.run(`INSERT OR IGNORE INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at)
                   VALUES (?, '__family__', '共享订阅池', ?, 'quota.unattributed', 'info', ?, ?)`, [id, device, summary, now]);
+    // Persist verified zero-usage weekly drops so computeSubscriptionQuotaAllocation can isolate
+    // unattributed consumption instead of dumping it onto honest reporting members (#29).
+    if (w.pool.endsWith('weekly') && w.reason === 'no-matching-usage') {
+      try {
+        const winStart = Number(w.previousAt) || Number(w.evidenceStart) || Number(w.cycleStartMs) || Math.max(0, w.observedAt - 3_600_000);
+        const snapId = `unattr:${poolKey}:${winStart}:${w.observedAt}`;
+        const memberStates = (board.members || []).map((m) => ({
+          id: m.id,
+          name: m.name,
+          state: m.accountStatus === 'mismatch' ? 'mismatch' : m.online ? 'ghost' : 'offline',
+          usd: 0,
+        }));
+        await db.run(
+          `INSERT OR IGNORE INTO quota_drop_snapshots (id, pool, mode, drop_pct, remaining_pct, reported_usd, member_states_json, detected_at)
+           VALUES (?, ?, 'unattributed', ?, ?, 0, ?, ?)`,
+          [snapId, poolKey, Math.round(Number(w.dropPct) * 10) / 10, Math.round(Number(w.remainingPct) * 10) / 10, JSON.stringify(memberStates), w.observedAt],
+        );
+      } catch {
+        // Ignore if quota_drop_snapshots is unavailable on a pre-0012 DB.
+      }
+    }
     await sendDedupedAlert({ db, alertKey: `quota:pending:${w.pool}:${w.resetAt || w.observedAt}:${Math.floor(w.remainingPct / 10)}`,
       kind: 'quota.unattributed', title: `[${settings.boardTitle}] 家庭额度待核对`, message: summary, settings,
       payload: { pool: w.pool, previousPct: w.previousPct, remainingPct: w.remainingPct, dropPct: w.dropPct }, now, fetchFn });
   }
-  if (!alerted) {
-    await maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, nextMasterQuota: board.masterSubscriptionQuota, settings, now, fetchFn });
-  }
+  await maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, nextMasterQuota: board.masterSubscriptionQuota, settings, now, fetchFn, skipPools: alertedPools });
   await maybeRecordSoloQuotaSamples({
     db,
     nextMasterQuota: board.masterSubscriptionQuota,
@@ -487,7 +509,7 @@ export async function maybeRecordSoloQuotaSamples({ db, nextMasterQuota, setting
   }
 }
 
-export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, nextMasterQuota, settings, now, fetchFn }) {
+export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, nextMasterQuota, settings, now, fetchFn, skipPools = null }) {
   if (!nextMasterQuota?.configured) return;
   if (nextMasterQuota.source === 'manual') return;
   const prevObs = Number(prevMasterQuota?.observedAt || prevMasterQuota?.updatedAt || 0);
@@ -590,7 +612,7 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
     };
   };
 
-  const recordDropSnapshot = async ({ poolKey, mode, dropPct, remainingPct, reportedUsd, memberStates }) => {
+  const recordDropSnapshot = async ({ id = null, poolKey, mode, dropPct, remainingPct, reportedUsd, memberStates }) => {
     try {
       const dedupMs = mode === 'cycle' ? 6 * 3_600_000 : 30 * 60_000;
       const recentSnap = await db.get(
@@ -599,9 +621,9 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
       );
       if (recentSnap) return;
       await db.run(
-        'INSERT INTO quota_drop_snapshots (id, pool, mode, drop_pct, remaining_pct, reported_usd, member_states_json, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT OR IGNORE INTO quota_drop_snapshots (id, pool, mode, drop_pct, remaining_pct, reported_usd, member_states_json, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         [
-          randomId('drop'),
+          id || randomId('drop'),
           poolKey,
           mode,
           Math.round(Number(dropPct || 0) * 10) / 10,
@@ -619,6 +641,7 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
   };
 
   for (const p of pools) {
+    if (skipPools && skipPools.has(p.key)) continue;
     const nextPctRaw = p.next?.weeklyPct;
     if (nextPctRaw === null || nextPctRaw === undefined) continue;
     const nextPct = Number(nextPctRaw);
@@ -660,16 +683,7 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
           reportedByMember.set(r.member_id, (reportedByMember.get(r.member_id) || 0) + usd);
         }
         poolWindowUsd = roundUsd(poolWindowUsd);
-        const isProTier =
-          /\bpro\b/i.test(String(nextMasterQuota?.planTier || '')) &&
-          !/\bultra\b/i.test(String(nextMasterQuota?.planTier || ''));
-        const isProThirdParty = isProTier && p.key === 'thirdParty';
-        const minExplainUsd =
-          dropPct >= 15
-            ? isProThirdParty
-              ? Math.max(0.25, dropPct * 0.015)
-              : Math.max(0.5, dropPct * 0.08)
-            : 0.05;
+        const minExplainUsd = resolveMinUnattributedAcuteUsd(nextMasterQuota?.planTier, p.key, dropPct);
 
         if (poolWindowUsd < minExplainUsd) {
           alertedPoolThisCall = true;
@@ -683,6 +697,7 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
             dropDesc: `从 ${prevPct}% 骤降至 ${nextPct}%（-${dropPct}%）`,
           });
           await recordDropSnapshot({
+            id: `acute:${p.key}:${windowStart}:${nextObs}`,
             poolKey: p.key,
             mode: 'acute',
             dropPct,
@@ -759,13 +774,7 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
           reportedByMember.set(r.member_id, (reportedByMember.get(r.member_id) || 0) + usd);
         }
         cyclePoolUsd = roundUsd(cyclePoolUsd);
-        const isProTier =
-          /\bpro\b/i.test(String(nextMasterQuota?.planTier || '')) &&
-          !/\bultra\b/i.test(String(nextMasterQuota?.planTier || ''));
-        const isProThirdParty = isProTier && p.key === 'thirdParty';
-        const minCycleUsd = isProThirdParty
-          ? Math.max(0.3, consumedPct * 0.015)
-          : Math.max(1.0, consumedPct * 0.06);
+        const minCycleUsd = resolveMinUnattributedCycleUsd(nextMasterQuota?.planTier, p.key, consumedPct);
 
         if (cyclePoolUsd < minCycleUsd) {
           const poolDeviceId = `pool:${p.key}:cycle`;
@@ -980,7 +989,9 @@ export async function maybeAlertMemberQuotaThresholds({
       if (deferred) {
         alertKey += ':provisional';
         const pending = pool.pendingMembers?.join('、') || '其他成员';
-        modeLabel = `暂估超额（占总池 ${tm.poolUsedPct}% / 份额 ${tm.quotaPct}%），该池暂缓自动锁定，待 ${pending} 同步核实`;
+        modeLabel = pool.unattributedSuspected
+          ? `暂估超额（占总池 ${tm.poolUsedPct}% / 份额 ${tm.quotaPct}%），因该池存在未归因消耗，暂缓自动锁定（建议核查未接入同步端的设备）`
+          : `暂估超额（占总池 ${tm.poolUsedPct}% / 份额 ${tm.quotaPct}%），该池暂缓自动锁定，待 ${pending} 同步核实`;
       }
     }
     const lockedPools = Array.isArray(tm.lock?.lockedPools) && tm.lock.lockedPools.length === 1 ? tm.lock.lockedPools[0] : null;

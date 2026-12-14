@@ -677,38 +677,250 @@ export function classifyQuotaPoolForModel(rawModel) {
 }
 
 /**
+ * Conservative minimum reported USD expected to explain an acute weekly drop (`>= 15%`)
+ * or a cycle-level cumulative drain (`>= 20%`) for a given plan tier and model pool.
+ * Used jointly by unattributed-drop alerting and subscription auto-lock safety guards (#29).
+ */
+export function resolveMinUnattributedAcuteUsd(planTier, poolKey, dropPct) {
+  const pct = Math.max(0, Number(dropPct) || 0);
+  if (pct < 15) return 0.05;
+  const tier = String(planTier || '');
+  const isUltra = /\bultra\b/i.test(tier);
+  if (isUltra) return Math.max(2.0, pct * 0.4);
+  const isProThirdParty = /\bpro\b/i.test(tier) && !isUltra && poolKey === 'thirdParty';
+  return isProThirdParty ? Math.max(0.25, pct * 0.015) : Math.max(0.5, pct * 0.08);
+}
+
+export function resolveMinUnattributedCycleUsd(planTier, poolKey, consumedPct) {
+  const pct = Math.max(0, Number(consumedPct) || 0);
+  const tier = String(planTier || '');
+  const isUltra = /\bultra\b/i.test(tier);
+  if (isUltra) return Math.max(5.0, pct * 0.7);
+  const isProThirdParty = /\bpro\b/i.test(tier) && !isUltra && poolKey === 'thirdParty';
+  return isProThirdParty ? Math.max(0.3, pct * 0.015) : Math.max(1.0, pct * 0.06);
+}
+
+function parseSnapshotWindowMs(snap) {
+  const id = String(snap?.id || '');
+  const m = id.match(/^(?:unattr|acute):(?:gemini|thirdParty):(\d+):(\d+)$/);
+  if (m) {
+    const startAt = Number(m[1]);
+    const endAt = Number(m[2]);
+    if (Number.isFinite(startAt) && Number.isFinite(endAt) && endAt >= startAt) {
+      return { startAt, startHour: Math.floor(startAt / HOUR_MS) * HOUR_MS, endAt };
+    }
+  }
+  const detectedAt = Number(snap?.detected_at) || 0;
+  const startAt = Math.max(0, detectedAt - 2 * HOUR_MS);
+  return {
+    startAt,
+    startHour: Math.floor(startAt / HOUR_MS) * HOUR_MS,
+    endAt: detectedAt,
+  };
+}
+
+function computePoolUnattributedPct({ poolKey, info, buckets, dropSnapshots, memberIdSet, classify, costOf }) {
+  const consumed = roundPct(100 - info.remainingPct);
+  if (consumed <= 0) return 0;
+  const intervals = [];
+  if (info.reason === 'no-matching-usage' && Number(info.dropPct) > 0) {
+    const lo = Math.max(0, info.remainingPct);
+    const hi = Math.min(100, info.remainingPct + Number(info.dropPct));
+    if (hi > lo) intervals.push([lo, hi]);
+  }
+  for (const snap of dropSnapshots || []) {
+    if (!snap || snap.pool !== poolKey) continue;
+    // Only carve out verified full-coverage zero-usage drops (`unattributed`) or unresolved
+    // zero-usage acute drops (never during ordinary `coverage` lag while an offline peer is syncing).
+    const isVerifiedUnattr = snap.mode === 'unattributed';
+    const isZeroUsageAcute =
+      snap.mode === 'acute' &&
+      info.reason !== 'coverage' &&
+      (Number(snap.reported_usd) || 0) === 0;
+    if (!isVerifiedUnattr && !isZeroUsageAcute) continue;
+    const detectedAt = Number(snap.detected_at) || 0;
+    const dropPct = Number(snap.drop_pct) || 0;
+    const remPct = Number(snap.remaining_pct);
+    if (!(dropPct > 0) || !Number.isFinite(remPct)) continue;
+    if (detectedAt < info.cycleStartMs || detectedAt > info.observedAt + 60_000) continue;
+    // Ignore snapshots from an earlier cycle before a reset back to 100%.
+    if (remPct < info.remainingPct - 0.5) continue;
+    // Re-check live buckets inside `(startAt, endAt]` so late peer backfills automatically clear unattributed drops.
+    const { startAt, startHour, endAt } = parseSnapshotWindowMs(snap);
+    let windowHasActivity = false;
+    for (const b of buckets || []) {
+      if (!memberIdSet.has(b.member_id)) continue;
+      if (b.bucket_hour_ms < startHour || b.bucket_hour_ms > endAt) continue;
+      if (
+        b.bucket_hour_ms === startHour &&
+        b.updated_at != null &&
+        Number.isFinite(Number(b.updated_at)) &&
+        Number(b.updated_at) <= startAt
+      ) {
+        continue;
+      }
+      if (classify(b.model) !== poolKey) continue;
+      const u = Math.max(0, Number(costOf(b)) || 0);
+      const t = (b.input_tokens || 0) + (b.output_tokens || 0) + (b.cache_read_tokens || 0);
+      const s = b.steps || 0;
+      if (u > 0 || t > 0 || s > 0) {
+        windowHasActivity = true;
+        break;
+      }
+    }
+    if (windowHasActivity) continue;
+    const lo = Math.max(info.remainingPct, remPct);
+    const hi = Math.min(100, remPct + dropPct);
+    if (hi > lo) intervals.push([lo, hi]);
+  }
+  if (!intervals.length) return 0;
+  intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let mergedSum = 0;
+  let [curLo, curHi] = intervals[0];
+  for (let i = 1; i < intervals.length; i++) {
+    const [lo, hi] = intervals[i];
+    if (lo <= curHi + 1e-6) {
+      if (hi > curHi) curHi = hi;
+    } else {
+      mergedSum += curHi - curLo;
+      curLo = lo;
+      curHi = hi;
+    }
+  }
+  mergedSum += curHi - curLo;
+  return roundPct(Math.min(consumed, Math.max(0, mergedSum)));
+}
+
+/**
  * Derive per-member real weekly subscription quota usage directly from the master / reconciled
  * subscription quota remaining % and each pool's automatic reset window (`weeklyResetAt - 7d`..`now`).
  * - Total allocated share across active members is 100% (manual pins + auto-inherited remainder via `quotasMap`).
+ * - Confirmed unattributed drop intervals (e.g. `no-matching-usage` or unresolved unattributed snapshots) are
+ *   separated into `unattributedPct` rather than shifted onto honest reporting members (#29), and re-attributed
+ *   automatically whenever a late device backfills usage in that window.
  * - When a weekly pool resets back to 100% (or passes `weeklyResetAt`), every member's current-cycle quota
  *   consumption resets automatically to 0% while all historical `usage_buckets` stay intact in the DB.
  */
 export function computeSubscriptionQuotaAllocation({
-  masterSubscriptionQuota, buckets = [], membersRaw = [], devices = [], changes = [], quotasMap = new Map(), quotasByPool = null, settings = {}, now = Date.now(),
+  masterSubscriptionQuota, buckets = [], membersRaw = [], devices = [], changes = [], dropSnapshots = [], quotasMap = new Map(), quotasByPool = null, settings = {}, now = Date.now(),
 } = {}) {
   const members = membersRaw.filter((m) => m && (m.active === undefined || m.active));
+  const memberIdSet = new Set(members.map((m) => m.id));
   // Each weekly pool may carry its own member shares (`resolveFamilyPoolQuotas`); fall back to the shared `quotasMap`.
   const poolQuotas = { gemini: quotasByPool?.gemini || quotasMap, thirdParty: quotasByPool?.thirdParty || quotasMap };
   // Unlimited pools still report usage but never judge a member over / warn, so they never limit, alert or lock.
   const unlimitedPools = new Set(normalizeUnlimitedQuotaPools(settings.unlimitedQuotaPools));
   const poolKeyByWindow = { 'gemini-weekly': 'gemini', '3p-weekly': 'thirdParty' };
+  const classifyModel = (model) => classifyQuotaPoolForModel(normalizeModelName(model));
   const costOf = (b) => {
     const parts = computeBucketCostParts(b, settings);
     return parts.inputUsd + parts.outputUsd + parts.cacheReadUsd;
   };
+  const planTier = masterSubscriptionQuota?.planTier || '';
+  const isUltraTier = /\bultra\b/i.test(String(planTier));
   const windows = assessQuotaWindows({ quota: masterSubscriptionQuota, changes, devices, members, buckets, now, quotasByPool: poolQuotas,
-    classify: (model) => classifyQuotaPoolForModel(normalizeModelName(model)), costOf });
-  const quotaWindows = Object.values(windows).map((w) => ({
-    ...w.info,
-    ...(unlimitedPools.has(poolKeyByWindow[w.info.pool]) ? { unlimited: true } : {}),
-  }));
+    classify: classifyModel, costOf });
+
+  // Precompute per-weekly-pool unattributed consumption & sanity flags once across all members (#29).
+  const poolUnattributedMeta = {};
+  for (const [winKey, poolKey] of Object.entries(poolKeyByWindow)) {
+    const w = windows[winKey];
+    if (!w) continue;
+    const { info, totals, usage } = w;
+    const unlimited = unlimitedPools.has(poolKey);
+    const consumed = roundPct(100 - info.remainingPct);
+    const denom = totals || info;
+    const basis = denom.usd > 0 ? 'usd' : denom.tokens > 0 ? 'tokens' : 'steps';
+    const hasUsage = denom[basis] > 0;
+    const reportingMemberCount = usage ? usage.size : 0;
+    let positiveShareMembers = 0;
+    for (const m of members) {
+      if (poolQuotas[poolKey].get(m.id)?.quotaPct !== 0) positiveShareMembers++;
+    }
+    const unattributedPct = unlimited
+      ? 0
+      : computePoolUnattributedPct({
+          poolKey,
+          info,
+          buckets,
+          dropSnapshots,
+          memberIdSet,
+          classify: classifyModel,
+          costOf,
+        });
+    const attributedConsumedPct = roundPct(Math.max(0, consumed - unattributedPct));
+    const minCycleUsd = resolveMinUnattributedCycleUsd(planTier, poolKey, consumed);
+    const hasActiveCycleGapSnap =
+      !unlimited &&
+      info.reason !== 'coverage' &&
+      reportingMemberCount <= 1 &&
+      consumed >= 20 &&
+      (dropSnapshots || []).some(
+        (s) =>
+          s &&
+          s.pool === poolKey &&
+          s.mode === 'cycle' &&
+          (Number(s.detected_at) || 0) >= info.cycleStartMs &&
+          Number(s.remaining_pct) >= info.remainingPct - 0.5 &&
+          (denom.usd || 0) < minCycleUsd,
+      );
+    // On Google AI Ultra, if a single member is about to shoulder 100% of a >= 20% weekly pool drop
+    // across a multi-member family while reported USD falls well below Ultra's sanity floor, treat the
+    // pool as suspected unattributed so auto-lock will not falsely punish the only honest reporter (#29).
+    const hasSingleReporterUltraMismatch = Boolean(
+      !unlimited &&
+        isUltraTier &&
+        info.reason !== 'coverage' &&
+        hasUsage &&
+        positiveShareMembers >= 2 &&
+        reportingMemberCount === 1 &&
+        consumed >= 20 &&
+        (denom.usd || 0) < minCycleUsd,
+    );
+    const unattributedSuspected = Boolean(
+      !unlimited &&
+        consumed > 0 &&
+        (info.reason === 'no-matching-usage' ||
+          unattributedPct > 0 ||
+          hasActiveCycleGapSnap ||
+          hasSingleReporterUltraMismatch),
+    );
+    poolUnattributedMeta[poolKey] = {
+      consumed,
+      unattributedPct,
+      attributedConsumedPct,
+      unattributedSuspected,
+    };
+  }
+
+  const quotaWindows = Object.values(windows).map((w) => {
+    const pk = poolKeyByWindow[w.info.pool];
+    const uMeta = pk ? poolUnattributedMeta[pk] : null;
+    return {
+      ...w.info,
+      ...(unlimitedPools.has(pk) ? { unlimited: true } : {}),
+      ...(uMeta && uMeta.unattributedPct > 0 ? { unattributedPct: uMeta.unattributedPct } : {}),
+      ...(uMeta?.unattributedSuspected ? { unattributedSuspected: true } : {}),
+    };
+  });
   const active = members.length > 0 && quotaWindows.length > 0;
   const weekly = ['gemini-weekly', '3p-weekly'].map((key) => windows[key]?.info).filter(Boolean);
   const limitedWeekly = weekly.filter((w) => !unlimitedPools.has(poolKeyByWindow[w.pool]));
   const weeklyWaitingForDevices = limitedWeekly.some((w) => w.reason === 'coverage');
   const primary = [...weekly].sort((a, b) => a.remainingPct - b.remainingPct || a.resetAt - b.resetAt)[0];
-  const poolSummary = (info) => info ? { ...info, available: true, consumedPct: roundPct(100 - info.remainingPct),
-    resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null } : { available: false };
+  const poolSummary = (poolKey, info) => {
+    if (!info) return { available: false };
+    const uMeta = poolUnattributedMeta[poolKey] || null;
+    return {
+      ...info,
+      available: true,
+      consumedPct: roundPct(100 - info.remainingPct),
+      attributedConsumedPct: uMeta ? uMeta.attributedConsumedPct : roundPct(100 - info.remainingPct),
+      unattributedPct: uMeta ? uMeta.unattributedPct : 0,
+      unattributedSuspected: Boolean(uMeta?.unattributedSuspected),
+      resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null,
+    };
+  };
   const byMemberId = new Map();
   for (const m of members) {
     const evaluatePool = (poolKey, key) => {
@@ -727,20 +939,32 @@ export function computeSubscriptionQuotaAllocation({
       const w = windows[key];
       if (!w) return { available: false, poolKey, quotaPct, isAutoQuota, unlimited };
       const { info, totals, usage } = w;
-      const consumed = roundPct(100 - info.remainingPct);
+      const uMeta = poolUnattributedMeta[poolKey] || {
+        consumed: roundPct(100 - info.remainingPct),
+        unattributedPct: 0,
+        attributedConsumedPct: roundPct(100 - info.remainingPct),
+        unattributedSuspected: false,
+      };
+      const consumed = uMeta.consumed;
+      const attributedConsumed = unlimited ? consumed : uMeta.attributedConsumedPct;
       const denom = totals || info;
       const basis = denom.usd > 0 ? 'usd' : denom.tokens > 0 ? 'tokens' : 'steps';
       const hasUsage = denom[basis] > 0;
       const unattributedEmpty = consumed > 0 && !hasUsage;
-      const provisional = Boolean(consumed > 0 && info.status === 'pending');
+      const provisional = Boolean(consumed > 0 && (info.status === 'pending' || uMeta.unattributedSuspected));
+      const pendingReason = unlimited
+        ? null
+        : uMeta.unattributedSuspected
+          ? (info.reason === 'no-matching-usage' ? 'no-matching-usage' : 'unattributed')
+          : info.reason || null;
       const memberUsage = usage.get(m.id) || { usd: 0, tokens: 0, steps: 0 };
       const weight = hasUsage ? (memberUsage[basis] || 0) / denom[basis] : 0;
-      const rawMemberPoolPct = unattributedEmpty ? null : consumed * weight;
+      const rawMemberPoolPct = unattributedEmpty ? null : attributedConsumed * weight;
       const memberPoolPct = unattributedEmpty ? null : roundPct(rawMemberPoolPct);
       const rawQuotaUsedPct = unattributedEmpty
         ? null
         : isZeroQuota
-          ? (rawMemberPoolPct > 0 ? Math.max(100.1, 100 + rawMemberPoolPct) : 0)
+          ? (rawMemberPoolPct > 0 || memberUsage.steps > 0 || memberUsage.usd > 0 ? Math.max(100.1, 100 + (rawMemberPoolPct || 0)) : 0)
           : (rawMemberPoolPct / quota) * 100;
       const quotaUsedPct = unattributedEmpty ? null : roundPct(rawQuotaUsedPct);
       const warnThreshold = Number(settings.warnPct) || 80;
@@ -749,7 +973,7 @@ export function computeSubscriptionQuotaAllocation({
         : unattributedEmpty
         ? 'pending'
         : isZeroQuota
-          ? (rawMemberPoolPct > 0 ? 'over' : 'ok')
+          ? (rawMemberPoolPct > 0 || memberUsage.steps > 0 || memberUsage.usd > 0 ? 'over' : 'ok')
           : rawQuotaUsedPct > 100 + 1e-9
             ? 'over'
             : rawQuotaUsedPct >= warnThreshold - 1e-9
@@ -757,7 +981,8 @@ export function computeSubscriptionQuotaAllocation({
               : 'ok';
       const pendingMembers = !unlimited && provisional && Array.isArray(info.uncoveredMembers) ? info.uncoveredMembers : [];
       return { available: true, poolKey, quotaPct, isAutoQuota, unlimited, poolRemainingPct: info.remainingPct, poolConsumedPct: consumed,
-        cycleStartMs: info.cycleStartMs, resetAt: info.resetAt, resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null,
+        attributedConsumedPct: attributedConsumed, unattributedPct: uMeta.unattributedPct, unattributedSuspected: uMeta.unattributedSuspected,
+        pendingReason, cycleStartMs: info.cycleStartMs, resetAt: info.resetAt, resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null,
         memberPoolPct, quotaUsedPct: unlimited ? null : quotaUsedPct, status, provisional: unlimited ? false : provisional, basis,
         memberUsd: roundUsd(memberUsage.usd), memberTokens: memberUsage.tokens, memberSteps: memberUsage.steps,
         pendingMembers };
@@ -811,7 +1036,7 @@ export function computeSubscriptionQuotaAllocation({
       quotaStatus: isPending ? 'pending' : allUnlimited ? 'ok' : limiting.status, provisional: isProvisional, pendingMembers,
       resetAt: limiting?.resetAt ?? null, resetInMs: limiting?.resetInMs ?? null });
   }
-  return { active, quotaWindows, pools: { gemini: poolSummary(windows['gemini-weekly']?.info), thirdParty: poolSummary(windows['3p-weekly']?.info) },
+  return { active, quotaWindows, pools: { gemini: poolSummary('gemini', windows['gemini-weekly']?.info), thirdParty: poolSummary('thirdParty', windows['3p-weekly']?.info) },
     primaryResetAt: primary?.resetAt ?? null, primaryResetInMs: primary?.resetAt ? Math.max(0, primary.resetAt - now) : null,
     maxPoolConsumedPct: primary ? roundPct(100 - primary.remainingPct) : null, byMemberId };
 }

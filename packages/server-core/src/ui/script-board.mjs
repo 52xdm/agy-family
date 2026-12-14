@@ -1400,12 +1400,26 @@ function buildQuotaTipHtml(memberId) {
           : 'Auto-locked' + (scoped ? ' (' + scoped + ' pool)' : '') + (cd ? ' · resets in ' + cd : ''));
     notes.push('<div class="qtip-note is-danger">' + lockSvg + '<span>' + esc(lockLine) + '</span></div>');
   }
-  if (isSubMode && m.quotaProvisional) {
-    const provNames = Array.isArray(su?.pendingMembers) ? su.pendingMembers.filter(Boolean).join(lang === 'zh' ? '、' : ', ') : '';
-    const provTxt = provNames
-      ? (lang === 'zh' ? '待 ' + provNames + ' 同步，当前按已上报用量估算' : 'Awaiting ' + provNames + ' sync; estimated from reported usage')
-      : (lang === 'zh' ? '部分设备待同步，当前按已上报用量估算' : 'Estimated from reported usage while awaiting peer syncs');
-    notes.push('<div class="qtip-note is-warn">' + clockSvg + '<span>' + esc(provTxt) + '</span></div>');
+  if (isSubMode) {
+    const unattrPools = [
+      { label: 'Gemini', obj: gPool },
+      { label: 'Claude', obj: tpPool },
+    ].filter((x) => x.obj && !x.obj.unlimited && (Number(x.obj.unattributedPct) > 0 || x.obj.unattributedSuspected));
+    if (unattrPools.length) {
+      const parts = unattrPools.map((x) => {
+        const up = Number(x.obj.unattributedPct) || 0;
+        return up > 0
+          ? (lang === 'zh' ? x.label + ' 周池含 ' + up + '% 未归因消耗（已从个人分摊中剥离）' : x.label + ' has ' + up + '% unattributed consumption (excluded from member split)')
+          : (lang === 'zh' ? x.label + ' 周池存在未归因缺口（已暂缓自动锁）' : x.label + ' shows an unattributed drop gap (auto-lock held)');
+      });
+      notes.push('<div class="qtip-note is-warn">' + clockSvg + '<span>' + esc(parts.join(lang === 'zh' ? '；' : '; ')) + '</span></div>');
+    } else if (m.quotaProvisional) {
+      const provNames = Array.isArray(su?.pendingMembers) ? su.pendingMembers.filter(Boolean).join(lang === 'zh' ? '、' : ', ') : '';
+      const provTxt = provNames
+        ? (lang === 'zh' ? '待 ' + provNames + ' 同步，当前按已上报用量估算' : 'Awaiting ' + provNames + ' sync; estimated from reported usage')
+        : (lang === 'zh' ? '部分设备待同步，当前按已上报用量估算' : 'Estimated from reported usage while awaiting peer syncs');
+      notes.push('<div class="qtip-note is-warn">' + clockSvg + '<span>' + esc(provTxt) + '</span></div>');
+    }
   }
   if (isSubMode) {
     notes.push('<div class="qtip-note">' + resetSvg + '<span>' + esc(lang === 'zh' ? '主号周额度重置后限额自动归零，历史用量保留' : 'Limits reset automatically with weekly quota; history is kept') + '</span></div>');
@@ -1440,13 +1454,27 @@ function renderBoard(d) {
   const unattributedWindows = allPendingWindows.filter(
     (w) => w.reason === 'no-matching-usage' || (String(w.pool || '').endsWith('weekly') && !(Number(w.tokens) > 0) && !(Number(w.steps) > 0)),
   );
+  const unattrWindowKeys = new Set(unattributedWindows.map((w) => w.pool));
+  const separatedUnattrNotes = (s.quotaWindows || [])
+    .filter((w) => !w.unlimited && String(w.pool || '').endsWith('weekly') && Number(w.unattributedPct) > 0 && !unattrWindowKeys.has(w.pool))
+    .map((w) => {
+      const fam = String(w.pool).startsWith('gemini') ? 'Gemini' : 'Claude';
+      return lang === 'zh'
+        ? fam + ' 周池累计 ' + w.unattributedPct + '% 未归因消耗（已从个人分摊中剥离，暂缓自动锁）'
+        : fam + ' weekly has ' + w.unattributedPct + '% unattributed consumption (excluded from member split; auto-lock held)';
+    });
   const weeklyCoveragePending = allPendingWindows.find(
     (w) => String(w.pool || '').endsWith('weekly') && w.reason === 'coverage',
   ) || null;
+  const bannerParts = [
+    ...unattributedWindows.map((w) => formatPendingWindow(w, lang)),
+    ...separatedUnattrNotes,
+  ];
   const coverageBanner = document.getElementById('coverageBanner');
-  coverageBanner.className = unattributedWindows.length ? 'callout show amber-box' : 'callout';
-  coverageBanner.textContent = unattributedWindows.length ? (lang === 'zh' ? '家庭额度待核对　' : 'Family quota pending reconciliation · ') +
-    unattributedWindows.map((w) => formatPendingWindow(w, lang)).join(' / ') : '';
+  coverageBanner.className = bannerParts.length ? 'callout show amber-box' : 'callout';
+  coverageBanner.textContent = bannerParts.length
+    ? (lang === 'zh' ? '家庭额度待核对　' : 'Family quota pending reconciliation · ') + bannerParts.join(' / ')
+    : '';
 
   const myBanner = document.getElementById('myStatusBanner');
   if (myBanner) {
@@ -1505,11 +1533,20 @@ function renderBoard(d) {
       } else if (meLock?.deferred) {
         const pendShort = formatPendingMembersShort(meLock.pendingMembers, 2);
         bCls = 'callout show amber-box';
-        bHtml = infoIco + '<span class="my-banner-text"><span class="callout-strong">' +
-          esc(lang === 'zh' ? '你的本轮估算用量已超限（暂缓自动锁）' : 'Your estimated usage is over limit (auto-lock held)') + '</span>' +
-          esc(lang === 'zh'
-            ? '，待 ' + (pendShort || '其他成员') + ' 同步核实，建议留意用量。'
-            : ' while awaiting ' + (pendShort || 'peer') + ' sync.') + '</span>';
+        if (meLock.deferReason === 'unattributed') {
+          const uPct = Number(meLock.unattributedPct) || 0;
+          bHtml = infoIco + '<span class="my-banner-text"><span class="callout-strong">' +
+            esc(lang === 'zh' ? '当前模型池存在未归因消耗（已暂缓自动锁）' : 'Unattributed pool usage detected (auto-lock held)') + '</span>' +
+            esc(lang === 'zh'
+              ? (uPct > 0 ? '，已剥离 ' + uPct + '% 未归因消耗，避免误伤已上报成员。' : '，为避免误伤已上报成员已暂缓自动锁定。')
+              : (uPct > 0 ? ' — ' + uPct + '% unattributed consumption excluded from member split.' : ' — auto-lock held to protect reporting members.')) + '</span>';
+        } else {
+          bHtml = infoIco + '<span class="my-banner-text"><span class="callout-strong">' +
+            esc(lang === 'zh' ? '你的本轮估算用量已超限（暂缓自动锁）' : 'Your estimated usage is over limit (auto-lock held)') + '</span>' +
+            esc(lang === 'zh'
+              ? '，待 ' + (pendShort || '其他成员') + ' 同步核实，建议留意用量。'
+              : ' while awaiting ' + (pendShort || 'peer') + ' sync.') + '</span>';
+        }
       } else if (me.quotaStatus === 'over') {
         bCls = 'callout show amber-box';
         bHtml = infoIco + '<span class="my-banner-text"><span class="callout-strong">' +

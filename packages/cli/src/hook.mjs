@@ -7,10 +7,10 @@
 
 import { manualRecoveryGuide } from '../../core/src/version-recovery.mjs';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   buildSyncPayload,
   buildWindowsNodeInvocation,
@@ -75,6 +75,9 @@ const LOCK_ERROR_BACKOFF_MS = 30 * 1000;
 const LOCK_ERROR_BACKOFF_LOCKED_MS = 10 * 1000;
 const LOCK_CHECK_TIMEOUT_UNLOCKED_MS = 1800;
 const LOCK_CHECK_TIMEOUT_LOCKED_MS = 3000;
+const HOOK_UPDATE_WAIT_MS = 9000;
+const UPDATE_LOCK_TTL_MS = 180 * 1000;
+const DEFAULT_CLI_PATH = fileURLToPath(new URL('../bin/agy-family.mjs', import.meta.url));
 const VALID_PERIODS = new Set(['today', '7d', 'cycle', '30d']);
 
 export const FAMILY_SKILL_MD = `---
@@ -92,6 +95,7 @@ When the \`agy-family\` \`PreInvocation\` hook is active in \`~/.gemini/config/h
 - \`/family ls\` — list hosted & joined family groups, URLs, bound accounts & members
 - \`/family open [group]\` — passwordless one-time browser login link
 - \`/family sync\` or \`/family sync --full\` — trigger immediate delta or full sync
+- \`/family update\` — upgrade the \`agy-family\` CLI & refresh hooks/skill in place
 - \`/family audit\` — inspect the exact last uploaded JSON payload
 - \`/family join [--force] agyfam://join?d=...\` / \`/family leave [group|--all]\`
 
@@ -332,6 +336,9 @@ export function parseFamilySlashCommand(rawInput) {
     const flag = rest[1]?.toLowerCase();
     if (flag && flag !== '--full' && flag !== 'full') return null;
     return { kind: 'sync', fullSync: Boolean(flag) };
+  }
+  if ((sub === 'update' || sub === 'upgrade') && rest.length === 1) {
+    return { kind: 'update' };
   }
   if ((sub === 'ls' || sub === 'list' || sub === 'info' || sub === 'groups') && rest.length === 1) {
     return { kind: 'ls' };
@@ -610,7 +617,7 @@ function formatVersionBlockedMessage({ versionInfo, cfg } = {}) {
   const link = boardLinkFromConfig(cfg);
   return (
     `🔒 agy-family 已拦截本次请求：当前客户端版本 ${local} 低于家庭组最低版本门禁 ${target}，用量同步已暂停。` +
-    `请先在终端运行 agy-family update && agy-family sync 升级并恢复同步后继续使用` +
+    `请直接输入 /family update（或在终端运行 agy-family update && agy-family sync）升级并恢复同步后继续使用` +
     `（或切换到自己的非家庭组 Google 账号，切号后自动放行；输入 /family 查看详情${link ? `：${link}` : ''}）。`
   );
 }
@@ -993,6 +1000,182 @@ function formatSingleSyncOutcome({ res, cfg, fullSync, now }) {
   return `✅ 同步完成（${fullSync ? '全量' : '增量'} ${numSafe(res?.acceptedBuckets)} 桶）· ${sanitizePlainInline(m.name || cfg.memberName || '本人', 40)}${acctSuffix} ${quotaDetail}${lockSuffix}${verSuffix}${res?.expiredBucketCount ? '\n\n' + expiredUsageNotice(res.expiredBucketCount, cfg) : ''}${res?.lowerBoundBucketCount ? '\n\n' + recoveryLimitNotice(res.lowerBoundBucketCount) : ''}`;
 }
 
+function isPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isSafeInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export function readActiveUpdateLock(home = homedir(), now = Date.now()) {
+  const lockPath = join(clientConfigDir(home), 'update.lock');
+  const lock = readJsonSafe(lockPath);
+  if (!lock || typeof lock !== 'object') return null;
+  const startedAt = Number(lock.startedAt) || 0;
+  if (!startedAt || now - startedAt >= UPDATE_LOCK_TTL_MS) return null;
+  if (lock.pid && !isPidAlive(lock.pid)) return null;
+  return lock;
+}
+
+function isLocalGitCheckout(cliPath) {
+  if (!cliPath) return false;
+  try {
+    return existsSync(join(dirname(cliPath), '..', '..', '..', '.git'));
+  } catch {
+    return false;
+  }
+}
+
+function readLastUpdateErrorLine(logPath) {
+  try {
+    if (!existsSync(logPath)) return '';
+    const lines = readFileSync(logPath, 'utf8')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !/ExperimentalWarning|trace-warnings/i.test(l));
+    return sanitizePlainInline(lines.at(-1) || '', 180);
+  } catch {
+    return '';
+  }
+}
+
+async function runHookSelfUpdate({
+  home = homedir(),
+  cliPath = DEFAULT_CLI_PATH,
+  executable = process.execPath,
+  spawnFn = spawn,
+  waitMs = HOOK_UPDATE_WAIT_MS,
+  now = Date.now(),
+} = {}) {
+  if (isLocalGitCheckout(cliPath)) {
+    return { status: 'git-checkout', fromVersion: HOOK_CLIENT_VERSION };
+  }
+  if (readActiveUpdateLock(home, now)) {
+    return { status: 'already-running', fromVersion: HOOK_CLIENT_VERSION };
+  }
+  const dir = clientConfigDir(home);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const lockPath = join(dir, 'update.lock');
+  const logPath = join(dir, 'last-update.log');
+  const resultPath = join(dir, 'last-update-result.json');
+  try {
+    rmSync(resultPath, { force: true });
+  } catch {}
+
+  let logFd = null;
+  let child;
+  try {
+    logFd = openSync(logPath, 'w', 0o600);
+    child = spawnFn(executable, [cliPath, 'update', '--from-hook'], {
+      detached: true,
+      windowsHide: true,
+      stdio: ['ignore', logFd, logFd],
+    });
+  } catch (err) {
+    return {
+      status: 'failed',
+      code: 1,
+      fromVersion: HOOK_CLIENT_VERSION,
+      error: sanitizePlainInline(err?.message || err, 180),
+    };
+  } finally {
+    if (logFd !== null) {
+      try {
+        closeSync(logFd);
+      } catch {}
+    }
+  }
+
+  child.unref?.();
+  if (child.pid) {
+    writeJsonAtomic(lockPath, { pid: child.pid, startedAt: now }, 0o600);
+  }
+
+  return await new Promise((resolve) => {
+    let settled = false;
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.removeListener?.('exit', onExit);
+      child.removeListener?.('error', onError);
+      resolve(outcome);
+    };
+    const onExit = (code) => {
+      const res = readJsonSafe(resultPath);
+      if (code === 0) {
+        finish({
+          status: 'done',
+          fromVersion: res?.fromVersion || HOOK_CLIENT_VERSION,
+          toVersion: res?.toVersion || '',
+          alreadyLatest: Boolean(res?.toVersion && res.toVersion === (res?.fromVersion || HOOK_CLIENT_VERSION)),
+        });
+        return;
+      }
+      if (res?.reason === 'git-checkout') {
+        finish({ status: 'git-checkout', fromVersion: res.fromVersion || HOOK_CLIENT_VERSION });
+        return;
+      }
+      if (res?.reason === 'already-running') {
+        finish({ status: 'already-running', fromVersion: res.fromVersion || HOOK_CLIENT_VERSION });
+        return;
+      }
+      finish({
+        status: 'failed',
+        code: code ?? 1,
+        fromVersion: HOOK_CLIENT_VERSION,
+        error: sanitizePlainInline(res?.error || readLastUpdateErrorLine(logPath), 180),
+      });
+    };
+    const onError = (err) => {
+      try {
+        rmSync(lockPath, { force: true });
+      } catch {}
+      finish({
+        status: 'failed',
+        code: 1,
+        fromVersion: HOOK_CLIENT_VERSION,
+        error: sanitizePlainInline(err?.message || err, 180),
+      });
+    };
+    const timer = setTimeout(() => {
+      finish({ status: 'background', fromVersion: HOOK_CLIENT_VERSION });
+    }, Math.max(50, Number(waitMs) || HOOK_UPDATE_WAIT_MS));
+    timer.unref?.();
+    child.once?.('exit', onExit);
+    child.once?.('error', onError);
+  });
+}
+
+function formatHookUpdateResult(res) {
+  const fromVer = res?.fromVersion || HOOK_CLIENT_VERSION;
+  if (res?.status === 'git-checkout') {
+    return `ℹ️ 当前 agy-family 钩子指向本地源码仓库（v${fromVer}），未执行 npm 全局覆盖；请在源码目录执行 git pull 更新。`;
+  }
+  if (res?.status === 'already-running') {
+    return '⏳ agy-family 正在后台升级中（不会重复触发），请稍等 10~20 秒后输入 /family 或运行 agy-family --version 确认版本。';
+  }
+  if (res?.status === 'background') {
+    return '⏳ agy-family 正在后台升级中（网络较慢，已安全转入后台继续完成且不会中断安装），请稍等 15~30 秒后输入 /family 或运行 agy-family --version 确认版本。';
+  }
+  if (res?.status === 'done') {
+    const toVer = res?.toVersion || '';
+    if (toVer && toVer !== fromVer) {
+      return `✅ agy-family 客户端已升级完成（v${fromVer} → v${toVer}，hooks 与 /family 技能已自动刷新），下一轮对话立即生效。`;
+    }
+    if (toVer) {
+      return `✅ agy-family 已是最新版本（v${toVer}），hooks 与 /family 技能已刷新。`;
+    }
+    return '✅ agy-family 客户端升级完成，hooks 与 /family 技能已刷新，下一轮对话立即生效。';
+  }
+  const errLine = res?.error ? `：${res.error}` : '';
+  return `❌ agy-family 升级失败${errLine}\n请在终端手动执行：agy-family update`;
+}
+
 export async function handlePreInvocation(
   payload,
   {
@@ -1000,6 +1183,11 @@ export async function handlePreInvocation(
     fetchFn = globalThis.fetch,
     now = Date.now(),
     syncRunner = null,
+    updateRunner = null,
+    cliPath = DEFAULT_CLI_PATH,
+    executable = process.execPath,
+    spawnFn = spawn,
+    updateWaitMs = HOOK_UPDATE_WAIT_MS,
     openBrowser = openUrlInSystemBrowser,
   } = {},
 ) {
@@ -1214,11 +1402,27 @@ export async function handlePreInvocation(
         '- /family ls — 一览本机管理与加入的所有家庭组（网址、主号、成员与当前账号匹配状态）',
         '- /family open [组名或序号] — 生成一次性免密登录链接打开网页看板（无需密码）',
         '- /family sync 或 /family sync --full — 立即增量/全量同步本机所有已加入家庭组用量',
+        '- /family update — 一键升级本机 agy-family 客户端并自动刷新钩子与技能',
         '- /family audit [组名或序号] — 查看最近一次上报的脱敏 JSON（隐私审计）',
         '- /family join [--force] agyfam://join?d=... — 加入家庭组（不同绑定邮箱自动并存，冲突需 --force）',
         '- /family leave [组名或序号|--all] — 退出指定或全部家庭组并删除本地凭证',
       ].join('\n'),
     );
+  }
+
+  if (cmd.kind === 'update') {
+    const runner =
+      typeof updateRunner === 'function'
+        ? updateRunner
+        : () => runHookSelfUpdate({ home, cliPath, executable, spawnFn, waitMs: updateWaitMs, now });
+    try {
+      const outcome = await runner();
+      return buildZeroTokenResponse(formatHookUpdateResult(outcome));
+    } catch (err) {
+      return buildZeroTokenResponse(
+        `❌ agy-family 升级失败：${sanitizePlainInline(err?.message || err, 180)}\n请在终端手动执行：agy-family update`,
+      );
+    }
   }
 
   if (cmd.kind === 'ls') {

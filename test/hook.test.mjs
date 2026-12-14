@@ -1420,3 +1420,140 @@ test('PreInvocation single-pool lock message reports the locked pool metrics via
   assert.match(msg, /已用个人限额 116\.7%.*占Gemini 池 70% \/ Gemini 份额 60%/, 'must report locked Gemini pool numbers, not deferred Claude 150%/15%/10%');
   assert.doesNotMatch(msg, /150%|Claude 份额 10%/);
 });
+
+test('/family update zero-token hook: detached fast-path, slow background handoff, lock guard, git guard, and unblockable while version-gated', async (t) => {
+  const { EventEmitter } = await import('node:events');
+  const home = mkdtempSync(join(tmpdir(), 'agf-hook-update-'));
+  const fakeNpmPkg = mkdtempSync(join(tmpdir(), 'agf-fake-npm-'));
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(fakeNpmPkg, { recursive: true, force: true });
+  });
+  const fakeCliPath = join(fakeNpmPkg, 'packages', 'cli', 'bin', 'agy-family.mjs');
+  mkdirSync(join(fakeNpmPkg, 'packages', 'cli', 'bin'), { recursive: true });
+  writeFileSync(fakeCliPath, '// stub', 'utf8');
+
+  // 1. Slash command parser
+  assert.deepEqual(parseFamilySlashCommand('/family update'), { kind: 'update' });
+  assert.deepEqual(parseFamilySlashCommand('/family upgrade'), { kind: 'update' });
+  assert.equal(parseFamilySlashCommand('/family update --server'), null, '--server must pass through rather than being silently ignored');
+
+  // 2. Local git checkout guard (when cliPath sits inside a git repo)
+  const gitRoot = mkdtempSync(join(tmpdir(), 'agf-fake-git-'));
+  t.after(() => rmSync(gitRoot, { recursive: true, force: true }));
+  mkdirSync(join(gitRoot, '.git'), { recursive: true });
+  const gitCliPath = join(gitRoot, 'packages', 'cli', 'bin', 'agy-family.mjs');
+  mkdirSync(join(gitRoot, 'packages', 'cli', 'bin'), { recursive: true });
+  writeFileSync(gitCliPath, '// git stub', 'utf8');
+  let spawnCalls = 0;
+  const gitRes = await handlePreInvocation(
+    { invocationNum: 0, lastUserInput: '/family update' },
+    {
+      home,
+      cliPath: gitCliPath,
+      spawnFn: () => {
+        spawnCalls++;
+        throw new Error('should not spawn on git checkout');
+      },
+    },
+  );
+  assert.equal(spawnCalls, 0);
+  assert.equal(gitRes.terminationBehavior, 'terminate');
+  assert.match(gitRes.injectSteps[0].errorMessage.userMessage, /本地源码仓库.*git pull/);
+
+  // 3. Fast-path detached upgrade succeeds within waitMs (and works even while blocked by minClientVersion!)
+  const cfgDir = clientConfigDir(home);
+  mkdirSync(cfgDir, { recursive: true });
+  writeFileSync(
+    join(cfgDir, 'client.json'),
+    JSON.stringify({ url: 'https://upd.example.com', token: 'tok', memberId: 'm1' }),
+  );
+  writeFileSync(
+    join(cfgDir, 'last-result.json'),
+    JSON.stringify({ blockedByMinVersion: true, minClientVersion: '9.9.9', serverVersion: '9.9.9' }),
+  );
+  const spawnArgsSeen = [];
+  const spawnOptsSeen = [];
+  const fastSpawn = (exe, args, opts) => {
+    spawnArgsSeen.push({ exe, args });
+    spawnOptsSeen.push(opts);
+    const child = new EventEmitter();
+    child.pid = process.pid;
+    child.unrefCalled = false;
+    child.unref = () => { child.unrefCalled = true; };
+    setTimeout(() => {
+      writeFileSync(
+        join(cfgDir, 'last-update-result.json'),
+        JSON.stringify({ ok: true, fromVersion: '0.7.8', toVersion: '0.7.9', finishedAt: Date.now() }),
+      );
+      rmSync(join(cfgDir, 'update.lock'), { force: true });
+      child.emit('exit', 0);
+    }, 10);
+    return child;
+  };
+  const fastRes = await handlePreInvocation(
+    { invocationNum: 0, lastUserInput: '/family update' },
+    { home, cliPath: fakeCliPath, spawnFn: fastSpawn, updateWaitMs: 500 },
+  );
+  assert.equal(fastRes.terminationBehavior, 'terminate');
+  assert.equal(spawnArgsSeen.length, 1);
+  assert.deepEqual(spawnArgsSeen[0].args, [fakeCliPath, 'update', '--from-hook']);
+  assert.equal(spawnOptsSeen[0].detached, true);
+  assert.equal(spawnOptsSeen[0].windowsHide, true);
+  assert.match(fastRes.injectSteps[0].errorMessage.userMessage, /已升级完成.*v0\.7\.8 → v0\.7\.9/);
+
+  // 4. Slow network handoff: returns background notice at waitMs WITHOUT killing detached child
+  let killed = false;
+  let slowChild;
+  const slowSpawn = () => {
+    slowChild = new EventEmitter();
+    slowChild.pid = process.pid;
+    slowChild.unref = () => {};
+    slowChild.kill = () => { killed = true; };
+    return slowChild;
+  };
+  const slowRes = await handlePreInvocation(
+    { invocationNum: 0, lastUserInput: '/family update' },
+    { home, cliPath: fakeCliPath, spawnFn: slowSpawn, updateWaitMs: 60 },
+  );
+  assert.equal(killed, false, 'slow update must stay detached and never be killed mid-install');
+  assert.equal(slowRes.terminationBehavior, 'terminate');
+  assert.match(slowRes.injectSteps[0].errorMessage.userMessage, /转入后台继续完成/);
+
+  // 5. Active update.lock blocks a duplicate concurrent spawn
+  let dupSpawned = false;
+  const dupRes = await handlePreInvocation(
+    { invocationNum: 0, lastUserInput: '/family update' },
+    {
+      home,
+      cliPath: fakeCliPath,
+      spawnFn: () => {
+        dupSpawned = true;
+        return new EventEmitter();
+      },
+    },
+  );
+  assert.equal(dupSpawned, false, 'active update.lock must prevent duplicate concurrent npm install');
+  assert.match(dupRes.injectSteps[0].errorMessage.userMessage, /正在后台升级中.*不会重复触发/);
+  rmSync(join(cfgDir, 'update.lock'), { force: true });
+
+  // 6. Failure surfaces last sanitized log line + fallback CLI instruction
+  const failSpawn = () => {
+    const child = new EventEmitter();
+    child.pid = process.pid;
+    child.unref = () => {};
+    setTimeout(() => {
+      writeFileSync(join(cfgDir, 'last-update.log'), 'npm warn old\nnpm ERR! EACCES permission denied\n', 'utf8');
+      rmSync(join(cfgDir, 'update.lock'), { force: true });
+      child.emit('exit', 1);
+    }, 10);
+    return child;
+  };
+  const failRes = await handlePreInvocation(
+    { invocationNum: 0, lastUserInput: '/family update' },
+    { home, cliPath: fakeCliPath, spawnFn: failSpawn, updateWaitMs: 500 },
+  );
+  assert.equal(failRes.terminationBehavior, 'terminate');
+  assert.match(failRes.injectSteps[0].errorMessage.userMessage, /升级失败.*EACCES permission denied/);
+  assert.match(failRes.injectSteps[0].errorMessage.userMessage, /agy-family update/);
+});

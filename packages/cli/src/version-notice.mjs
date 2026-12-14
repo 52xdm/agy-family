@@ -124,9 +124,9 @@ export function checkPreInvocationVersionReminder({
 
   if (info.level === 'blocked') {
     if (!info.target) return manualRecoveryGuide('');
-    return `agy-family 同步已暂停：家庭组管理员要求客户端不低于 v${info.target}（当前 v${info.local}），请运行 agy-family update 升级以恢复同步。`;
+    return `agy-family 同步已暂停：家庭组管理员要求客户端不低于 v${info.target}（当前 v${info.local}），请输入 /family update 或运行 agy-family update 升级以恢复同步。`;
   }
-  return `agy-family 提醒：当前客户端 v${info.local} 落后于家庭组看板 v${info.target}，运行 agy-family update 即可一键升级。`;
+  return `agy-family 提醒：当前客户端 v${info.local} 落后于家庭组看板 v${info.target}，输入 /family update 或运行 agy-family update 即可一键升级。`;
 }
 
 export function formatInlineVersionNotice({
@@ -138,10 +138,10 @@ export function formatInlineVersionNotice({
   const info = assessClientVersion({ localVersion, serverVersion, minClientVersion, blockedByMinVersion });
   if (info.level === 'blocked' && !info.target) return manualRecoveryGuide('');
   if (info.level === 'blocked' && info.target) {
-    return `⛔ 同步已暂停：管理员要求客户端 >= v${info.target}（当前 v${info.local}），请运行 agy-family update 升级。`;
+    return `⛔ 同步已暂停：管理员要求客户端 >= v${info.target}（当前 v${info.local}），请输入 /family update 或运行 agy-family update 升级。`;
   }
   if (info.level === 'outdated' && info.target) {
-    return `⬆️ 客户端可升级：v${info.local} → 看板 v${info.target}（终端运行 agy-family update）`;
+    return `⬆️ 客户端可升级：v${info.local} → 看板 v${info.target}（输入 /family update 或终端运行 agy-family update）`;
   }
   return '';
 }

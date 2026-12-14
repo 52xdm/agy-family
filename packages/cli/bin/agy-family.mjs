@@ -78,6 +78,7 @@ import {
   handleStop,
   inspectAntigravityIntegration,
   installAntigravityIntegration,
+  readActiveUpdateLock,
   uninstallAntigravityIntegration,
 } from '../src/hook.mjs';
 import {
@@ -606,7 +607,7 @@ async function runHookCommand(eventArg) {
     }
 
     if (eventArg === 'pre-invocation') {
-      const response = await handlePreInvocation(payload, { home: homedir() });
+      const response = await handlePreInvocation(payload, { home: homedir(), cliPath: THIS_CLI_PATH });
       process.stdout.write(JSON.stringify(response || {}));
       return;
     }
@@ -883,7 +884,7 @@ async function main() {
   }
   // The OS may have stopped the detached worker (for example during reboot).
   // The first hook or CLI invocation can resume its saved work, even without a new Stop.
-  if (!(cmd === 'sync' && args.includes('--dry-run')) && !['join', 'leave', 'uninstall', 'hook'].includes(cmd) && !(cmd === 'hook-run' && args[1] === 'stop')) {
+  if (!(cmd === 'sync' && args.includes('--dry-run')) && !['join', 'leave', 'uninstall', 'hook', 'update', 'upgrade'].includes(cmd) && !(cmd === 'hook-run' && args[1] === 'stop')) {
     try {
       if (inspectAntigravityIntegration().hookEnabled) {
         const { memberships } = readClientMemberships();
@@ -1721,39 +1722,110 @@ async function main() {
 
   if (cmd === 'update' || cmd === 'upgrade') {
     const alsoDeploy = args.includes('--server') || args.includes('--deploy');
+    const fromHook = args.includes('--from-hook');
     const isWin = process.platform === 'win32';
-    console.log(`Updating agy-family (current v${CLI_VERSION}) via npm...`);
-    const npmCli = resolveNpmCliScript();
-    const installRes = npmCli
-      ? spawnSync(process.execPath, [npmCli, 'install', '-g', 'agy-family@latest'], { stdio: 'inherit' })
-      : spawnSync(isWin ? 'npm.cmd' : 'npm', ['install', '-g', 'agy-family@latest'], {
-          stdio: 'inherit',
-          shell: isWin,
-        });
-    if (installRes.status !== 0) {
-      console.error('✗ Failed to upgrade agy-family via npm. Try running manually:\n  npm i -g agy-family@latest && agy-family hook on');
-      process.exit(installRes.status || 1);
+    const home = homedir();
+    const cfgDir = configBaseDir(home);
+    const lockPath = join(cfgDir, 'update.lock');
+    const resultPath = join(cfgDir, 'last-update-result.json');
+
+    const writeUpdateResult = (payload) => {
+      if (!fromHook) return;
+      try {
+        writeJsonAtomic(resultPath, { fromVersion: CLI_VERSION, finishedAt: Date.now(), ...payload }, 0o600);
+      } catch {}
+    };
+
+    if (fromHook && existsSync(join(dirname(THIS_CLI_PATH), '..', '..', '..', '.git'))) {
+      writeUpdateResult({ ok: false, reason: 'git-checkout' });
+      console.error('Local git checkout detected; skipping npm global update.');
+      process.exit(2);
     }
-    console.log('\nRefreshing Antigravity hooks & /family skill...');
-    const hookRes = spawnSync(process.execPath, [THIS_CLI_PATH, 'hook', 'on'], {
-      stdio: 'inherit',
-    });
-    if (hookRes.status !== 0) {
-      installAntigravityIntegration({ executable: process.execPath, cliPath: THIS_CLI_PATH });
+
+    const activeLock = readActiveUpdateLock(home);
+    if (activeLock && activeLock.pid && activeLock.pid !== process.pid) {
+      writeUpdateResult({ ok: false, reason: 'already-running' });
+      console.log('Another agy-family update is already in progress.');
+      process.exit(fromHook ? 3 : 0);
     }
-    const hosted = resolveHostEntry('');
-    if (alsoDeploy) {
-      if (!hosted) {
-        console.log('\nℹ No hosted Cloudflare board found locally (skipping --server deploy).');
-      } else {
-        console.log('\nUpgrading hosted Cloudflare Workers board...');
-        const depRes = spawnSync(process.execPath, [THIS_CLI_PATH, 'deploy'], { stdio: 'inherit' });
-        if (depRes.status !== 0) process.exit(depRes.status || 1);
+
+    writeJsonAtomic(lockPath, { pid: process.pid, startedAt: Date.now() }, 0o600);
+    try {
+      console.log(`Updating agy-family (current v${CLI_VERSION}) via npm...`);
+      const npmCli = resolveNpmCliScript();
+      const installRes = npmCli
+        ? spawnSync(process.execPath, [npmCli, 'install', '-g', 'agy-family@latest'], {
+            stdio: 'inherit',
+            windowsHide: true,
+          })
+        : spawnSync(isWin ? 'npm.cmd' : 'npm', ['install', '-g', 'agy-family@latest'], {
+            stdio: 'inherit',
+            shell: isWin,
+            windowsHide: true,
+          });
+      if (installRes.status !== 0) {
+        writeUpdateResult({ ok: false, error: `npm exited with code ${installRes.status ?? 1}` });
+        console.error('✗ Failed to upgrade agy-family via npm. Try running manually:\n  npm i -g agy-family@latest && agy-family hook on');
+        process.exit(installRes.status || 1);
       }
-    } else if (hosted) {
-      console.log('\nℹ Tip: To also upgrade your hosted cloud board, run "agy-family deploy" (or "agy-family update --server").');
+      console.log('\nRefreshing Antigravity hooks & /family skill...');
+      const hookRes = spawnSync(process.execPath, [THIS_CLI_PATH, 'hook', 'on'], {
+        stdio: 'inherit',
+        windowsHide: true,
+      });
+      if (hookRes.status !== 0) {
+        installAntigravityIntegration({ executable: process.execPath, cliPath: THIS_CLI_PATH });
+      }
+
+      let toVersion = CLI_VERSION;
+      try {
+        const verRes = spawnSync(process.execPath, [THIS_CLI_PATH, '--version'], {
+          encoding: 'utf8',
+          windowsHide: true,
+        });
+        const detected = String(verRes.stdout || '').trim().replace(/^v/i, '');
+        if (/^\d+\.\d+\.\d+$/.test(detected)) toVersion = detected;
+      } catch {}
+
+      if (toVersion !== CLI_VERSION) {
+        // Clear stale legacy version-block markers across joined memberships so upgraded clients recover immediately.
+        try {
+          const { memberships } = readClientMemberships(home);
+          for (const m of memberships) {
+            const mLastPath = join(resolveMembershipStateDir(home, m), 'last-result.json');
+            const prev = readJsonSafe(mLastPath);
+            if (prev && prev.blockedByMinVersion) {
+              writeJsonAtomic(mLastPath, { ...prev, blockedByMinVersion: false }, 0o600);
+            }
+          }
+        } catch {}
+      }
+
+      writeUpdateResult({ ok: true, toVersion });
+      const hosted = resolveHostEntry('');
+      if (alsoDeploy) {
+        if (!hosted) {
+          console.log('\nℹ No hosted Cloudflare board found locally (skipping --server deploy).');
+        } else {
+          console.log('\nUpgrading hosted Cloudflare Workers board...');
+          const depRes = spawnSync(process.execPath, [THIS_CLI_PATH, 'deploy'], {
+            stdio: 'inherit',
+            windowsHide: true,
+          });
+          if (depRes.status !== 0) process.exit(depRes.status || 1);
+        }
+      } else if (hosted && !fromHook) {
+        console.log('\nℹ Tip: To also upgrade your hosted cloud board, run "agy-family deploy" (or "agy-family update --server").');
+      }
+      console.log('✓ agy-family CLI & hooks are up to date.');
+    } finally {
+      try {
+        const curLock = readJsonSafe(lockPath);
+        if (!curLock || curLock.pid === process.pid) {
+          rmSync(lockPath, { force: true });
+        }
+      } catch {}
     }
-    console.log('✓ agy-family CLI & hooks are up to date.');
     return;
   }
 

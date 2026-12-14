@@ -263,7 +263,7 @@ export async function reportQuotaChange({ db, board, prevMasterQuota, settings, 
       kind: 'quota.unattributed', title: `[${settings.boardTitle}] 家庭额度待核对`, message: summary, settings,
       payload: { pool: w.pool, previousPct: w.previousPct, remainingPct: w.remainingPct, dropPct: w.dropPct }, now, fetchFn });
   }
-  await maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, nextMasterQuota: board.masterSubscriptionQuota, settings, now, fetchFn, skipPools: alertedPools });
+  const extraFlagged = await maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, nextMasterQuota: board.masterSubscriptionQuota, settings, now, fetchFn, skipPools: alertedPools });
   await maybeRecordSoloQuotaSamples({
     db,
     nextMasterQuota: board.masterSubscriptionQuota,
@@ -271,6 +271,11 @@ export async function reportQuotaChange({ db, board, prevMasterQuota, settings, 
     now,
     fetchFn,
   });
+  const flaggedPools = new Set(alertedPools);
+  if (extraFlagged) {
+    for (const pk of extraFlagged) flaggedPools.add(pk);
+  }
+  return flaggedPools;
 }
 
 function fmtCompactTokens(n) {
@@ -612,12 +617,13 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
     };
   };
 
-  const recordDropSnapshot = async ({ id = null, poolKey, mode, dropPct, remainingPct, reportedUsd, memberStates }) => {
+  const recordDropSnapshot = async ({ id = null, poolKey, mode, dropPct, remainingPct, reportedUsd, memberStates, detectedAt = now }) => {
     try {
+      const snapAt = Number(detectedAt) > 0 ? Number(detectedAt) : now;
       const dedupMs = mode === 'cycle' ? 6 * 3_600_000 : 30 * 60_000;
       const recentSnap = await db.get(
         'SELECT id FROM quota_drop_snapshots WHERE pool = ? AND mode = ? AND detected_at >= ? LIMIT 1',
-        [poolKey, mode, now - dedupMs],
+        [poolKey, mode, Math.min(now, snapAt) - dedupMs],
       );
       if (recentSnap) return;
       await db.run(
@@ -630,7 +636,7 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
           Math.round(Number(remainingPct || 0) * 10) / 10,
           roundUsd(reportedUsd || 0),
           JSON.stringify(memberStates || []),
-          now,
+          snapAt,
         ],
       );
       // Opportunistically prune snapshots older than 90 days to keep D1 footprint tiny.
@@ -640,6 +646,7 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
     }
   };
 
+  const flaggedPools = new Set();
   for (const p of pools) {
     if (skipPools && skipPools.has(p.key)) continue;
     const nextPctRaw = p.next?.weeklyPct;
@@ -648,15 +655,18 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
     const nextResetAt = p.next?.weeklyResetAt ? Number(p.next.weeklyResetAt) : null;
     const prevPctRaw = p.prev?.weeklyPct;
     const prevResetAt = p.prev?.weeklyResetAt ? Number(p.prev.weeklyResetAt) : null;
+    const poolWinKey = p.key === 'gemini' ? 'gemini-weekly' : '3p-weekly';
+    const prevPoolObs = Number(prevMasterQuota?.windowObservedAt?.[poolWinKey] || prevObs);
+    const nextPoolObs = Number(nextMasterQuota?.windowObservedAt?.[poolWinKey] || nextObs);
 
     let alertedPoolThisCall = false;
 
     // Check A: Acute pool-specific drop between consecutive snapshots (>= 8% drop with zero pool usage,
-    // or >= 15% drop with severe under-reporting even if another member synced a tiny amount).
+    // or >= 10% Ultra / >= 15% drop with severe under-reporting even if another member synced a tiny amount).
     if (
       prevMasterQuota?.configured &&
-      prevObs &&
-      nextObs > prevObs &&
+      prevPoolObs &&
+      nextPoolObs > prevPoolObs &&
       prevPctRaw !== null &&
       prevPctRaw !== undefined
     ) {
@@ -667,7 +677,7 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
         (prevPct >= 99.5 && !prevResetAt && nextResetAt && nextResetAt > now);
 
       if (dropPct >= 8 && sameCycle) {
-        const windowStart = Math.min(prevObs, prevUpd || prevObs);
+        const windowStart = Math.min(prevPoolObs, prevUpd || prevPoolObs);
         const recentRows =
           (await db.all(
             'SELECT member_id, model, input_tokens, output_tokens, cache_read_tokens, est_usd FROM usage_buckets WHERE updated_at > ? AND updated_at != ? AND bucket_hour_ms >= ?',
@@ -687,6 +697,7 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
 
         if (poolWindowUsd < minExplainUsd) {
           alertedPoolThisCall = true;
+          flaggedPools.add(p.key);
           const resetKey = nextResetAt || prevResetAt || Math.floor(now / DAY_MS);
           const attr = await recordSuspectAttribution({
             poolKey: p.key,
@@ -697,13 +708,14 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
             dropDesc: `从 ${prevPct}% 骤降至 ${nextPct}%（-${dropPct}%）`,
           });
           await recordDropSnapshot({
-            id: `acute:${p.key}:${windowStart}:${nextObs}`,
+            id: `acute:${p.key}:${windowStart}:${nextPoolObs}`,
             poolKey: p.key,
             mode: 'acute',
             dropPct,
             remainingPct: nextPct,
             reportedUsd: poolWindowUsd,
             memberStates: attr.memberStates,
+            detectedAt: nextPoolObs,
           });
           const poolDeviceId = `pool:${p.key}`;
           const recentEv = await db.get(
@@ -777,6 +789,7 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
         const minCycleUsd = resolveMinUnattributedCycleUsd(nextMasterQuota?.planTier, p.key, consumedPct);
 
         if (cyclePoolUsd < minCycleUsd) {
+          flaggedPools.add(p.key);
           const poolDeviceId = `pool:${p.key}:cycle`;
           const recentEv = await db.get(
             `SELECT id FROM integrity_events WHERE member_id = '__family__' AND device_id = ? AND kind = 'quota.unattributed' AND detected_at >= ? LIMIT 1`,
@@ -829,6 +842,7 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
       }
     }
   }
+  return flaggedPools;
 }
 
 export async function maybeAlertQuotaOutliers({ db, outliers, triggeringMember, settings, now, fetchFn }) {

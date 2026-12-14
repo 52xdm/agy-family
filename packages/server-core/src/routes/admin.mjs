@@ -50,7 +50,7 @@ import {
   sanitizeLockReason,
   syncServerPricingCache,
 } from '../stats.mjs';
-import { deviceCoverageSql, recordPoolChanges } from '../usage-coverage.mjs';
+import { deviceCoverageSql, recordCoveredWatermarks, recordPoolChanges } from '../usage-coverage.mjs';
 import { dispatchWebhook, sendDedupedAlert, validateWebhookUrl } from '../webhooks.mjs';
 
 function roundQuota1(n) {
@@ -925,9 +925,13 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     await recordPoolChanges(db, prevMasterQuota, masterSubscriptionQuota);
     await maybeAlertLowMasterQuota({ db, masterQuota: masterSubscriptionQuota, settings, now, fetchFn });
     if (masterSubscriptionQuota?.configured) {
-      const todayBoard = await buildBoardPayload(db, { period: 'today', envDefaults, now });
-      await reportQuotaChange({ db, board: todayBoard, prevMasterQuota, settings, now, fetchFn });
+      let todayBoard = await buildBoardPayload(db, { period: 'today', envDefaults, now });
+      const flaggedPools = await reportQuotaChange({ db, board: todayBoard, prevMasterQuota, settings, now, fetchFn });
+      if (flaggedPools && flaggedPools.size > 0) {
+        todayBoard = await buildBoardPayload(db, { period: 'today', envDefaults, now });
+      }
       if (todayBoard.summary.quotaMode === 'subscription') {
+        await recordCoveredWatermarks(db, todayBoard, { skipPools: flaggedPools });
         const dayWin = getPeriodWindow('today', { now, timezoneOffsetMin: settings.timezoneOffsetMin });
         const weekWin = getPeriodWindow('7d', { now, timezoneOffsetMin: settings.timezoneOffsetMin });
         await maybeAlertMemberQuotaThresholds({

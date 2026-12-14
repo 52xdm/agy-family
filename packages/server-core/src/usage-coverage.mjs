@@ -22,6 +22,7 @@ export async function recordPoolChanges(db, before, after) {
   if (!after?.configured) return;
   const saved = await db.all('SELECT * FROM quota_pool_changes');
   const updates = [];
+  const legacyUpdates = [];
   for (const [pool, family, period, hours] of windows) {
     const prev = before?.[family];
     const next = after[family];
@@ -38,17 +39,111 @@ export async function recordPoolChanges(db, before, after) {
     const comparable = measuredBefore && prevPct != null && prevPct > pct && prevAt < at && after.source !== 'manual' && before?.source !== 'manual' &&
       ((prevReset && reset && sameReset(prevReset, reset)) || (prevPct === 100 && !prevReset && reset) ||
        (!prevReset && !reset && at - prevAt < hours * HOUR));
+    const maxNoResetSpanMs = hours * HOUR;
+    const sameCycleExpr = `(((excluded.reset_at IS NULL AND quota_pool_changes.reset_at IS NULL
+                  AND excluded.observed_at - quota_pool_changes.observed_at < ?)
+                  OR (excluded.reset_at IS NOT NULL AND quota_pool_changes.reset_at IS NOT NULL
+                    AND abs(excluded.reset_at - quota_pool_changes.reset_at) <= ?)
+                  OR (quota_pool_changes.remaining_pct >= 99.5 AND quota_pool_changes.reset_at IS NULL
+                    AND excluded.reset_at IS NOT NULL))
+                  AND excluded.remaining_pct <= quota_pool_changes.remaining_pct + 0.5)`;
     updates.push({
       sql: `INSERT INTO quota_pool_changes (pool, remaining_pct, reset_at, observed_at, previous_pct, previous_at)
-            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(pool) DO UPDATE SET remaining_pct=excluded.remaining_pct,
-            reset_at=excluded.reset_at, observed_at=excluded.observed_at, previous_pct=excluded.previous_pct, previous_at=excluded.previous_at
+            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(pool) DO UPDATE SET
+              remaining_pct=excluded.remaining_pct,
+              reset_at=excluded.reset_at,
+              observed_at=excluded.observed_at,
+              previous_pct=excluded.previous_pct,
+              previous_at=excluded.previous_at,
+              covered_pct=CASE WHEN ${sameCycleExpr} THEN quota_pool_changes.covered_pct ELSE NULL END,
+              covered_at=CASE WHEN ${sameCycleExpr} THEN quota_pool_changes.covered_at ELSE NULL END,
+              covered_usd=CASE WHEN ${sameCycleExpr} THEN quota_pool_changes.covered_usd ELSE NULL END
+            WHERE excluded.observed_at >= quota_pool_changes.observed_at AND (excluded.remaining_pct != quota_pool_changes.remaining_pct
+              OR abs(coalesce(excluded.reset_at, 0) - coalesce(quota_pool_changes.reset_at, 0)) > ?)`,
+      params: [
+        pool, pct, reset, at, comparable ? prevPct : null, comparable ? prevAt : null,
+        maxNoResetSpanMs, RESET_TOLERANCE,
+        maxNoResetSpanMs, RESET_TOLERANCE,
+        maxNoResetSpanMs, RESET_TOLERANCE,
+        RESET_TOLERANCE,
+      ],
+    });
+    legacyUpdates.push({
+      sql: `INSERT INTO quota_pool_changes (pool, remaining_pct, reset_at, observed_at, previous_pct, previous_at)
+            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(pool) DO UPDATE SET
+              remaining_pct=excluded.remaining_pct,
+              reset_at=excluded.reset_at,
+              observed_at=excluded.observed_at,
+              previous_pct=excluded.previous_pct,
+              previous_at=excluded.previous_at
             WHERE excluded.observed_at >= quota_pool_changes.observed_at AND (excluded.remaining_pct != quota_pool_changes.remaining_pct
               OR abs(coalesce(excluded.reset_at, 0) - coalesce(quota_pool_changes.reset_at, 0)) > ?)`,
       params: [pool, pct, reset, at, comparable ? prevPct : null, comparable ? prevAt : null, RESET_TOLERANCE],
     });
   }
-  if (updates.length && db.batch) await db.batch(updates);
-  else for (const { sql, params } of updates) await db.run(sql, params);
+  const runStmts = async (stmts) => {
+    if (stmts.length && db.batch) await db.batch(stmts);
+    else for (const { sql, params } of stmts) await db.run(sql, params);
+  };
+  try {
+    await runStmts(updates);
+  } catch (err) {
+    if (/no such column/i.test(String(err?.message || err || ''))) {
+      await runStmts(legacyUpdates);
+    } else {
+      throw err;
+    }
+  }
+}
+
+/**
+ * Persist the latest confirmed full-coverage (`status === 'ready'`) weekly pool watermark
+ * (`covered_pct`, `covered_at`, `covered_usd`) so subsequent drops while teammates are offline
+ * can isolate unverified increments without inflating synced members (#30).
+ */
+export async function recordCoveredWatermarks(db, board, { skipPools = null } = {}) {
+  const list = Array.isArray(board?.summary?.quotaWindows) ? board.summary.quotaWindows : [];
+  const updates = [];
+  for (const w of list) {
+    if (!w || !String(w.pool || '').endsWith('weekly')) continue;
+    const poolKey = w.pool.startsWith('gemini') ? 'gemini' : 'thirdParty';
+    if (skipPools && skipPools.has(poolKey)) continue;
+    if (w.status !== 'ready' || w.reason !== null || w.unlimited || w.unattributedSuspected) continue;
+    const pct = Number(w.remainingPct);
+    const obsAt = Number(w.observedAt);
+    const usd = Math.max(0, Math.round((Number(w.usd) || 0) * 10_000) / 10_000);
+    if (!Number.isFinite(pct) || !Number.isFinite(obsAt) || obsAt <= 0) continue;
+    const resetAt = w.resetAt ? Number(w.resetAt) : null;
+    // Never overwrite `covered_usd` for an already-recorded `covered_at` (prevents post-observation
+    // same-hour spend from inflating `covered_usd` before the next quota drop arrives).
+    if (w.coveredAt != null && obsAt <= w.coveredAt && (w.coveredPct == null || pct >= w.coveredPct - 0.5)) {
+      continue;
+    }
+    updates.push({
+      sql: `INSERT INTO quota_pool_changes (pool, remaining_pct, reset_at, observed_at, covered_pct, covered_at, covered_usd)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(pool) DO UPDATE SET
+              covered_pct = excluded.covered_pct,
+              covered_at = excluded.covered_at,
+              covered_usd = excluded.covered_usd
+            WHERE ((quota_pool_changes.reset_at IS NULL AND excluded.reset_at IS NULL)
+              OR (quota_pool_changes.reset_at IS NOT NULL AND excluded.reset_at IS NOT NULL
+                AND abs(quota_pool_changes.reset_at - excluded.reset_at) <= ?))
+              AND excluded.covered_pct >= quota_pool_changes.remaining_pct - 0.5
+              AND (quota_pool_changes.covered_at IS NULL
+                OR excluded.covered_at > quota_pool_changes.covered_at
+                OR (excluded.covered_at = quota_pool_changes.covered_at
+                  AND excluded.covered_pct < quota_pool_changes.covered_pct - 0.5))`,
+      params: [w.pool, pct, resetAt, obsAt, pct, obsAt, usd, RESET_TOLERANCE],
+    });
+  }
+  if (!updates.length) return;
+  try {
+    if (db.batch) await db.batch(updates);
+    else for (const { sql, params } of updates) await db.run(sql, params);
+  } catch {
+    // Ignore on pre-0018 databases before covered_* columns are added.
+  }
 }
 
 export const deviceCoverageSql = `SELECT d.*, c.through_at FROM member_devices d LEFT JOIN device_sync_coverage c
@@ -72,11 +167,21 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     const pct = fam?.[period + 'Pct'];
     if (pct == null) continue;
     const resetAt = fam[period + 'ResetAt'] || null;
-    const change = changes.find((r) => r.pool === pool && r.remaining_pct === pct && sameReset(r.reset_at, resetAt));
+    const poolRow = changes.find((r) => r.pool === pool && sameReset(r.reset_at, resetAt)) || null;
+    const change = poolRow && poolRow.remaining_pct === pct ? poolRow : null;
     const observedAt = change?.observed_at || quota.windowObservedAt?.[pool] || quota.observedAt;
     const previousPct = change?.previous_pct ?? null;
     const prevAt = Number(change?.previous_at) || 0;
     const cycleStartMs = Math.floor(((resetAt || observedAt) - hours * HOUR) / HOUR) * HOUR;
+    const rawCoveredAt = poolRow?.covered_at != null && Number.isFinite(Number(poolRow.covered_at)) ? Number(poolRow.covered_at) : null;
+    // Allow a preserved 100% pre-start watermark (`covered_pct >= 99.5`) when a rolling 7-day
+    // reset timer begins >= 1h after the pool sat idle at 100% (`resetAt != null` already matches this cycle).
+    const validWatermark =
+      rawCoveredAt != null &&
+      (rawCoveredAt >= cycleStartMs || (resetAt != null && Number(poolRow?.covered_pct) >= 99.5));
+    const coveredPct = validWatermark && poolRow?.covered_pct != null && Number.isFinite(Number(poolRow.covered_pct)) ? Number(poolRow.covered_pct) : null;
+    const coveredAt = validWatermark ? rawCoveredAt : null;
+    const coveredUsd = validWatermark && poolRow?.covered_usd != null && Number.isFinite(Number(poolRow.covered_usd)) ? Number(poolRow.covered_usd) : null;
     const evidenceStart = prevAt > 0 ? Math.floor(prevAt / HOUR) * HOUR : cycleStartMs;
     // Shares are per pool family (`gemini` / `thirdParty`), so a member disabled in one pool still counts in the other.
     const poolQuotas = quotasByPool?.[family] || quotasMap;
@@ -146,6 +251,7 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     const reason = pct >= 100 ? null : coveredMembers < coverageDenom ? 'coverage' : !matchingActivity ? 'no-matching-usage' : null;
     out[pool] = { info: { pool, remainingPct: pct, previousPct, previousAt: prevAt || null, dropPct: previousPct == null ? null : Math.round((previousPct - pct) * 10) / 10,
       observedAt, resetAt, cycleStartMs, evidenceStart, coveredMembers, memberCount: coverageDenom,
+      coveredPct, coveredAt, coveredUsd,
       uncoveredMemberIds: reason === 'coverage' ? uncoveredMemberIds : [],
       uncoveredMembers: reason === 'coverage' ? uncoveredMembers : [],
       usd: Math.round(usd * 10_000) / 10_000, tokens, steps,

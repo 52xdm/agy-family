@@ -6976,3 +6976,417 @@ test('Issue #29: unattributed subscription drops separate unattributedPct, prote
   });
   assert.equal(u1Lock.locked, true, '0%-share member who directly consumed disallowed Claude pool still locks despite unattributed drops');
 });
+
+test('Issue #30: pendingCoveragePct isolates unverified offline drops, partial acute gaps separate cleanly, heavy active users still lock, and Gemini 4 Carbon pricing matches models.dev', async (t) => {
+  const { lookupRates } = await import('../packages/core/src/pricing.mjs');
+
+  // 1. Built-in fallback pricing matches models.dev (Carbon/Argon $4/$20/$0.2 > Neon $3/$15/$0.15)
+  const carbonRate = lookupRates('Gemini 4 Carbon', { useLocalSources: false });
+  const argonRate = lookupRates('Gemini 4 Argon', { useLocalSources: false });
+  const neonRate = lookupRates('Gemini 4 Neon', { useLocalSources: false });
+  assert.deepEqual([carbonRate.input, carbonRate.output, carbonRate.cacheRead], [4, 20, 0.2]);
+  assert.deepEqual([argonRate.input, argonRate.output, argonRate.cacheRead], [4, 20, 0.2]);
+  assert.ok(carbonRate.input > neonRate.input && carbonRate.output > neonRate.output);
+
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  let now = Date.UTC(2026, 11, 14, 12, 0, 0);
+  const resetWk = now + 5 * 86_400_000;
+  const resetWkIso = new Date(resetWk).toISOString();
+  const app = createApp({
+    db,
+    adminKey: 'issue30-key',
+    publicBaseUrl: 'https://issue30.example.test',
+    nowFn: () => now,
+  });
+  const req = (path, { method = 'GET', body, token } = {}) =>
+    app(
+      new Request(`https://issue30.example.test${path}`, {
+        method,
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : { 'X-Admin-Key': 'issue30-key' }),
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+    );
+
+  await req('/api/admin/settings', { method: 'PATCH', body: { overQuotaAction: 'auto-lock', autoLockRequireFullSync: false } });
+  const mA = await (await req('/api/admin/members', { method: 'POST', body: { name: 'MemberA', role: 'manager', quotaPct: 25 } })).json();
+  const mB = await (await req('/api/admin/members', { method: 'POST', body: { name: 'MemberB', quotaPct: 25 } })).json();
+  const mC = await (await req('/api/admin/members', { method: 'POST', body: { name: 'MemberC', quotaPct: 25 } })).json();
+  const mD = await (await req('/api/admin/members', { method: 'POST', body: { name: 'MemberD', quotaPct: 25 } })).json();
+
+  const syncMember = async (m, deviceId, buckets, subscriptionQuota = null) =>
+    (
+      await req('/api/sync', {
+        method: 'POST',
+        token: m.token,
+        body: {
+          deviceId,
+          syncedAt: now,
+          usageThroughAt: now,
+          lookbackDays: 31,
+          odometer: { dbFiles: 2, allTimeSteps: 200, allTimeTokens: 100_000_000 },
+          buckets,
+          ...(subscriptionQuota ? { subscriptionQuota } : {}),
+        },
+      })
+    ).json();
+
+  // 2. T0: All 4 members synced (`ready`) on Ultra Gemini weekly at 24% remaining (76% consumed).
+  //    Using Gemini 4 Carbon ($4/1M input): A=$190 (23.1% -> 17.6% ok), B=$210, C=$220, D=$202.60 -> total $822.60 ($10.82/1%).
+  const h0 = Math.floor(now / 3_600_000) * 3_600_000;
+  await syncMember(mB, 'dev_b', [
+    { hourMs: h0, source: 'cli', model: 'Gemini 4 Carbon', inputTokens: 52_500_000, outputTokens: 0, cacheReadTokens: 0, steps: 220 },
+    { hourMs: h0, source: 'cli', model: 'Claude Opus 4.6', inputTokens: 16_000_000, outputTokens: 0, cacheReadTokens: 0, steps: 80 },
+  ]);
+  await syncMember(mC, 'dev_c', [
+    { hourMs: h0, source: 'cli', model: 'Gemini 4 Carbon', inputTokens: 55_000_000, outputTokens: 0, cacheReadTokens: 0, steps: 230 },
+  ]);
+  await syncMember(mD, 'dev_d', [
+    { hourMs: h0, source: 'cli', model: 'Gemini 4 Carbon', inputTokens: 50_650_000, outputTokens: 0, cacheReadTokens: 0, steps: 210 },
+  ]);
+  await syncMember(mA, 'dev_a', [
+    { hourMs: h0, source: 'cli', model: 'Gemini 4 Carbon', inputTokens: 47_500_000, outputTokens: 0, cacheReadTokens: 0, steps: 200 },
+    { hourMs: h0, source: 'cli', model: 'Claude Opus 4.6', inputTokens: 16_000_000, outputTokens: 0, cacheReadTokens: 0, steps: 80 },
+  ], {
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    buckets: {
+      'gemini-weekly': { remainingFraction: 0.24, resetTime: resetWkIso },
+      '3p-weekly': { remainingFraction: 0.80, resetTime: resetWkIso },
+    },
+  });
+  // Confirm T0 watermark was persisted for both weekly pools
+  const wmT0 = await db.get("SELECT covered_pct, covered_at, covered_usd FROM quota_pool_changes WHERE pool = 'gemini-weekly'");
+  assert.equal(wmT0.covered_pct, 24);
+  assert.equal(wmT0.covered_at, now);
+  assert.equal(Math.round(wmT0.covered_usd * 10) / 10, 822.6);
+  const boardT0 = await (await req('/api/board?period=7d')).json();
+  const aT0 = boardT0.members.find((m) => m.id === mA.member.id);
+  assert.equal(aT0.subscriptionUsage.gemini.memberPoolPct, 17.6);
+  assert.equal(aT0.subscriptionUsage.gemini.status, 'ok');
+  assert.equal(aT0.subscriptionUsage.gemini.pendingCoveragePct, 0);
+
+  // 3. T1 (+2h): A adds $1.37, B adds $11.63 (total +$13), C & D are offline (`coverage` lag),
+  //    and Gemini weekly drops 24% -> 11% (-13%, 89% consumed).
+  now += 2 * 3_600_000;
+  const h1 = Math.floor(now / 3_600_000) * 3_600_000;
+  await syncMember(mB, 'dev_b', [
+    { hourMs: h1, source: 'cli', model: 'Gemini 4 Carbon', inputTokens: 2_907_500, outputTokens: 0, cacheReadTokens: 0, steps: 12 },
+  ]);
+  await syncMember(mA, 'dev_a', [
+    { hourMs: h1, source: 'cli', model: 'Gemini 4 Carbon', inputTokens: 342_500, outputTokens: 0, cacheReadTokens: 0, steps: 3 },
+  ], {
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    buckets: {
+      'gemini-weekly': { remainingFraction: 0.11, resetTime: resetWkIso },
+      '3p-weekly': { remainingFraction: 0.80, resetTime: resetWkIso },
+    },
+  });
+
+  const boardT1 = await (await req('/api/board?period=7d')).json();
+  const gPoolT1 = boardT1.summary.subscriptionPools.gemini;
+  const aT1 = boardT1.members.find((m) => m.id === mA.member.id);
+  assert.equal(gPoolT1.pendingCoveragePct, 11, 'unexplainable 11% of the 13% offline drop must be isolated into pendingCoveragePct');
+  assert.equal(gPoolT1.attributedConsumedPct, 78, 'conservation invariant: 78% attributed + 11% pending = 89% consumed');
+  assert.equal(gPoolT1.unattributedPct, 0);
+  assert.ok(aT1.subscriptionUsage.gemini.memberPoolPct <= 18.2, `synced idle Member A must stay near 17.6% (got ${aT1.subscriptionUsage.gemini.memberPoolPct}%, must NOT inflate to 20.6%)`);
+  assert.equal(aT1.subscriptionUsage.gemini.status, 'ok', 'Member A must remain ok instead of being pushed into warn by offline peers');
+  assert.equal(aT1.subscriptionUsage.gemini.pendingCoveragePct, 11);
+
+  // 4. Anti-bypass check: while C & D are STILL offline, Member B genuinely burns $150 in h1 ->
+  //    now total deltaUsd ($163) easily explains the full 13% drop -> pendingCoveragePct collapses to 0 and B auto-locks!
+  await syncMember(mB, 'dev_b', [
+    { hourMs: h1, source: 'cli', model: 'Gemini 4 Carbon', inputTokens: 40_407_500, outputTokens: 0, cacheReadTokens: 0, steps: 120 },
+  ]);
+  const boardHeavy = await (await req('/api/board?period=7d')).json();
+  const bHeavy = boardHeavy.members.find((m) => m.id === mB.member.id);
+  assert.equal(boardHeavy.summary.subscriptionPools.gemini.pendingCoveragePct, 0, 'real heavy spend must explain the drop and clear pendingCoveragePct');
+  assert.equal(bHeavy.subscriptionUsage.gemini.status, 'over');
+  assert.equal(bHeavy.lock.locked, true, 'heavy active consumer must still auto-lock even while teammates are offline');
+  assert.deepEqual(bHeavy.lock.lockedPools, ['gemini']);
+
+  // 5. Offline peers C & D come back online and sync -> coverage becomes `ready` and watermark advances to 11%!
+  await syncMember(mC, 'dev_c', []);
+  await syncMember(mD, 'dev_d', []);
+  const wmT1Done = await db.get("SELECT covered_pct, covered_at FROM quota_pool_changes WHERE pool = 'gemini-weekly'");
+  assert.equal(wmT1Done.covered_pct, 11, 'full-coverage watermark advances once offline peers sync');
+
+  // 6. Partial-reporting acute drop (non-coverage, `reported_usd > 0` on Ultra Claude weekly):
+  //    All 4 members synced, Claude weekly drops 80% -> 67% (-13%) while A reports only $1.37 (< Ultra $5.20 acute floor).
+  now += 2 * 3_600_000;
+  const h2 = Math.floor(now / 3_600_000) * 3_600_000;
+  await syncMember(mB, 'dev_b', []);
+  await syncMember(mC, 'dev_c', []);
+  await syncMember(mD, 'dev_d', []);
+  await syncMember(mA, 'dev_a', [
+    { hourMs: h2, source: 'cli', model: 'Claude Opus 4.6', inputTokens: 274_000, outputTokens: 0, cacheReadTokens: 0, steps: 3 },
+  ], {
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    buckets: {
+      'gemini-weekly': { remainingFraction: 0.11, resetTime: resetWkIso },
+      '3p-weekly': { remainingFraction: 0.67, resetTime: resetWkIso },
+    },
+  });
+  const boardAcute = await (await req('/api/board?period=7d')).json();
+  const tpAcute = boardAcute.summary.subscriptionPools.thirdParty;
+  assert.ok(tpAcute.unattributedPct >= 12 && tpAcute.unattributedPct <= 13, `partial-reporting Ultra acute drop must isolate unexplainable gap (got ${tpAcute.unattributedPct}%)`);
+  assert.ok(tpAcute.attributedConsumedPct <= 21, 'only explainable spend should be attributed to synced members');
+  // Covered watermark for 3p-weekly must NOT be poisoned by the flagged acute drop (stays at 80)
+  const wm3p = await db.get("SELECT covered_pct FROM quota_pool_changes WHERE pool = '3p-weekly'");
+  assert.equal(wm3p.covered_pct, 80, 'flagged acute drop must not overwrite confirmed covered_pct watermark');
+
+  // Backfilling real usage in h2 clears the partial-reporting acute gap automatically!
+  await syncMember(mC, 'dev_c', [
+    { hourMs: h2, source: 'cli', model: 'Claude Opus 4.6', inputTokens: 8_000_000, outputTokens: 0, cacheReadTokens: 0, steps: 60 },
+  ]);
+  const boardHealed = await (await req('/api/board?period=7d')).json();
+  assert.equal(boardHealed.summary.subscriptionPools.thirdParty.unattributedPct, 0, 'backfill >= minExplainUsd self-heals partial acute gap back to 0%');
+
+  // 7. New weekly cycle reset clears covered_pct / covered_at / covered_usd cleanly
+  const nextResetIso = new Date(resetWk + 7 * 86_400_000).toISOString();
+  now += 2 * 3_600_000;
+  await syncMember(mA, 'dev_a', [], {
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    buckets: {
+      'gemini-weekly': { remainingFraction: 0.98, resetTime: nextResetIso },
+      '3p-weekly': { remainingFraction: 0.99, resetTime: nextResetIso },
+    },
+  });
+  const wmReset = await db.get("SELECT covered_pct, covered_at, covered_usd FROM quota_pool_changes WHERE pool = 'gemini-weekly'");
+  assert.equal(wmReset.covered_pct, null, 'new weekly reset cycle must clear prior covered_pct watermark');
+  assert.equal(wmReset.covered_at, null);
+  assert.equal(wmReset.covered_usd, null);
+});
+
+test('Issue #30 audit regressions (P1 #1-#5): same-hour watermark isolation, immediate acute sync lock/alert safety, no unattributed+pending double-count, 100%->drop preservation, and lagged observedAt', async (t) => {
+  const { computeSubscriptionQuotaAllocation } = await import('../packages/server-core/src/stats/quota-reconcile.mjs');
+  const { sha256Hex } = await import('../packages/server-core/src/crypto.mjs');
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  let now = Date.UTC(2026, 11, 14, 12, 0, 0);
+  const resetWk = now + 5 * 86_400_000;
+  const resetWkIso = new Date(resetWk).toISOString();
+  const webhooks = [];
+  const app = createApp({
+    db,
+    adminKey: 'audit30-key',
+    publicBaseUrl: 'https://audit30.example.test',
+    nowFn: () => now,
+    fetchFn: async (_url, init) => {
+      webhooks.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+  const req = (path, { method = 'GET', body, token } = {}) =>
+    app(
+      new Request(`https://audit30.example.test${path}`, {
+        method,
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : { 'X-Admin-Key': 'audit30-key' }),
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+    );
+
+  await req('/api/admin/settings', {
+    method: 'PATCH',
+    body: { overQuotaAction: 'auto-lock', autoLockRequireFullSync: false, webhookUrl: 'https://hooks.example.test/a30', webhookType: 'generic' },
+  });
+  const mA = await (await req('/api/admin/members', { method: 'POST', body: { name: 'MgrA', role: 'manager', quotaPct: 25 } })).json();
+  const mB = await (await req('/api/admin/members', { method: 'POST', body: { name: 'MemB', quotaPct: 25, email: 'b@family.test' } })).json();
+  const mC = await (await req('/api/admin/members', { method: 'POST', body: { name: 'MemC', quotaPct: 25 } })).json();
+  const mD = await (await req('/api/admin/members', { method: 'POST', body: { name: 'MemD', quotaPct: 25 } })).json();
+  const bHash = await sha256Hex('b@family.test');
+
+  const sync = async (m, dev, buckets, subscriptionQuota = null, account = null) =>
+    (
+      await req('/api/sync', {
+        method: 'POST',
+        token: m.token,
+        body: {
+          deviceId: dev,
+          ...(account ? { account } : {}),
+          syncedAt: now,
+          usageThroughAt: now,
+          lookbackDays: 31,
+          odometer: { dbFiles: 2, allTimeSteps: 300, allTimeTokens: 200_000_000 },
+          buckets,
+          ...(subscriptionQuota ? { subscriptionQuota } : {}),
+        },
+      })
+    ).json();
+
+  // P1 #4: 100% with reset_at IS NULL -> first drop with reset_at IS NOT NULL must preserve covered_pct = 100
+  const h0 = Math.floor(now / 3_600_000) * 3_600_000;
+  await sync(mB, 'd_b', [], null, { emailHash: bHash });
+  await sync(mC, 'd_c', []);
+  await sync(mD, 'd_d', []);
+  await sync(mA, 'd_a', [], {
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    buckets: { 'gemini-weekly': { remainingFraction: 1.0 }, '3p-weekly': { remainingFraction: 1.0 } },
+  });
+  const wm100 = await db.get("SELECT covered_pct FROM quota_pool_changes WHERE pool = 'gemini-weekly'");
+  assert.equal(wm100.covered_pct, 100);
+
+  now += 5 * 60_000; // 12:05, still inside h0; C & D offline while A syncs first drop 100% -> 88%
+  await sync(mA, 'd_a', [{ hourMs: h0, source: 'cli', model: 'Gemini 4 Carbon', inputTokens: 25_000_000, outputTokens: 0, cacheReadTokens: 0, steps: 50 }], {
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    buckets: {
+      'gemini-weekly': { remainingFraction: 0.90, resetTime: resetWkIso },
+      '3p-weekly': { remainingFraction: 0.80, resetTime: resetWkIso },
+    },
+  });
+  const wmAfterFirstDrop = await db.get("SELECT covered_pct FROM quota_pool_changes WHERE pool = 'gemini-weekly'");
+  assert.equal(wmAfterFirstDrop.covered_pct, 100, '100% (NULL reset) -> first drop (with resetTime) must preserve covered_pct = 100');
+
+  // Establish full-coverage watermark at 12:05 (`gemini-weekly = 90%`, `3p-weekly = 80%`, A=$100 Gemini, B=$144 Claude = 18% of 80%? wait: A=$16 + B=$144 = $160 -> B=18%/25% ok)
+  await sync(mB, 'd_b', [{ hourMs: h0, source: 'cli', model: 'Claude Opus 4.6', inputTokens: 28_800_000, outputTokens: 0, cacheReadTokens: 0, steps: 100 }], null, { emailHash: bHash });
+  await sync(mA, 'd_a', [
+    { hourMs: h0, source: 'cli', model: 'Gemini 4 Carbon', inputTokens: 25_000_000, outputTokens: 0, cacheReadTokens: 0, steps: 50 },
+    { hourMs: h0, source: 'cli', model: 'Claude Opus 4.6', inputTokens: 3_200_000, outputTokens: 0, cacheReadTokens: 0, steps: 20 },
+  ]);
+  await sync(mC, 'd_c', []);
+  await sync(mD, 'd_d', []);
+  const wmBase = await db.get("SELECT covered_pct, covered_at, covered_usd FROM quota_pool_changes WHERE pool = 'gemini-weekly'");
+  assert.equal(wmBase.covered_pct, 90);
+  assert.equal(Math.round(wmBase.covered_usd), 100);
+
+  // P1 #1: Same-hour spend by B ($350 in h0 at 12:15 without new quota) must NOT overwrite covered_usd=100!
+  now += 10 * 60_000; // 12:15, STILL inside h0!
+  await sync(mB, 'd_b', [
+    { hourMs: h0, source: 'cli', model: 'Gemini 4 Carbon', inputTokens: 87_500_000, outputTokens: 0, cacheReadTokens: 0, steps: 180 },
+    { hourMs: h0, source: 'cli', model: 'Claude Opus 4.6', inputTokens: 28_800_000, outputTokens: 0, cacheReadTokens: 0, steps: 100 },
+  ], null, { emailHash: bHash });
+  const wmAfterSameHour = await db.get("SELECT covered_pct, covered_at, covered_usd FROM quota_pool_changes WHERE pool = 'gemini-weekly'");
+  assert.equal(Math.round(wmAfterSameHour.covered_usd), 100, 'same-hour post-observation spend must NOT poison covered_usd watermark');
+
+  // 12:20: Manager syncs Gemini 90% -> 55% while C is offline -> B burned $350, so pendingCoveragePct=0 and B MUST auto-lock!
+  now += 5 * 60_000;
+  await sync(mA, 'd_a', [], {
+    planTier: 'Google AI Ultra',
+    observedAt: now,
+    buckets: {
+      'gemini-weekly': { remainingFraction: 0.55, resetTime: resetWkIso },
+      '3p-weekly': { remainingFraction: 0.80, resetTime: resetWkIso },
+    },
+  });
+  const bAfterSameHour = (await (await req('/api/board?period=7d')).json()).members.find((m) => m.id === mB.member.id);
+  assert.equal(bAfterSameHour.subscriptionUsage.gemini.pendingCoveragePct, 0, 'B spending $350 must explain the 35% drop (deltaUsd=350, not 0)');
+  assert.equal(bAfterSameHour.lock.locked, true, 'P1 #1 anti-bypass: B must auto-lock on Gemini even while C is offline');
+  assert.deepEqual(bAfterSameHour.lock.lockedPools, ['gemini']);
+
+  // P1 #2 + P1 #5: Bring everyone covered on 3p-weekly, then 2h later verified Member B syncs a lagged (3m old)
+  // Ultra Claude -13% acute drop (80% -> 67%) with only $1.37 spend -> THAT VERY /api/sync response must NOT lock B on Claude or fire false over-quota webhook!
+  now += 2 * 3_600_000;
+  const h2 = Math.floor(now / 3_600_000) * 3_600_000;
+  webhooks.length = 0;
+  await sync(mA, 'd_a', []);
+  await sync(mC, 'd_c', []);
+  await sync(mD, 'd_d', []);
+  const laggedObs = now - 3 * 60_000; // 3 minutes behind server `now` (> 60s!)
+  const bAcuteRes = await sync(
+    mB,
+    'd_b',
+    [{ hourMs: h2, source: 'cli', model: 'Claude Opus 4.6', inputTokens: 274_000, outputTokens: 0, cacheReadTokens: 0, steps: 3 }],
+    {
+      emailHash: bHash,
+      planTier: 'Google AI Ultra',
+      observedAt: laggedObs,
+      buckets: {
+        'gemini-weekly': { remainingFraction: 0.55, resetTime: resetWkIso },
+        '3p-weekly': { remainingFraction: 0.67, resetTime: resetWkIso },
+      },
+    },
+    { emailHash: bHash },
+  );
+  assert.ok(!(bAcuteRes.member.lock.lockedPools || []).includes('thirdParty') && bAcuteRes.member.lock.lockedPools?.[0] === 'gemini', 'P1 #2: Claude must NOT be locked on the triggering sync');
+  assert.ok(
+    !webhooks.some((w) => w.alertPool === 'thirdParty' && /over|warn|provisional/.test(String(w.event || ''))),
+    'P1 #2: triggering sync must NOT emit false Claude over/warn webhook',
+  );
+  const bAfterAcute = (await (await req('/api/board?period=7d')).json()).members.find((m) => m.id === mB.member.id);
+  assert.equal(bAfterAcute.subscriptionUsage.thirdParty.unattributedPct >= 12, true, 'P1 #5: lagged observedAt (-3m) must not discard newly recorded acute snapshot');
+  assert.equal(bAfterAcute.subscriptionUsage.thirdParty.status, 'ok', 'P1 #2: Claude stays ok after partial acute gap separation');
+
+  // P1 #3: Verified unattributed interval overlapping [remainingPct, coveredPct] must NOT be double-counted in pendingCoveragePct
+  const p3Alloc = computeSubscriptionQuotaAllocation({
+    masterSubscriptionQuota: {
+      configured: true,
+      planTier: 'Google AI Ultra',
+      observedAt: now,
+      gemini: { weeklyPct: 39, weeklyResetAt: resetWk },
+    },
+    buckets: [
+      { member_id: 'x1', device_id: 'dx1', bucket_hour_ms: h0, model: 'Gemini 4 Carbon', input_tokens: 65_000_000, output_tokens: 0, cache_read_tokens: 0, steps: 100, est_usd: 260, updated_at: h0 },
+      { member_id: 'x2', device_id: 'dx2', bucket_hour_ms: h0, model: 'Gemini 4 Carbon', input_tokens: 35_000_000, output_tokens: 0, cache_read_tokens: 0, steps: 50, est_usd: 140, updated_at: h0 },
+    ],
+    membersRaw: [
+      { id: 'x1', name: 'X1', active: 1 },
+      { id: 'x2', name: 'X2', active: 1 },
+    ],
+    devices: [
+      { member_id: 'x1', device_id: 'dx1', last_seen_at: now, through_at: now },
+      { member_id: 'x2', device_id: 'dx2', last_seen_at: h0, through_at: h0 }, // x2 offline -> coverage lag
+    ],
+    changes: [
+      { pool: 'gemini-weekly', remaining_pct: 39, reset_at: resetWk, observed_at: now, previous_pct: 40, previous_at: now - 60_000, covered_pct: 60, covered_at: h0, covered_usd: 400 },
+    ],
+    dropSnapshots: [
+      { id: `unattr:gemini:${h0 + 3_600_000}:${now - 60_000}`, pool: 'gemini', mode: 'unattributed', drop_pct: 20, remaining_pct: 40, reported_usd: 0, detected_at: now - 60_000 },
+    ],
+    quotasByPool: {
+      gemini: new Map([['x1', { quotaPct: 25, isAutoQuota: false }], ['x2', { quotaPct: 75, isAutoQuota: false }]]),
+      thirdParty: new Map([['x1', { quotaPct: 25, isAutoQuota: false }], ['x2', { quotaPct: 75, isAutoQuota: false }]]),
+    },
+    settings: { warnPct: 80 },
+    now,
+  });
+  assert.equal(p3Alloc.pools.gemini.unattributedPct, 20);
+  assert.equal(p3Alloc.pools.gemini.pendingCoveragePct, 1, 'P1 #3: only the 1% drop outside [40,60] unattributed band is pendingCoveragePct');
+  assert.equal(p3Alloc.pools.gemini.attributedConsumedPct, 40, 'P1 #3: confirmed 40% spend stays intact (40 + 20 + 1 = 61%)');
+  assert.equal(p3Alloc.byMemberId.get('x1').gemini.memberPoolPct, 26, 'P1 #3: X1 stays at confirmed 26% (not halved to 13%)');
+
+  // P1 #4 rolling-timer interaction: pool sits idle at 100% for 3h, then first drop starts a fresh 7d rolling resetAt ->
+  // preserved 100% watermark (`covered_at = tIdle < cycleStartMs`) must STILL stay valid so pendingCoveragePct isolates the offline drop!
+  const tIdle = now + 10 * 3_600_000;
+  const tDrop = tIdle + 3 * 3_600_000;
+  const rollingReset = tDrop + 7 * 86_400_000;
+  const rollingAlloc = computeSubscriptionQuotaAllocation({
+    masterSubscriptionQuota: {
+      configured: true,
+      planTier: 'Google AI Ultra',
+      observedAt: tDrop,
+      gemini: { weeklyPct: 85, weeklyResetAt: rollingReset },
+    },
+    buckets: [
+      { member_id: 'x1', device_id: 'dx1', bucket_hour_ms: Math.floor(tDrop / 3_600_000) * 3_600_000, model: 'Gemini 4 Carbon', input_tokens: 250_000, output_tokens: 0, cache_read_tokens: 0, steps: 2, est_usd: 1.0, updated_at: tDrop },
+    ],
+    membersRaw: [
+      { id: 'x1', name: 'X1', active: 1 },
+      { id: 'x2', name: 'X2', active: 1 },
+    ],
+    devices: [
+      { member_id: 'x1', device_id: 'dx1', last_seen_at: tDrop, through_at: tDrop },
+      { member_id: 'x2', device_id: 'dx2', last_seen_at: tIdle, through_at: tIdle },
+    ],
+    changes: [
+      { pool: 'gemini-weekly', remaining_pct: 85, reset_at: rollingReset, observed_at: tDrop, previous_pct: 100, previous_at: tIdle, covered_pct: 100, covered_at: tIdle, covered_usd: 0 },
+    ],
+    quotasByPool: {
+      gemini: new Map([['x1', { quotaPct: 50, isAutoQuota: false }], ['x2', { quotaPct: 50, isAutoQuota: false }]]),
+      thirdParty: new Map([['x1', { quotaPct: 50, isAutoQuota: false }], ['x2', { quotaPct: 50, isAutoQuota: false }]]),
+    },
+    settings: { warnPct: 80 },
+    now: tDrop,
+  });
+  assert.ok(rollingAlloc.pools.gemini.pendingCoveragePct >= 12, `preserved 100% watermark after 3h idle must stay valid (got pendingCoveragePct=${rollingAlloc.pools.gemini.pendingCoveragePct})`);
+});

@@ -1405,6 +1405,10 @@ function buildQuotaTipHtml(memberId) {
       { label: 'Gemini', obj: gPool },
       { label: 'Claude', obj: tpPool },
     ].filter((x) => x.obj && !x.obj.unlimited && (Number(x.obj.unattributedPct) > 0 || x.obj.unattributedSuspected));
+    const pendingCovPools = [
+      { label: 'Gemini', obj: gPool },
+      { label: 'Claude', obj: tpPool },
+    ].filter((x) => x.obj && !x.obj.unlimited && Number(x.obj.pendingCoveragePct) > 0);
     if (unattrPools.length) {
       const parts = unattrPools.map((x) => {
         const up = Number(x.obj.unattributedPct) || 0;
@@ -1413,7 +1417,17 @@ function buildQuotaTipHtml(memberId) {
           : (lang === 'zh' ? x.label + ' 周池存在未归因缺口（已暂缓自动锁）' : x.label + ' shows an unattributed drop gap (auto-lock held)');
       });
       notes.push('<div class="qtip-note is-warn">' + clockSvg + '<span>' + esc(parts.join(lang === 'zh' ? '；' : '; ')) + '</span></div>');
-    } else if (m.quotaProvisional) {
+    }
+    if (pendingCovPools.length) {
+      const covParts = pendingCovPools.map((x) => {
+        const pp = Number(x.obj.pendingCoveragePct) || 0;
+        const pNames = Array.isArray(x.obj.pendingMembers) ? x.obj.pendingMembers.filter(Boolean).join(lang === 'zh' ? '、' : ', ') : '';
+        return lang === 'zh'
+          ? x.label + ' 周池另有 +' + pp + '% 待' + (pNames ? ' ' + pNames + ' ' : '离线成员') + '同步核对（暂不计入已同步成员进度）'
+          : x.label + ' has +' + pp + '% awaiting ' + (pNames || 'offline peer') + ' sync (held out of synced bars)';
+      });
+      notes.push('<div class="qtip-note is-warn">' + clockSvg + '<span>' + esc(covParts.join(lang === 'zh' ? '；' : '; ')) + '</span></div>');
+    } else if (!unattrPools.length && m.quotaProvisional) {
       const provNames = Array.isArray(su?.pendingMembers) ? su.pendingMembers.filter(Boolean).join(lang === 'zh' ? '、' : ', ') : '';
       const provTxt = provNames
         ? (lang === 'zh' ? '待 ' + provNames + ' 同步，当前按已上报用量估算' : 'Awaiting ' + provNames + ' sync; estimated from reported usage')
@@ -1463,12 +1477,22 @@ function renderBoard(d) {
         ? fam + ' 周池累计 ' + w.unattributedPct + '% 未归因消耗（已从个人分摊中剥离，暂缓自动锁）'
         : fam + ' weekly has ' + w.unattributedPct + '% unattributed consumption (excluded from member split; auto-lock held)';
     });
+  const pendingCoverageNotes = (s.quotaWindows || [])
+    .filter((w) => !w.unlimited && String(w.pool || '').endsWith('weekly') && Number(w.pendingCoveragePct) > 0 && !unattrWindowKeys.has(w.pool))
+    .map((w) => {
+      const fam = String(w.pool).startsWith('gemini') ? 'Gemini' : 'Claude';
+      const names = Array.isArray(w.uncoveredMembers) ? w.uncoveredMembers.filter(Boolean).join(lang === 'zh' ? '、' : ', ') : '';
+      return lang === 'zh'
+        ? fam + ' 周池另有 +' + w.pendingCoveragePct + '% 待' + (names ? ' ' + names + ' ' : '离线成员') + '同步核对（暂不摊入已同步成员进度条）'
+        : fam + ' weekly has +' + w.pendingCoveragePct + '% awaiting ' + (names || 'offline peer') + ' sync (excluded from synced bars)';
+    });
   const weeklyCoveragePending = allPendingWindows.find(
     (w) => String(w.pool || '').endsWith('weekly') && w.reason === 'coverage',
   ) || null;
   const bannerParts = [
     ...unattributedWindows.map((w) => formatPendingWindow(w, lang)),
     ...separatedUnattrNotes,
+    ...pendingCoverageNotes,
   ];
   const coverageBanner = document.getElementById('coverageBanner');
   coverageBanner.className = bannerParts.length ? 'callout show amber-box' : 'callout';

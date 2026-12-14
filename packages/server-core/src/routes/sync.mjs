@@ -55,7 +55,7 @@ import {
   normalizeSubscriptionQuotaPayload,
   roundUsd,
 } from '../stats.mjs';
-import { acceptedCoverage, recordPoolChanges } from '../usage-coverage.mjs';
+import { acceptedCoverage, recordCoveredWatermarks, recordPoolChanges } from '../usage-coverage.mjs';
 import { sendDedupedAlert } from '../webhooks.mjs';
 
 export async function handleSyncRoute({ request, path, now, ctx }) {
@@ -1100,7 +1100,21 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       });
     }
 
-    const todayBoard = await buildBoardPayload(db, { period: 'today', envDefaults, now });
+    let todayBoard = await buildBoardPayload(db, { period: 'today', envDefaults, now });
+    const isSubQuotaMode = todayBoard.summary.quotaMode === 'subscription';
+    let flaggedQuotaPools = null;
+    if (masterQuotaUpdated) {
+      flaggedQuotaPools = await reportQuotaChange({ db, board: todayBoard, prevMasterQuota, settings, now, fetchFn });
+      // When reportQuotaChange records a new unattributed/acute/cycle drop snapshot, rebuild `todayBoard`
+      // before evaluating client lock state and threshold webhooks so the triggering sync cannot falsely
+      // auto-lock or alert synced members on stale pre-snapshot data (#30).
+      if (flaggedQuotaPools && flaggedQuotaPools.size > 0) {
+        todayBoard = await buildBoardPayload(db, { period: 'today', envDefaults, now });
+      }
+    }
+    if (isSubQuotaMode && (masterQuotaUpdated || usageThroughAt !== null)) {
+      await recordCoveredWatermarks(db, todayBoard, { skipPools: flaggedQuotaPools });
+    }
     const todayMember = (todayBoard.members || []).find((m) => m.id === member.id) || null;
     const syncResetAt =
       todayMember?.subscriptionUsage?.[todayMember?.limitingQuotaPool || 'gemini']?.resetAt ||
@@ -1174,10 +1188,6 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     // Fire deduped percentage-quota alert when subscription / pool / custom quota triggers warn or over
     // In subscription mode, when a fresh quota snapshot arrives, evaluate all active members so idle
     // members pushed over their weekly share are alerted immediately without waiting for their own sync.
-    const isSubQuotaMode = todayBoard.summary.quotaMode === 'subscription';
-    if (masterQuotaUpdated) {
-      await reportQuotaChange({ db, board: todayBoard, prevMasterQuota, settings, now, fetchFn });
-    }
     const quotaAlertTargets = isSubQuotaMode && (masterQuotaUpdated || usageThroughAt !== null)
       ? (todayBoard.members || [])
       : todayMember

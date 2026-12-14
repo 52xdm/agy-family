@@ -683,10 +683,10 @@ export function classifyQuotaPoolForModel(rawModel) {
  */
 export function resolveMinUnattributedAcuteUsd(planTier, poolKey, dropPct) {
   const pct = Math.max(0, Number(dropPct) || 0);
-  if (pct < 15) return 0.05;
   const tier = String(planTier || '');
   const isUltra = /\bultra\b/i.test(tier);
-  if (isUltra) return Math.max(2.0, pct * 0.4);
+  if (isUltra && pct >= 10) return Math.max(2.0, pct * 0.4);
+  if (pct < 15) return 0.05;
   const isProThirdParty = /\bpro\b/i.test(tier) && !isUltra && poolKey === 'thirdParty';
   return isProThirdParty ? Math.max(0.25, pct * 0.015) : Math.max(0.5, pct * 0.08);
 }
@@ -698,6 +698,21 @@ export function resolveMinUnattributedCycleUsd(planTier, poolKey, consumedPct) {
   if (isUltra) return Math.max(5.0, pct * 0.7);
   const isProThirdParty = /\bpro\b/i.test(tier) && !isUltra && poolKey === 'thirdParty';
   return isProThirdParty ? Math.max(0.3, pct * 0.015) : Math.max(1.0, pct * 0.06);
+}
+
+// Self-calibrating USD-per-1% baseline for a weekly pool: prefers the family's own
+// confirmed full-coverage watermark (`coveredUsd / (100 - coveredPct)`) when >= 5%
+// was already verified in this cycle, falling back to the plan tier's conservative floor (#30).
+function resolvePoolBaselineUsdPerPct({ info, planTier, poolKey, refPct = 20 }) {
+  if (info?.coveredPct != null && info.coveredUsd != null) {
+    const coveredConsumed = roundPct(100 - Number(info.coveredPct));
+    const coveredUsd = Math.max(0, Number(info.coveredUsd) || 0);
+    if (coveredConsumed >= 5 && coveredUsd > 0) {
+      return coveredUsd / coveredConsumed;
+    }
+  }
+  const safeRef = Math.max(20, Number(refPct) || 20);
+  return resolveMinUnattributedCycleUsd(planTier, poolKey, safeRef) / safeRef;
 }
 
 function parseSnapshotWindowMs(snap) {
@@ -719,25 +734,26 @@ function parseSnapshotWindowMs(snap) {
   };
 }
 
-function computePoolUnattributedPct({ poolKey, info, buckets, dropSnapshots, memberIdSet, classify, costOf }) {
+function computePoolUnattributedPct({ poolKey, info, buckets, dropSnapshots, memberIdSet, classify, costOf, planTier }) {
   const consumed = roundPct(100 - info.remainingPct);
-  if (consumed <= 0) return 0;
+  if (consumed <= 0) return { pct: 0, intervals: [] };
   const intervals = [];
   if (info.reason === 'no-matching-usage' && Number(info.dropPct) > 0) {
     const lo = Math.max(0, info.remainingPct);
     const hi = Math.min(100, info.remainingPct + Number(info.dropPct));
     if (hi > lo) intervals.push([lo, hi]);
   }
+  const hasEmpiricalRate =
+    info?.coveredPct != null &&
+    info.coveredUsd != null &&
+    roundPct(100 - Number(info.coveredPct)) >= 5 &&
+    Number(info.coveredUsd) > 0;
+  const isUltra = /\bultra\b/i.test(String(planTier || ''));
   for (const snap of dropSnapshots || []) {
     if (!snap || snap.pool !== poolKey) continue;
-    // Only carve out verified full-coverage zero-usage drops (`unattributed`) or unresolved
-    // zero-usage acute drops (never during ordinary `coverage` lag while an offline peer is syncing).
     const isVerifiedUnattr = snap.mode === 'unattributed';
-    const isZeroUsageAcute =
-      snap.mode === 'acute' &&
-      info.reason !== 'coverage' &&
-      (Number(snap.reported_usd) || 0) === 0;
-    if (!isVerifiedUnattr && !isZeroUsageAcute) continue;
+    const isAcute = snap.mode === 'acute';
+    if (!isVerifiedUnattr && !isAcute) continue;
     const detectedAt = Number(snap.detected_at) || 0;
     const dropPct = Number(snap.drop_pct) || 0;
     const remPct = Number(snap.remaining_pct);
@@ -745,9 +761,21 @@ function computePoolUnattributedPct({ poolKey, info, buckets, dropSnapshots, mem
     if (detectedAt < info.cycleStartMs || detectedAt > info.observedAt + 60_000) continue;
     // Ignore snapshots from an earlier cycle before a reset back to 100%.
     if (remPct < info.remainingPct - 0.5) continue;
+    // During `coverage` lag, suppress `acute` snapshots ONLY if they sit inside the uncovered
+    // post-watermark band `[remainingPct, coveredPct)` (which `computePoolPendingCoveragePct` handles).
+    // Pre-watermark acute drops or pools without a covered watermark stay preserved in `unattributedPct`.
+    if (
+      isAcute &&
+      info.reason === 'coverage' &&
+      info.coveredPct != null &&
+      remPct < Number(info.coveredPct) - 0.5
+    ) {
+      continue;
+    }
     // Re-check live buckets inside `(startAt, endAt]` so late peer backfills automatically clear unattributed drops.
     const { startAt, startHour, endAt } = parseSnapshotWindowMs(snap);
     let windowHasActivity = false;
+    let windowUsd = 0;
     for (const b of buckets || []) {
       if (!memberIdSet.has(b.member_id)) continue;
       if (b.bucket_hour_ms < startHour || b.bucket_hour_ms > endAt) continue;
@@ -765,30 +793,88 @@ function computePoolUnattributedPct({ poolKey, info, buckets, dropSnapshots, mem
       const s = b.steps || 0;
       if (u > 0 || t > 0 || s > 0) {
         windowHasActivity = true;
-        break;
+        windowUsd += u;
       }
     }
-    if (windowHasActivity) continue;
-    const lo = Math.max(info.remainingPct, remPct);
-    const hi = Math.min(100, remPct + dropPct);
-    if (hi > lo) intervals.push([lo, hi]);
+    const snapReportedUsd = Math.max(0, Number(snap.reported_usd) || 0);
+    if (isVerifiedUnattr) {
+      if (windowHasActivity) continue;
+      const lo = Math.max(info.remainingPct, remPct);
+      const hi = Math.min(100, remPct + dropPct);
+      if (hi > lo) intervals.push([lo, hi]);
+      continue;
+    }
+    if (snapReportedUsd === 0 && !windowHasActivity) {
+      const lo = Math.max(info.remainingPct, remPct);
+      const hi = Math.min(100, remPct + dropPct);
+      if (hi > lo) intervals.push([lo, hi]);
+      continue;
+    }
+    // Partial-reporting (or tiny-backfill) acute drop (`reported_usd > 0` or small late activity):
+    // require either an explicit Google AI Ultra floor or a verified same-cycle empirical baseline so
+    // tiny synthetic/Pro pools without a baseline never false-positive; clear automatically on real backfill.
+    if (!isUltra && !hasEmpiricalRate) continue;
+    const minExplainUsd = resolveMinUnattributedAcuteUsd(planTier, poolKey, dropPct);
+    const effectiveWindowUsd = Math.max(roundUsd(windowUsd), snapReportedUsd);
+    if (effectiveWindowUsd >= minExplainUsd) continue;
+    const baselineRate = resolvePoolBaselineUsdPerPct({ info, planTier, poolKey, refPct: dropPct });
+    if (hasEmpiricalRate && !isUltra && effectiveWindowUsd >= dropPct * baselineRate * 0.25) continue;
+    const explainRate = Math.max(minExplainUsd / dropPct, baselineRate * 0.6);
+    const explainableDrop = explainRate > 0 ? Math.min(dropPct, effectiveWindowUsd / explainRate) : 0;
+    const gapDrop = roundPct(Math.max(0, dropPct - explainableDrop));
+    if (gapDrop >= 1) {
+      const lo = Math.max(info.remainingPct, remPct);
+      const hi = Math.min(100, remPct + gapDrop);
+      if (hi > lo) intervals.push([lo, hi]);
+    }
   }
-  if (!intervals.length) return 0;
+  if (!intervals.length) return { pct: 0, intervals: [] };
   intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  let mergedSum = 0;
+  const merged = [];
   let [curLo, curHi] = intervals[0];
   for (let i = 1; i < intervals.length; i++) {
     const [lo, hi] = intervals[i];
     if (lo <= curHi + 1e-6) {
       if (hi > curHi) curHi = hi;
     } else {
-      mergedSum += curHi - curLo;
+      merged.push([curLo, curHi]);
       curLo = lo;
       curHi = hi;
     }
   }
-  mergedSum += curHi - curLo;
-  return roundPct(Math.min(consumed, Math.max(0, mergedSum)));
+  merged.push([curLo, curHi]);
+  const mergedSum = merged.reduce((sum, [lo, hi]) => sum + (hi - lo), 0);
+  return { pct: roundPct(Math.min(consumed, Math.max(0, mergedSum))), intervals: merged };
+}
+
+// Isolate the unexplainable portion of a pool drop that occurred after the last full-coverage
+// watermark while one or more active members are offline (`reason === 'coverage'`), subtracting any
+// already-isolated `unattributedIntervals` overlapping `[remainingPct, coveredPct]` to avoid double-counting (#30).
+function computePoolPendingCoveragePct({ poolKey, info, denom, planTier, unattributedPct, unattributedIntervals = [] }) {
+  if (info.reason !== 'coverage') return 0;
+  if (info.coveredPct == null || !Number.isFinite(Number(info.coveredPct))) return 0;
+  const coveredPct = Number(info.coveredPct);
+  if (coveredPct <= info.remainingPct) return 0;
+  let overlapWithUncovered = 0;
+  for (const [lo, hi] of unattributedIntervals || []) {
+    const oLo = Math.max(info.remainingPct, lo);
+    const oHi = Math.min(coveredPct, hi);
+    if (oHi > oLo) overlapWithUncovered += oHi - oLo;
+  }
+  const uncoveredDropPct = roundPct(Math.max(0, coveredPct - info.remainingPct - overlapWithUncovered));
+  if (!(uncoveredDropPct > 0)) return 0;
+  const consumed = roundPct(100 - info.remainingPct);
+  const coveredUsd = Math.max(0, Number(info.coveredUsd) || 0);
+  const deltaUsd = Math.max(0, roundUsd((Number(denom?.usd) || 0) - coveredUsd));
+  const baselineRate = resolvePoolBaselineUsdPerPct({ info, planTier, poolKey, refPct: uncoveredDropPct });
+  const explainRate = baselineRate * 0.6;
+  const explainablePct =
+    deltaUsd <= 0 || explainRate <= 0
+      ? 0
+      : Math.min(uncoveredDropPct, deltaUsd / explainRate);
+  const rawPending = roundPct(Math.max(0, uncoveredDropPct - explainablePct));
+  const maxRemaining = Math.max(0, consumed - (Number(unattributedPct) || 0));
+  return roundPct(Math.min(maxRemaining, rawPending));
 }
 
 /**
@@ -837,8 +923,8 @@ export function computeSubscriptionQuotaAllocation({
     for (const m of members) {
       if (poolQuotas[poolKey].get(m.id)?.quotaPct !== 0) positiveShareMembers++;
     }
-    const unattributedPct = unlimited
-      ? 0
+    const unattrRes = unlimited
+      ? { pct: 0, intervals: [] }
       : computePoolUnattributedPct({
           poolKey,
           info,
@@ -847,8 +933,20 @@ export function computeSubscriptionQuotaAllocation({
           memberIdSet,
           classify: classifyModel,
           costOf,
+          planTier,
         });
-    const attributedConsumedPct = roundPct(Math.max(0, consumed - unattributedPct));
+    const unattributedPct = unattrRes.pct;
+    const pendingCoveragePct = unlimited
+      ? 0
+      : computePoolPendingCoveragePct({
+          poolKey,
+          info,
+          denom,
+          planTier,
+          unattributedPct,
+          unattributedIntervals: unattrRes.intervals,
+        });
+    const attributedConsumedPct = roundPct(Math.max(0, consumed - unattributedPct - pendingCoveragePct));
     const minCycleUsd = resolveMinUnattributedCycleUsd(planTier, poolKey, consumed);
     const hasActiveCycleGapSnap =
       !unlimited &&
@@ -888,6 +986,7 @@ export function computeSubscriptionQuotaAllocation({
     poolUnattributedMeta[poolKey] = {
       consumed,
       unattributedPct,
+      pendingCoveragePct,
       attributedConsumedPct,
       unattributedSuspected,
     };
@@ -900,6 +999,7 @@ export function computeSubscriptionQuotaAllocation({
       ...w.info,
       ...(unlimitedPools.has(pk) ? { unlimited: true } : {}),
       ...(uMeta && uMeta.unattributedPct > 0 ? { unattributedPct: uMeta.unattributedPct } : {}),
+      ...(uMeta && uMeta.pendingCoveragePct > 0 ? { pendingCoveragePct: uMeta.pendingCoveragePct } : {}),
       ...(uMeta?.unattributedSuspected ? { unattributedSuspected: true } : {}),
     };
   });
@@ -917,6 +1017,7 @@ export function computeSubscriptionQuotaAllocation({
       consumedPct: roundPct(100 - info.remainingPct),
       attributedConsumedPct: uMeta ? uMeta.attributedConsumedPct : roundPct(100 - info.remainingPct),
       unattributedPct: uMeta ? uMeta.unattributedPct : 0,
+      pendingCoveragePct: uMeta ? uMeta.pendingCoveragePct : 0,
       unattributedSuspected: Boolean(uMeta?.unattributedSuspected),
       resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null,
     };
@@ -942,6 +1043,7 @@ export function computeSubscriptionQuotaAllocation({
       const uMeta = poolUnattributedMeta[poolKey] || {
         consumed: roundPct(100 - info.remainingPct),
         unattributedPct: 0,
+        pendingCoveragePct: 0,
         attributedConsumedPct: roundPct(100 - info.remainingPct),
         unattributedSuspected: false,
       };
@@ -981,7 +1083,8 @@ export function computeSubscriptionQuotaAllocation({
               : 'ok';
       const pendingMembers = !unlimited && provisional && Array.isArray(info.uncoveredMembers) ? info.uncoveredMembers : [];
       return { available: true, poolKey, quotaPct, isAutoQuota, unlimited, poolRemainingPct: info.remainingPct, poolConsumedPct: consumed,
-        attributedConsumedPct: attributedConsumed, unattributedPct: uMeta.unattributedPct, unattributedSuspected: uMeta.unattributedSuspected,
+        attributedConsumedPct: attributedConsumed, unattributedPct: uMeta.unattributedPct, pendingCoveragePct: uMeta.pendingCoveragePct,
+        unattributedSuspected: uMeta.unattributedSuspected,
         pendingReason, cycleStartMs: info.cycleStartMs, resetAt: info.resetAt, resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null,
         memberPoolPct, quotaUsedPct: unlimited ? null : quotaUsedPct, status, provisional: unlimited ? false : provisional, basis,
         memberUsd: roundUsd(memberUsage.usd), memberTokens: memberUsage.tokens, memberSteps: memberUsage.steps,

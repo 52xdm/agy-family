@@ -8,7 +8,8 @@ export const MAX_FAMILY_MEMBERS = 6;
 // cold isolate re-runs ensureSchema() once. Already-migrated databases store it under
 // settings.key = 'schema_version' and cold starts then cost a single D1 round-trip.
 // .1 = v0.7.7 upstream columns (members.quota_pct_gemini / members.quota_pct_3p).
-export const SCHEMA_VERSION = '2026-12-13.1';
+// 2026-12-14.1 = v0.7.10 pool full-coverage watermark (quota_pool_changes.covered_pct/at/usd).
+export const SCHEMA_VERSION = '2026-12-14.1';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
 export const INTERNAL_SETTING_KEYS = new Set([SCHEMA_VERSION_SETTING_KEY]);
 
@@ -163,7 +164,10 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     reset_at INTEGER,
     observed_at INTEGER NOT NULL,
     previous_pct REAL,
-    previous_at INTEGER
+    previous_at INTEGER,
+    covered_pct REAL,
+    covered_at INTEGER,
+    covered_usd REAL
   )`,
   `CREATE TABLE IF NOT EXISTS subscription_quotas (
     scope TEXT PRIMARY KEY,
@@ -263,6 +267,14 @@ const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
   [
     'device_odometers',
     [['session_watermarks_json', 'ALTER TABLE device_odometers ADD COLUMN session_watermarks_json TEXT']],
+  ],
+  [
+    'quota_pool_changes',
+    [
+      ['covered_pct', 'ALTER TABLE quota_pool_changes ADD COLUMN covered_pct REAL'],
+      ['covered_at', 'ALTER TABLE quota_pool_changes ADD COLUMN covered_at INTEGER'],
+      ['covered_usd', 'ALTER TABLE quota_pool_changes ADD COLUMN covered_usd REAL'],
+    ],
   ],
 ]);
 

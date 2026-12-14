@@ -812,9 +812,12 @@ function formatStatusText(board, cfg) {
   const pendingNotices = [
     ...pendingRawWindows.map((w) => {
       const hasUsage = (Number(w.tokens) || 0) > 0 || (Number(w.steps) || 0) > 0;
+      const pendingCovSuffix = Number(w.pendingCoveragePct) > 0
+        ? `（另有 +${numSafe(w.pendingCoveragePct)}% 暂不摊入已同步成员）`
+        : '';
       return w.reason === 'coverage' && hasUsage
-        ? `ℹ️ 额度估算中（待核对） · ${formatPendingWindow(w)}`
-        : `⚠️ 家庭额度待核对 · ${formatPendingWindow(w)}`;
+        ? `ℹ️ 额度估算中（待核对） · ${formatPendingWindow(w)}${pendingCovSuffix}`
+        : `⚠️ 家庭额度待核对 · ${formatPendingWindow(w)}${pendingCovSuffix}`;
     }),
     ...(s.quotaWindows || [])
       .filter((w) => !w.unlimited && String(w.pool || '').endsWith('weekly') && Number(w.unattributedPct) > 0 && !pendingWinKeys.has(w.pool))

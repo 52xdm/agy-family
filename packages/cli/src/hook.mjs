@@ -1142,10 +1142,11 @@ async function runHookSelfUpdate({
         error: sanitizePlainInline(err?.message || err, 180),
       });
     };
+    // Keep `timer` ref'd during the bounded wait so the hook stays alive while `child` is unref'd;
+    // once `finish()` clears or fires the timer, no ref'd handle remains and the hook exits cleanly.
     const timer = setTimeout(() => {
       finish({ status: 'background', fromVersion: HOOK_CLIENT_VERSION });
     }, Math.max(50, Number(waitMs) || HOOK_UPDATE_WAIT_MS));
-    timer.unref?.();
     child.once?.('exit', onExit);
     child.once?.('error', onError);
   });

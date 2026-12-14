@@ -103,7 +103,7 @@ import {
   promptText,
 } from '../src/prompt.mjs';
 
-const CLI_VERSION = '0.7.9';
+const CLI_VERSION = '0.7.10';
 const THIS_CLI_PATH = fileURLToPath(import.meta.url);
 const PACKAGE_ROOT = resolve(dirname(THIS_CLI_PATH), '..', '..', '..');
 

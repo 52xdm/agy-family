@@ -229,7 +229,7 @@ let minVerMenuOptions = [];
 let minVerFocusIdx = -1;
 
 function getMinVerServerLatest() {
-  return String(adminServerVersion || boardServerVersion || '0.7.9').replace(/^v/i, '').trim();
+  return String(adminServerVersion || boardServerVersion || '0.7.10').replace(/^v/i, '').trim();
 }
 
 function normalizeMinVerDraft(raw) {
@@ -1194,7 +1194,7 @@ document.getElementById('upgradeBody')?.addEventListener('click', async (e) => {
   }
   const triggerBtn = e.target.closest('#triggerServerUpgradeBtn');
   if (triggerBtn) {
-    const curVer = String(boardServerVersion || adminServerVersion || releaseCheckInfo?.currentVersion || '0.7.9').replace(/^v/i, '').trim();
+    const curVer = String(boardServerVersion || adminServerVersion || releaseCheckInfo?.currentVersion || '0.7.10').replace(/^v/i, '').trim();
     const ok = await showConfirmDialog({
       title: lang === 'zh' ? '触发云端更新部署' : 'Trigger Cloud Upgrade',
       message: lang === 'zh'

@@ -7,7 +7,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg }) {
   <div class="brand-cluster">
     <div class="brand-mark" aria-hidden="true">${faviconSvg}</div>
     <h1 class="brand-title" id="boardTitle">${safeTitle}</h1>
-    <button type="button" class="version-pill mono" id="boardVersionBadge" title="当前版本 v0.7.9 · 点击查看更新方式">v0.7.9</button>
+    <button type="button" class="version-pill mono" id="boardVersionBadge" title="当前版本 v0.7.10 · 点击查看更新方式">v0.7.10</button>
     <span class="sync-pill">
       <span class="sync-dot" id="syncDot"></span>
       <span id="updatedLine">--:--</span>
@@ -216,7 +216,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg }) {
     <span class="foot-right mono">
       <a class="foot-link" id="footerGithubLink" href="https://github.com/xy-tuoren/agy-family" target="_blank" rel="noopener noreferrer">GitHub</a>
       <span aria-hidden="true">·</span>
-      <span id="footerVersion">agy-family v0.7.9 · MIT</span>
+      <span id="footerVersion">agy-family v0.7.10 · MIT</span>
     </span>
   </footer>
 </main>
@@ -262,7 +262,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg }) {
       </div>
       <div>
         <button class="btn btn-sm" id="adminLockBtn" style="width:100%;display:none" data-i18n="lock">锁定退出</button>
-        <button type="button" class="sidebar-ver mono" id="adminSidebarVersion" title="点击查看版本与更新">v0.7.9</button>
+        <button type="button" class="sidebar-ver mono" id="adminSidebarVersion" title="点击查看版本与更新">v0.7.10</button>
       </div>
     </aside>
 

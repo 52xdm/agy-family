@@ -1,13 +1,27 @@
 // Admin anti-tamper audit diagnostics: pool coverage gaps, multi-drop intersection correlation,
 // and solo-window drop-rate calibration summary.
 
+import { normalizeModelName } from '../../../core/src/protobuf.mjs';
+import { safeVersion } from '../../../core/src/version-recovery.mjs';
+import { resolveEffectiveMinClientVersion } from '../http-utils.mjs';
+import { compareSemverStr } from '../quota-alerts.mjs';
 import { evaluateSoloRateSamples, SOLO_RATE_WINDOW_DAYS } from '../solo-rate.mjs';
+import { normalizeUnlimitedQuotaPools } from './caps-lock.mjs';
 import { computeBucketUsdServer, DAY_MS, HOUR_MS, roundPct, roundUsd } from './pricing-format.mjs';
-import { classifyQuotaPoolForModel } from './quota-reconcile.mjs';
+import { classifyQuotaPoolForModel, memberPinnedQuotaPct, resolveMinUnattributedCycleUsd } from './quota-reconcile.mjs';
 
 export async function buildAdminAuditDiagnostics(
   db,
-  { members = [], settings = {}, masterSubscriptionQuota = null, integrityEvents = [], now = Date.now() } = {},
+  {
+    members = [],
+    settings = {},
+    masterSubscriptionQuota = null,
+    integrityEvents = [],
+    activeVersionBlockedRows = null,
+    now = Date.now(),
+    preloadedBuckets = null,
+    preloadedBucketsRange = null,
+  } = {},
 ) {
   const activeMembers = (members || []).filter((m) => m && m.active);
   const offlineThresholdMs = Math.max(1, Number(settings.offlineAlertHours) || 48) * HOUR_MS;
@@ -26,13 +40,22 @@ export async function buildAdminAuditDiagnostics(
   const earliestStart = Math.min(gCycleStart, tpCycleStart, Math.floor((now - 7 * DAY_MS) / HOUR_MS) * HOUR_MS);
 
   let rows = [];
-  try {
-    rows = await db.all(
-      'SELECT member_id, device_id, bucket_hour_ms, model, input_tokens, output_tokens, cache_read_tokens, steps, est_usd FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
-      [earliestStart, now + HOUR_MS],
-    );
-  } catch {
-    rows = [];
+  if (
+    Array.isArray(preloadedBuckets) &&
+    preloadedBucketsRange &&
+    earliestStart >= preloadedBucketsRange.startMs &&
+    now + HOUR_MS <= preloadedBucketsRange.endMs
+  ) {
+    rows = preloadedBuckets.filter((r) => r.bucket_hour_ms >= earliestStart && r.bucket_hour_ms <= now + HOUR_MS);
+  } else {
+    try {
+      rows = await db.all(
+        'SELECT member_id, device_id, bucket_hour_ms, model, input_tokens, output_tokens, cache_read_tokens, steps, est_usd FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
+        [earliestStart, now + HOUR_MS],
+      );
+    } catch {
+      rows = [];
+    }
   }
 
   const memberStats = new Map();
@@ -47,7 +70,7 @@ export async function buildAdminAuditDiagnostics(
     const usd = computeBucketUsdServer(r, settings);
     const tok = (Number(r.input_tokens) || 0) + (Number(r.output_tokens) || 0) + (Number(r.cache_read_tokens) || 0);
     const steps = Number(r.steps) || 0;
-    const pool = classifyQuotaPoolForModel(r.model);
+    const pool = classifyQuotaPoolForModel(normalizeModelName(r.model));
     if (pool === 'thirdParty') {
       if (r.bucket_hour_ms >= tpCycleStart) {
         ms.thirdPartyUsd += usd;
@@ -65,19 +88,17 @@ export async function buildAdminAuditDiagnostics(
   }
 
   const pools = [];
-  const isProTier =
-    /\bpro\b/i.test(String(masterSubscriptionQuota?.planTier || '')) &&
-    !/\bultra\b/i.test(String(masterSubscriptionQuota?.planTier || ''));
+  const unlimitedPools = new Set(normalizeUnlimitedQuotaPools(settings?.unlimitedQuotaPools));
   const evalPoolCoverage = (key, labelZh, labelEn, fam, reportedUsd) => {
     if (!fam || fam.weeklyPct === null || fam.weeklyPct === undefined) return;
+    const unlimited = unlimitedPools.has(key);
     const remainingPct = roundPct(Number(fam.weeklyPct));
     const consumedPct = roundPct(Math.max(0, 100 - remainingPct));
-    const isProThirdParty = isProTier && key === 'thirdParty';
     const expectedFloorUsd =
-      consumedPct >= 15
-        ? roundUsd(isProThirdParty ? Math.max(0.3, consumedPct * 0.015) : Math.max(1.0, consumedPct * 0.06))
+      !unlimited && consumedPct >= 15
+        ? resolveMinUnattributedCycleUsd(masterSubscriptionQuota?.planTier, key, consumedPct)
         : 0;
-    const gapWarning = Boolean(consumedPct >= 20 && reportedUsd < expectedFloorUsd);
+    const gapWarning = Boolean(!unlimited && consumedPct >= 20 && reportedUsd < expectedFloorUsd);
     pools.push({
       key,
       labelZh,
@@ -88,19 +109,68 @@ export async function buildAdminAuditDiagnostics(
       reportedUsd: roundUsd(reportedUsd),
       expectedFloorUsd,
       gapWarning,
+      ...(unlimited ? { unlimited: true } : {}),
     });
   };
   if (masterSubscriptionQuota?.configured) {
     evalPoolCoverage('gemini', 'Gemini 周池', 'Gemini Weekly', masterSubscriptionQuota.gemini, cycleGeminiUsd);
     evalPoolCoverage('thirdParty', 'Claude 周池', 'Claude Weekly', masterSubscriptionQuota.thirdParty, cycleThirdPartyUsd);
   }
-  const hasAnyPoolDrop = pools.some((p) => p.consumedPct >= 10);
+  const hasAnyPoolDrop = pools.some((p) => !p.unlimited && p.consumedPct >= 10);
   const hasGapWarning = pools.some((p) => p.gapWarning);
 
+  const effectiveMinVer = resolveEffectiveMinClientVersion(settings?.minClientVersion);
+  const activeBlockedDeviceKeys = Array.isArray(activeVersionBlockedRows) ? new Set() : null;
+  if (activeBlockedDeviceKeys && effectiveMinVer) {
+    for (const r of activeVersionBlockedRows) {
+      const v = safeVersion(r.blocked_version);
+      if (!v || compareSemverStr(v, effectiveMinVer) < 0) {
+        activeBlockedDeviceKeys.add(`${r.member_id}\0${r.device_id}`);
+      }
+    }
+  }
+  const activeBlockedByMemberFallback = new Map();
+  const hasVersionReportsByMember = new Set();
+  if (!activeBlockedDeviceKeys) {
+    for (const m of activeMembers) {
+      if (Array.isArray(m.versionReports)) {
+        hasVersionReportsByMember.add(m.id);
+        const blockedReports = m.versionReports.filter((r) => r && r.status === 'blocked');
+        if (blockedReports.length > 0) activeBlockedByMemberFallback.set(m.id, blockedReports);
+      }
+    }
+  }
   const flags7dByMember = new Map();
   const flagCutoff = now - 7 * DAY_MS;
   for (const ev of integrityEvents || []) {
     if (!ev || !ev.member_id || Number(ev.detected_at || 0) < flagCutoff) continue;
+    if (ev.severity === 'info') continue;
+    if (ev.kind === 'version.blocked') {
+      if (!effectiveMinVer) continue;
+      if (activeBlockedDeviceKeys) {
+        if (ev.device_id) {
+          if (!activeBlockedDeviceKeys.has(`${ev.member_id}\0${ev.device_id}`)) continue;
+        } else {
+          const prefix = `${ev.member_id}\0`;
+          let anyMatch = false;
+          for (const k of activeBlockedDeviceKeys) {
+            if (k.startsWith(prefix)) {
+              anyMatch = true;
+              break;
+            }
+          }
+          if (!anyMatch) continue;
+        }
+      } else if (hasVersionReportsByMember.has(ev.member_id)) {
+        const reports = activeBlockedByMemberFallback.get(ev.member_id);
+        if (!reports || reports.length === 0) continue;
+        if (ev.device_id) {
+          const devStr = String(ev.device_id);
+          const matched = reports.some((r) => !r.suffix || devStr.endsWith(String(r.suffix)));
+          if (!matched) continue;
+        }
+      }
+    }
     flags7dByMember.set(ev.member_id, (flags7dByMember.get(ev.member_id) || 0) + 1);
   }
 
@@ -211,12 +281,22 @@ export async function buildAdminAuditDiagnostics(
         ? 'Sync paused on non-family account during an unattributed pool drop; verify active account'
         : 'Paused on non-family account (no unattributed pool gap)';
     } else if (neverSynced) {
-      status = flags7d > 0 ? 'alert' : 'offline';
-      riskScore += hasAnyPoolDrop ? 35 : 15;
-      statusLabelZh = '从未同步';
-      statusLabelEn = 'Never synced';
-      reasonZh = '已分配席位但尚未接入同步端，若在用家庭组额度将无法归因';
-      reasonEn = 'Invited seat has never synced; usage from this member will be unattributed';
+      const isZeroShareWebOnly =
+        memberPinnedQuotaPct(m, 'gemini') === 0 && memberPinnedQuotaPct(m, 'thirdParty') === 0;
+      if (isZeroShareWebOnly) {
+        status = flags7d > 0 ? 'alert' : 'ok';
+        statusLabelZh = '0% · 未接入';
+        statusLabelEn = '0% · Not connected';
+        reasonZh = '已分配 0% 份额（未分配 Antigravity 额度），未接入同步端属正常状态';
+        reasonEn = 'Assigned 0% Antigravity share; not connected to sync client (normal)';
+      } else {
+        status = flags7d > 0 ? 'alert' : 'offline';
+        riskScore += hasAnyPoolDrop ? 35 : 15;
+        statusLabelZh = '从未同步';
+        statusLabelEn = 'Never synced';
+        reasonZh = '已分配席位但尚未接入同步端，若在用家庭组额度将无法归因';
+        reasonEn = 'Invited seat has never synced; usage from this member will be unattributed';
+      }
     } else if (isOffline) {
       status = flags7d > 0 ? 'alert' : 'offline';
       riskScore += hasAnyPoolDrop ? 30 : 10;

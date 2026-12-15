@@ -571,7 +571,7 @@ export function evaluateCapStatus(usedUsd, capUsd, warnPct = 80) {
   return { pct, status: 'ok' };
 }
 
-export async function computeMemberCapsSnapshot(db, member, settings, now = Date.now()) {
+export function computeMemberCapsFromBuckets(rows, member, settings, now = Date.now()) {
   const dailyWin = getPeriodWindow('today', {
     now,
     timezoneOffsetMin: settings.timezoneOffsetMin,
@@ -588,16 +588,11 @@ export async function computeMemberCapsSnapshot(db, member, settings, now = Date
     cycleResetDay: settings.cycleResetDay,
   });
 
-  const earliest = Math.min(dailyWin.startMs, weeklyWin.startMs, cycleWin.startMs);
-  const rows = await db.all(
-    'SELECT bucket_hour_ms, model, est_usd, input_tokens, output_tokens, cache_read_tokens FROM usage_buckets WHERE member_id = ? AND bucket_hour_ms >= ?',
-    [member.id, earliest],
-  );
-
   let dailyUsedUsd = 0;
   let weeklyUsedUsd = 0;
   let cycleUsedUsd = 0;
   for (const r of rows || []) {
+    if (r.member_id !== undefined && r.member_id !== member.id) continue;
     const usd = computeBucketUsdServer(r, settings);
     if (r.bucket_hour_ms >= dailyWin.startMs) dailyUsedUsd += usd;
     if (r.bucket_hour_ms >= weeklyWin.startMs) weeklyUsedUsd += usd;
@@ -648,10 +643,41 @@ export async function computeMemberCapsSnapshot(db, member, settings, now = Date
   };
 }
 
-export async function computeCreditsReconciliation(db, members, settings, cycleInfo = null) {
-  const snapshots = await db.all(
-    'SELECT id, balance, note, recorded_at FROM credit_snapshots ORDER BY recorded_at DESC LIMIT 12',
+export async function computeMemberCapsSnapshot(db, member, settings, now = Date.now()) {
+  const dailyWin = getPeriodWindow('today', {
+    now,
+    timezoneOffsetMin: settings.timezoneOffsetMin,
+    cycleResetDay: settings.cycleResetDay,
+  });
+  const weeklyWin = getPeriodWindow('7d', {
+    now,
+    timezoneOffsetMin: settings.timezoneOffsetMin,
+    cycleResetDay: settings.cycleResetDay,
+  });
+  const cycleWin = getPeriodWindow('cycle', {
+    now,
+    timezoneOffsetMin: settings.timezoneOffsetMin,
+    cycleResetDay: settings.cycleResetDay,
+  });
+
+  const earliest = Math.min(dailyWin.startMs, weeklyWin.startMs, cycleWin.startMs);
+  const rows = await db.all(
+    'SELECT bucket_hour_ms, model, est_usd, input_tokens, output_tokens, cache_read_tokens FROM usage_buckets WHERE member_id = ? AND bucket_hour_ms >= ?',
+    [member.id, earliest],
   );
+  return computeMemberCapsFromBuckets(rows, member, settings, now);
+}
+
+export async function computeCreditsReconciliation(
+  db,
+  members,
+  settings,
+  cycleInfo = null,
+  preloadedSnapshots = null,
+) {
+  const snapshots = Array.isArray(preloadedSnapshots)
+    ? preloadedSnapshots
+    : await db.all('SELECT id, balance, note, recorded_at FROM credit_snapshots ORDER BY recorded_at DESC LIMIT 12');
   if (!snapshots || snapshots.length === 0) {
     return {
       hasSnapshots: false,

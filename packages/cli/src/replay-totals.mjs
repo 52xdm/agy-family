@@ -74,6 +74,7 @@ export function captureUnconfirmed(records, pending, scan, hashes, canReplay) {
 }
 
 export function reconcileReplayTotals(fresh, pending, records, scan, hashes, canReplay) {
+  if (!canReplay) return false;
   const local = new Map(fresh.map(b => [bucketKey(b), b]));
   const cutoff = Date.now() - MAX_BUCKET_AGE_MS;
   const keys = new Set([...pending.keys(), ...Object.keys(records)].filter(k => Number(k.split('|', 1)[0]) >= cutoff));

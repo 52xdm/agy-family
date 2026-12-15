@@ -945,3 +945,113 @@ test('clearing usage_since to null backfills historical buckets on normal delta 
   sum = Number((await server.db.get('SELECT SUM(input_tokens) AS n FROM usage_buckets WHERE member_id = ?', [created.member.id]))?.n || 0);
   assert.equal(sum, 750, 'clearing usage_since backfills 600 + 150 = 750 without --full or mismatch zero-out');
 });
+
+test('v0.7.11 audit #1: pushClientSync handles !canReplay (unknown account) cleanly without crashing, poisoning pending-buckets.json, or corrupting synced-hashes/expired-buckets', async (t) => {
+  const { pushClientSync, readJsonSafe, clientConfigDir } = await import('../packages/cli/src/client-state.mjs');
+  const { bucketKey, bucketFingerprint, hashEmailSha256 } = await import('../packages/core/src/index.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'agf-audit1-replay-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = clientConfigDir(home);
+  mkdirSync(dir, { recursive: true });
+
+  const boundHash = hashEmailSha256('bound@example.test');
+  const cfg = { url: 'https://audit1.test', token: 'tok_a1', memberId: 'mem_a1', expectedEmailHash: boundHash };
+  const now = Date.now();
+  const h = Math.floor(now / 3_600_000) * 3_600_000;
+  const b1 = { hourMs: h, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 1000, outputTokens: 200, cacheReadTokens: 0, thinkingTokens: 0, steps: 1, estUsd: 0.01 };
+  const b2 = { hourMs: h - 3_600_000, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 2000, outputTokens: 300, cacheReadTokens: 0, thinkingTokens: 0, steps: 2, estUsd: 0.02 };
+
+  // 1. Unknown account (`!canReplay`) with pending.size === 0 and 2 fresh buckets: must NOT throw TypeError,
+  //    must NOT write unverified buckets into pending-buckets.json, and must NOT drop usageThroughAt.
+  let seenBody = null;
+  const res = await pushClientSync({
+    cfg,
+    home,
+    payload: {
+      deviceId: 'dev_a1',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 31,
+      account: { status: 'unknown', emailHash: null },
+      buckets: [b1, b2],
+    },
+    nextSyncedHashes: { [bucketKey(b1)]: bucketFingerprint(b1), [bucketKey(b2)]: bucketFingerprint(b2) },
+    attributedHashes: { [bucketKey(b1)]: bucketFingerprint(b1), [bucketKey(b2)]: bucketFingerprint(b2) },
+    scan: null,
+    fetchFn: async (_url, init) => {
+      seenBody = JSON.parse(init.body);
+      return new Response(
+        JSON.stringify({ ok: true, acceptedBuckets: 1, acceptedBucketIndexes: [0], syncedAt: now }),
+        { status: 200 },
+      );
+    },
+  });
+  assert.equal(res.acceptedBuckets, 1);
+  assert.equal(seenBody.usageThroughAt, now, 'without prior verified pending buckets, !canReplay must not force deferred');
+  assert.equal(readJsonSafe(join(dir, 'pending-buckets.json')), null, 'unverified buckets must NOT be checkpointed into pending-buckets.json');
+  const savedHashes = readJsonSafe(join(dir, 'synced-hashes.json')) || {};
+  assert.ok(savedHashes[bucketKey(b1)], 'accepted b1 is recorded');
+  assert.equal(savedHashes[bucketKey(b2)], undefined, 'unaccepted b2 must NOT be falsely marked synced in synced-hashes.json');
+
+  // 2. Terminal expired bucket under !canReplay stores the actual bucket (never null/undefined) in expired-buckets.json
+  const ancient = { ...b1, hourMs: now - 500 * 86_400_000 };
+  await pushClientSync({
+    cfg,
+    home,
+    payload: {
+      deviceId: 'dev_a1',
+      syncedAt: now,
+      lookbackDays: 31,
+      account: { status: 'unknown', emailHash: null },
+      buckets: [ancient],
+    },
+    nextSyncedHashes: { [bucketKey(ancient)]: bucketFingerprint(ancient) },
+    attributedHashes: {},
+    scan: null,
+    fetchFn: async () => new Response(JSON.stringify({ ok: true, acceptedBuckets: 0, acceptedBucketIndexes: [], syncedAt: now }), { status: 200 }),
+  });
+  const expiredSaved = readJsonSafe(join(dir, 'expired-buckets.json'));
+  assert.equal(expiredSaved.buckets.length, 1);
+  assert.equal(expiredSaved.buckets[0].hourMs, ancient.hourMs, 'expired archive must store valid bucket object, never null');
+
+  // 3. When a prior verified failure left a non-retained basis in replay-totals.json & pending-buckets.json,
+  //    a later !canReplay sync that ACKs the identical bucket MUST clean up bases[key] too (no 400-day orphan).
+  const b3 = { hourMs: h - 2 * 3_600_000, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 3000, outputTokens: 400, cacheReadTokens: 0, thinkingTokens: 0, steps: 3, estUsd: 0.03 };
+  await assert.rejects(() =>
+    pushClientSync({
+      cfg,
+      home,
+      payload: {
+        deviceId: 'dev_a1',
+        syncedAt: now,
+        usageThroughAt: now,
+        lookbackDays: 31,
+        account: { status: 'verified', emailHash: boundHash },
+        buckets: [b3],
+      },
+      nextSyncedHashes: { [bucketKey(b3)]: bucketFingerprint(b3) },
+      attributedHashes: { [bucketKey(b3)]: bucketFingerprint(b3) },
+      scan: null,
+      fetchFn: async () => new Response('down', { status: 503 }),
+    }),
+  );
+  assert.ok(readJsonSafe(join(dir, 'replay-totals.json'))?.buckets?.[bucketKey(b3)], 'failed verified sync records replay basis');
+  const ackUnknown = await pushClientSync({
+    cfg,
+    home,
+    payload: {
+      deviceId: 'dev_a1',
+      syncedAt: now + 60_000,
+      usageThroughAt: now + 60_000,
+      lookbackDays: 31,
+      account: { status: 'unknown', emailHash: null },
+      buckets: [b3],
+    },
+    nextSyncedHashes: { [bucketKey(b3)]: bucketFingerprint(b3) },
+    attributedHashes: {},
+    scan: null,
+    fetchFn: async () => new Response(JSON.stringify({ ok: true, acceptedBuckets: 1, acceptedBucketIndexes: [0], syncedAt: now + 60_000 }), { status: 200 }),
+  });
+  assert.equal(ackUnknown.lowerBoundBucketCount, 0, 'ACK under !canReplay must clear non-retained replay-totals basis');
+  assert.equal(readJsonSafe(join(dir, 'replay-totals.json')), null, 'replay-totals.json must not be orphaned after identical pending ACK');
+});

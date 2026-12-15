@@ -15,7 +15,10 @@ export function toHourBucketMs(ts) {
   return Math.floor(Number(ts) / HOUR_MS) * HOUR_MS;
 }
 
-export function aggregateHourlyBuckets(entries, { sinceMs = null, now = Date.now() } = {}) {
+export function aggregateHourlyBuckets(
+  entries,
+  { sinceMs = null, now = Date.now(), preserveSurface = false } = {},
+) {
   // Keep the oldest hour intact until the whole bucket ages out of the window.
   const minTs = toHourBucketMs(sinceMs ?? now - DEFAULT_LOOKBACK_DAYS * 24 * HOUR_MS);
   const maxTs = now + 24 * HOUR_MS;
@@ -27,14 +30,19 @@ export function aggregateHourlyBuckets(entries, { sinceMs = null, now = Date.now
 
     const hourMs = toHourBucketMs(e.ts);
     const source = normalizeUsageSource(e.source);
+    const surface =
+      preserveSurface && source === 'desktop' && (e.surface === 'ide' || e.surface === 'desktopApp')
+        ? e.surface
+        : '';
     const model = String(e.model || 'Unknown').trim().slice(0, 64) || 'Unknown';
-    const key = `${hourMs}|${source}|${model}`;
+    const key = surface ? `${hourMs}|${source}:${surface}|${model}` : `${hourMs}|${source}|${model}`;
 
     let bucket = map.get(key);
     if (!bucket) {
       bucket = {
         hourMs,
         source,
+        ...(surface ? { surface } : {}),
         model,
         inputTokens: 0,
         outputTokens: 0,

@@ -50,6 +50,16 @@ export function createSqliteAdapter(dbPath = ':memory:') {
         throw err;
       }
     },
+    async batchRead(statements = []) {
+      if (!Array.isArray(statements) || statements.length === 0) return [];
+      const out = [];
+      for (const s of statements) {
+        const stmt = db.prepare(s.sql);
+        const params = s.params || [];
+        out.push(params.length > 0 ? stmt.all(...params) : stmt.all());
+      }
+      return out;
+    },
     close() {
       db.close();
     },

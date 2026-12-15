@@ -96,10 +96,15 @@ export function claimAutoSyncSlot({
   const prev = readSchedule(home, stateDir);
   const last = lastActivity(prev);
   const intervalMs = intervalSeconds * 1000;
-  if (!alreadyClaimed && last > 0 && now - last < intervalMs) {
+  if (!alreadyClaimed && last > 0 && now >= last && now - last < intervalMs) {
     return { claimed: false, intervalSeconds, lastAutoSyncAt: last };
   }
-  writeSchedule(home, { ...prev, lastAttemptAt: now }, stateDir);
+  const next = { ...prev, lastAttemptAt: now };
+  // If the system clock jumped backward, clamp future completion timestamps so subsequent
+  // turns throttle cleanly instead of triggering an unthrottled sync storm.
+  if (Number(next.lastCompletedAt) > now) next.lastCompletedAt = now;
+  if (Number(next.lastAutoSyncAt) > now) delete next.lastAutoSyncAt;
+  writeSchedule(home, next, stateDir);
   return { claimed: true, intervalSeconds, lastAutoSyncAt: now };
 }
 
@@ -113,5 +118,6 @@ export function msUntilNextAutoSync({ home = homedir(), stateDir = '', now = Dat
   const intervalMs = resolveSyncIntervalSeconds({ home, stateDir }) * 1000;
   const last = lastActivity(readSchedule(home, stateDir));
   if (!last) return intervalMs;
+  if (now < last) return 0;
   return Math.max(0, intervalMs - (now - last));
 }

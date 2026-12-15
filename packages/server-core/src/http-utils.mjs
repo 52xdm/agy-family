@@ -147,7 +147,7 @@ export function safeDecodeURIComponent(raw) {
 }
 
 export function encodeSessionSnapshot({ memberTokenHash = null, adminKeyHash = null, scope = 'member' }) {
-  if (scope === 'admin') {
+  if (scope === 'admin' || scope === 'viewer') {
     if (!adminKeyHash) return null;
     return memberTokenHash ? `${memberTokenHash}|admin:${adminKeyHash}` : `admin:${adminKeyHash}`;
   }
@@ -377,6 +377,38 @@ export async function runBatchedWrites(db, statements) {
   for (const s of statements) {
     await db.run(s.sql, s.params);
   }
+}
+
+export async function runBatchRead(db, statements = []) {
+  if (!Array.isArray(statements) || statements.length === 0) return [];
+  if (typeof db.batchRead === 'function') {
+    try {
+      const rowsList = await db.batchRead(statements);
+      if (Array.isArray(rowsList) && rowsList.length === statements.length) {
+        return rowsList.map((r) => (Array.isArray(r) ? r : []));
+      }
+    } catch (err) {
+      if (!/no such (table|column)/i.test(String(err?.message || err || ''))) {
+        throw err;
+      }
+      // Fall back to per-statement execution so minimal/pre-migration fixture DBs can
+      // gracefully skip optional tables without masking real database errors.
+    }
+  }
+  const out = [];
+  for (const s of statements) {
+    try {
+      const rows = await db.all(s.sql, s.params || []);
+      out.push(Array.isArray(rows) ? rows : []);
+    } catch (err) {
+      if (s.optional && /no such (table|column)/i.test(String(err?.message || err || ''))) {
+        out.push([]);
+      } else {
+        throw err;
+      }
+    }
+  }
+  return out;
 }
 
 export const UPSERT_MEMBER_DEVICE_SQL = `INSERT INTO member_devices

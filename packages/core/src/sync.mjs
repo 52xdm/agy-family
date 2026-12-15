@@ -114,6 +114,7 @@ export async function buildSyncPayload({
   refreshPersonalQuota = true,
   forcePersonalQuota = false,
   personalQuotaFetch = null,
+  personalQuotaTimeoutMs = undefined,
   readKeyring = undefined,
   freshSystemCredential = false,
 } = {}) {
@@ -129,6 +130,7 @@ export async function buildSyncPayload({
         force: forcePersonalQuota === true,
         fetchFn: personalQuotaFetch || undefined,
         env: personalQuotaFetch ? {} : undefined,
+        ...(personalQuotaTimeoutMs !== undefined ? { timeoutMs: personalQuotaTimeoutMs } : {}),
         ...(readKeyring !== undefined ? { readKeyring } : {}),
       });
     } catch {
@@ -151,7 +153,7 @@ export async function buildSyncPayload({
     usageSince !== null && usageSince !== undefined && Number.isFinite(Number(usageSince)) && Number(usageSince) > 0
       ? toHourBucketMs(Number(usageSince))
       : null;
-  const allBuckets = aggregateHourlyBuckets(scan.entries, { sinceMs, now });
+  const allBuckets = aggregateHourlyBuckets(scan.entries, { sinceMs, now, preserveSurface: true });
 
   const detected =
     activeEmailHash !== null && activeEmailHash !== undefined
@@ -160,6 +162,8 @@ export async function buildSyncPayload({
           source: 'explicit',
           bySource: {
             desktop: normalizeSha256Hex(activeEmailHash) || null,
+            desktopApp: normalizeSha256Hex(activeEmailHash) || null,
+            ide: normalizeSha256Hex(activeEmailHash) || null,
             cli: normalizeSha256Hex(activeEmailHash) || null,
           },
         }

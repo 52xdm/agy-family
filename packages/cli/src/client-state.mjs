@@ -247,11 +247,21 @@ export function findMembershipBySelector(memberships, selector = '') {
   return partial.length === 1 ? partial[0] : null;
 }
 
-export function resolveMembershipForAccount(memberships, { activeHash = '', activeBySource = null, surface = '' } = {}) {
+export function resolveMembershipForAccount(
+  memberships,
+  { activeHash = '', activeBySource = null, surface = '', strictSurface = false } = {},
+) {
   const list = Array.isArray(memberships) ? memberships.filter((m) => m && m.url) : [];
   if (list.length === 0) return { membership: null, matched: false, reason: 'empty', activeHash: '' };
-  const surfaceRaw =
-    surface === 'ide'
+  const surfaceRaw = strictSurface
+    ? surface === 'ide'
+      ? activeBySource?.ide || ''
+      : surface === 'desktop'
+        ? activeBySource?.desktopApp || activeBySource?.desktop || ''
+        : surface === 'cli'
+          ? activeBySource?.cli || ''
+          : activeHash || activeBySource?.cli || activeBySource?.desktop || activeBySource?.ide
+    : surface === 'ide'
       ? activeBySource?.ide || activeBySource?.desktop || activeHash
       : surface === 'desktop'
         ? activeBySource?.desktopApp || activeBySource?.desktop || activeHash
@@ -919,8 +929,7 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, attribute
   assertCurrent?.();
   if (pending.size || saved) checkpoint();
 
-  const deferred = !canReplay && (pending.size > fresh.length ||
-    fresh.some(b => bucketFingerprint(b) !== bucketFingerprint(pending.get(bucketKey(b)))));
+  const deferred = !canReplay && pending.size > 0;
   const outgoing = { ...payload, buckets: canReplay ? [...pending.values()] : fresh };
   if (deferred) {
     delete outgoing.usageThroughAt;
@@ -929,6 +938,7 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, attribute
   writeJsonAtomic(payloadPath, outgoing, 0o600);
   const confirmed = { ...nextSyncedHashes };
   for (const key of pending.keys()) delete confirmed[key];
+  for (const b of fresh) delete confirmed[bucketKey(b)];
   for (const key of expired.keys()) delete confirmed[key];
   let result;
   try {
@@ -940,17 +950,18 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, attribute
           const key = bucketKey(bucket);
           // The ACK covers the current scan as well when we uploaded larger journaled totals.
           const acknowledged = bucketFingerprint(bucket);
-          if (canReplay && bases[key] && !bases[key].retain && bucketFingerprint(pending.get(key)) === acknowledged) {
+          const pendingBucket = pending.get(key);
+          if (bases[key] && !bases[key].retain && pendingBucket && bucketFingerprint(pendingBucket) === acknowledged) {
             delete bases[key];
             receiptChanged = true;
           }
           confirmed[key] = nextSyncedHashes[key] ?? acknowledged;
-          if (bucketFingerprint(pending.get(key)) === acknowledged) pending.delete(key);
+          if (pendingBucket && bucketFingerprint(pendingBucket) === acknowledged) pending.delete(key);
         }
         if (terminal.length) {
           for (const b of terminal) {
             const key = bucketKey(b);
-            expired.set(key, pending.get(key));
+            expired.set(key, pending.get(key) || b);
             if (bases[key]) { delete bases[key]; receiptChanged = true; }
             pending.delete(key);
           }

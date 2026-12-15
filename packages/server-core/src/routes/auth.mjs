@@ -66,7 +66,8 @@ export function createAuthHelpers({ db, adminKey = '', publicBaseUrl = '', authR
         if (sess) {
           const snap = parseSessionSnapshot(sess.token_hash_snapshot);
           const isAdminScope = sess.scope === 'admin';
-          if (isAdminScope) {
+          const isViewerScope = sess.scope === 'viewer';
+          if (isAdminScope || isViewerScope) {
             const currentAdminHash = await adminKeyHashPromise;
             const adminValid = Boolean(
               currentAdminHash && snap.adminKeyHash && (await timingSafeEqualStr(snap.adminKeyHash, currentAdminHash)),
@@ -81,8 +82,8 @@ export function createAuthHelpers({ db, adminKey = '', publicBaseUrl = '', authR
                 return {
                   authenticated: true,
                   via: 'cookie',
-                  scope: 'admin',
-                  isAdmin: true,
+                  scope: isAdminScope ? 'admin' : 'viewer',
+                  isAdmin: isAdminScope,
                   memberId: mem.id,
                   memberName: mem.name,
                   memberRole: mem.role,
@@ -93,8 +94,8 @@ export function createAuthHelpers({ db, adminKey = '', publicBaseUrl = '', authR
               return {
                 authenticated: true,
                 via: 'cookie',
-                scope: 'admin',
-                isAdmin: true,
+                scope: isAdminScope ? 'admin' : 'viewer',
+                isAdmin: isAdminScope,
                 memberId: null,
                 memberName: null,
                 memberRole: null,
@@ -438,9 +439,9 @@ export async function handleAuthRoute({ request, url, path, now, ctx }) {
       );
     }
 
-    const nextScope = ticketRow.scope === 'admin' ? 'admin' : 'member';
-    const currentAdminHash = nextScope === 'admin' ? await auth.adminKeyHashPromise : null;
-    if (nextScope === 'admin' && !currentAdminHash) {
+    const nextScope = ticketRow.scope === 'admin' ? 'admin' : ticketRow.scope === 'viewer' ? 'viewer' : 'member';
+    const currentAdminHash = nextScope === 'admin' || nextScope === 'viewer' ? await auth.adminKeyHashPromise : null;
+    if ((nextScope === 'admin' || nextScope === 'viewer') && !currentAdminHash) {
       return htmlRes(
         renderTicketErrorHtml('管理权限未配置', '服务端未配置 AGY_FAMILY_ADMIN_KEY，无法签发管理员会话。'),
         503,
@@ -515,7 +516,7 @@ export async function handleAuthRoute({ request, url, path, now, ctx }) {
     const body = await readJsonBody(request, 4096);
 
     const wantReadonly = Boolean(body?.readonly);
-    const scope = isAdminAuth && !wantReadonly ? 'admin' : 'member';
+    const scope = isAdminAuth && !wantReadonly ? 'admin' : memberRow ? 'member' : 'viewer';
     const ttlSec = Math.max(30, Math.min(300, Math.round(Number(body?.ttlSec) || 60)));
     const rawTicket = randomToken('agt', 24);
     const ticketHash = await sha256Hex(rawTicket);

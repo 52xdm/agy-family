@@ -24,8 +24,16 @@ function createCountingD1() {
       const ps = sqlite.prepare(sql);
       return bound.length > 0 ? ps.run(...bound) : ps.run();
     };
+    const execInBatch = () => {
+      const ps = sqlite.prepare(sql);
+      if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(sql)) {
+        return { results: bound.length > 0 ? ps.all(...bound) : ps.all(), success: true };
+      }
+      const info = bound.length > 0 ? ps.run(...bound) : ps.run();
+      return { results: [], success: true, meta: { changes: info.changes } };
+    };
     const stmt = {
-      _execNow: execNow,
+      _execNow: execInBatch,
       bind(...params) {
         bound = params;
         return stmt;
@@ -497,4 +505,169 @@ test('CORS, null-body Content-Type, missing DB preflight, /api/member/status, an
   const limited = await okApp(new Request('https://board.test/api/member/status', { headers: { Authorization: 'Bearer bad' } }));
   assert.equal(limited.status, 429);
   assert.equal(limited.headers.get('access-control-allow-origin'), null);
+});
+
+test('v0.7.11 P0-1 & P2-6: warm Worker POST /api/sync (auto-lock + acute drop rebuild) and /api/admin/master-quota stay well below 50 D1 subrequests, and upgrade cooldown persists across fresh adapters', async () => {
+  const d1 = createCountingD1();
+  try {
+    const env = { DB: d1, AGY_FAMILY_ADMIN_KEY: 'adm-secret', BOARD_TITLE: 'Budget Test' };
+    const call = (path, { method = 'GET', headers = {}, body } = {}) =>
+      workerEntry.fetch(
+        new Request(`https://budget.test${path}`, {
+          method,
+          headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        }),
+        env,
+      );
+    const admin = { 'X-Admin-Key': 'adm-secret' };
+
+    // Warm up schema migration + create 3 members + enable auto-lock
+    assert.equal((await call('/health')).status, 200);
+    await call('/api/admin/settings', { method: 'PATCH', headers: admin, body: { overQuotaAction: 'auto-lock' } });
+    const mgr = await (await call('/api/admin/members', { method: 'POST', headers: admin, body: { name: 'Mgr', role: 'manager', email: 'mgr@gmail.com', quotaPct: 40 } })).json();
+    const bob = await (await call('/api/admin/members', { method: 'POST', headers: admin, body: { name: 'Bob', role: 'member', email: 'bob@gmail.com', quotaPct: 30 } })).json();
+    const carol = await (await call('/api/admin/members', { method: 'POST', headers: admin, body: { name: 'Carol', role: 'member', email: 'carol@gmail.com', quotaPct: 30 } })).json();
+
+    const { hashEmailSha256 } = await import('../packages/core/src/index.mjs');
+    const mgrHash = hashEmailSha256('mgr@gmail.com');
+    const bobHash = hashEmailSha256('bob@gmail.com');
+    const carolHash = hashEmailSha256('carol@gmail.com');
+    const now = Date.now();
+    const curHour = Math.floor(now / 3_600_000) * 3_600_000;
+    const resetIso = new Date(now + 5 * 86_400_000).toISOString();
+
+    // Baseline syncs so all 3 members have history and coverage
+    await call('/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mgr.token}` },
+      body: {
+        deviceId: 'dev_mgr',
+        syncedAt: now - 300_000,
+        usageThroughAt: now - 300_000,
+        lookbackDays: 31,
+        odometer: { dbFiles: 1, allTimeSteps: 5, allTimeTokens: 500_000 },
+        account: { emailHash: mgrHash },
+        buckets: [{ hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 500_000, outputTokens: 50_000, cacheReadTokens: 0, steps: 5 }],
+        subscriptionQuota: {
+          emailHash: mgrHash,
+          planTier: 'Google AI Ultra',
+          observedAt: now - 300_000,
+          buckets: {
+            'gemini-weekly': { remainingFraction: 0.95, resetTime: resetIso },
+            '3p-weekly': { remainingFraction: 1.0, resetTime: resetIso },
+          },
+        },
+      },
+    });
+    await call('/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bob.token}` },
+      body: {
+        deviceId: 'dev_bob',
+        syncedAt: now - 240_000,
+        usageThroughAt: now - 240_000,
+        lookbackDays: 31,
+        odometer: { dbFiles: 1, allTimeSteps: 10, allTimeTokens: 1_000_000 },
+        account: { emailHash: bobHash },
+        buckets: [{ hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 1_000_000, outputTokens: 100_000, cacheReadTokens: 0, steps: 10 }],
+      },
+    });
+    await call('/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${carol.token}` },
+      body: {
+        deviceId: 'dev_carol',
+        syncedAt: now - 240_000,
+        usageThroughAt: now - 240_000,
+        lookbackDays: 31,
+        odometer: { dbFiles: 1, allTimeSteps: 2, allTimeTokens: 100_000 },
+        account: { emailHash: carolHash },
+        buckets: [],
+      },
+    });
+
+    // 1. Worst-case POST /api/sync: auto-lock bypass preBoard + acute -25% unattributed drop + 2nd board rebuild + soloSamples
+    d1.stats.roundTrips = 0;
+    const heavySync = await call('/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bob.token}` },
+      body: {
+        deviceId: 'dev_bob',
+        syncedAt: now,
+        usageThroughAt: now,
+        lookbackDays: 31,
+        odometer: { dbFiles: 1, allTimeSteps: 14, allTimeTokens: 1_400_000 },
+        account: { emailHash: bobHash },
+        buckets: [{ hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 1_400_000, outputTokens: 140_000, cacheReadTokens: 0, steps: 14 }],
+        subscriptionQuota: {
+          emailHash: bobHash,
+          planTier: 'Google AI Ultra',
+          observedAt: now,
+          buckets: {
+            'gemini-weekly': { remainingFraction: 0.7, resetTime: resetIso },
+            '3p-weekly': { remainingFraction: 0.85, resetTime: resetIso },
+          },
+        },
+      },
+    });
+    assert.equal(heavySync.status, 200);
+    assert.ok(
+      d1.stats.roundTrips <= 35,
+      `Heavy Worker POST /api/sync must stay well below Cloudflare 50-subrequest limit, used ${d1.stats.roundTrips}`,
+    );
+
+    // 2. Worst-case POST /api/admin/master-quota with acute -20% drop + 2nd rebuild
+    d1.stats.roundTrips = 0;
+    const masterQuotaRes = await call('/api/admin/master-quota', {
+      method: 'POST',
+      headers: admin,
+      body: {
+        emailHash: mgrHash,
+        planTier: 'Google AI Ultra',
+        observedAt: now + 60_000,
+        buckets: {
+          'gemini-weekly': { remainingFraction: 0.45, resetTime: resetIso },
+          '3p-weekly': { remainingFraction: 0.6, resetTime: resetIso },
+        },
+      },
+    });
+    assert.equal(masterQuotaRes.status, 200);
+    assert.ok(
+      d1.stats.roundTrips <= 35,
+      `Worker POST /api/admin/master-quota must stay well below 50 subrequests, used ${d1.stats.roundTrips}`,
+    );
+
+    // 3. Read routes (/api/board, /api/board/member/:id, /api/member/status, /api/admin/overview) stay tiny
+    for (const [label, path, headers, maxRt] of [
+      ['GET /api/board', '/api/board?period=today', {}, 8],
+      ['GET /api/board/member/:id', `/api/board/member/${bob.member.id}?period=today`, {}, 8],
+      ['GET /api/member/status', '/api/member/status', { Authorization: `Bearer ${bob.token}` }, 8],
+      ['GET /api/admin/overview', '/api/admin/overview', admin, 15],
+    ]) {
+      d1.stats.roundTrips = 0;
+      const r = await call(path, { headers });
+      assert.equal(r.status, 200, `${label} must return 200`);
+      assert.ok(d1.stats.roundTrips <= maxRt, `${label} should use <= ${maxRt} D1 round-trips, used ${d1.stats.roundTrips}`);
+    }
+
+    // 4. P2-6: POST /api/admin/upgrade cooldown persists across fresh Worker request adapters on same D1 binding
+    await call('/api/admin/settings', {
+      method: 'PATCH',
+      headers: admin,
+      body: { deployHookUrl: 'https://api.cloudflare.com/client/v4/pages/webhooks/deploy_hooks/test-hook' },
+    });
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response('ok', { status: 200 });
+    try {
+      const up1 = await call('/api/admin/upgrade', { method: 'POST', headers: admin });
+      assert.equal(up1.status, 200);
+      const up2 = await call('/api/admin/upgrade', { method: 'POST', headers: admin });
+      assert.equal(up2.status, 429, 'Second Worker upgrade within 30s must hit cooldown across fresh D1 adapter');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  } finally {
+    d1.close();
+  }
 });

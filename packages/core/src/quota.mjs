@@ -224,7 +224,6 @@ export function readLocalActiveEmailHint({
         mtimeMs = statSync(dbPath).mtimeMs || 0;
       } catch {}
       guiCandidates.push({ email, mtimeMs, source: 'ide-state' });
-      break;
     }
   }
   if (guiCandidates.length > 0) {
@@ -286,7 +285,13 @@ function normalizeBucketEntry(raw, observedAt) {
 }
 
 function pickFresherQuotaBucket(incoming, cached, now) {
-  if (!incoming) return cached || null;
+  if (!incoming) {
+    if (!cached) return null;
+    if (now - (Number(cached.observedAt) || 0) > MAX_CACHE_AGE_MS) return null;
+    // Never preserve an expired cached bucket when a fresh payload omits it (prevents 6h unthrottled polling loops).
+    if (cached.resetTs && cached.resetTs <= now) return null;
+    return cached;
+  }
   if (!cached) return incoming;
   if (now - (Number(cached.observedAt) || 0) > MAX_CACHE_AGE_MS) return incoming;
   const inTs = incoming.resetTs || null;
@@ -477,6 +482,7 @@ export function extractLocalSubscriptionQuota({
     }
   }
   const obs = Number(slot.observedAt || slot.updatedAt) || now;
+  if (obs > 0 && now - obs > MAX_CACHE_AGE_MS) return null;
   const buckets = normalizeBucketsForOutput(slot.buckets, obs);
   if (!buckets) return null;
 
@@ -512,7 +518,7 @@ export function buildStatusLineTapCommand(executable, cliPath, platform = proces
     const encoded = Buffer.from(pathToFileURL(cliPath).href).toString('base64');
     return buildWindowsNodeInvocation(
       executable,
-      `-e "process.argv.push('hook-run','statusline');import(Buffer.from('${encoded}','base64').toString())"`,
+      `-e "process.argv=['node','agy-family','hook-run','statusline'];import(Buffer.from('${encoded}','base64').toString())"`,
     );
   }
   return `${shQuote(executable)} ${shQuote(cliPath)} hook-run statusline`;
@@ -520,7 +526,11 @@ export function buildStatusLineTapCommand(executable, cliPath, platform = proces
 
 export function isManagedStatusLineCommand(cmd) {
   const s = String(cmd || '');
-  return s.includes('agy-family') && s.includes('statusline');
+  if (s.includes('agy-family') && s.includes('statusline')) return true;
+  // Also recognize legacy broken v0.6–v0.7.10 Windows statusLine commands (where cliPath was Base64-encoded
+  // and `process.argv.push(...)` omitted `'agy-family'`) so `update`, `hook on`, and `uninstall` auto-heal them.
+  if (s.includes("process.argv.push('hook-run','statusline')") && s.includes('Buffer.from(')) return true;
+  return false;
 }
 
 export function installStatusLineTap({
@@ -549,7 +559,14 @@ export function installStatusLineTap({
     );
   } else {
     const savedChain = readJsonSafe(chainFile);
-    if (savedChain?.command) chainedCommand = String(savedChain.command);
+    if (savedChain?.command) {
+      if (isManagedStatusLineCommand(savedChain.command)) {
+        // Auto-heal self-chained statusline-chain.json written by legacy broken Windows installs.
+        if (existsSync(chainFile)) rmSync(chainFile, { force: true });
+      } else {
+        chainedCommand = String(savedChain.command);
+      }
+    }
   }
 
   const tapCommand = buildStatusLineTapCommand(executable, cliPath, platform);
@@ -582,7 +599,7 @@ export function uninstallStatusLineTap({ home = homedir() } = {}) {
     const curCmd = settings.statusLine?.command || '';
     if (isManagedStatusLineCommand(curCmd)) {
       const next = { ...settings };
-      if (chain?.command) {
+      if (chain?.command && !isManagedStatusLineCommand(chain.command)) {
         next.statusLine = {
           type: chain.type || 'command',
           command: chain.command,
@@ -596,7 +613,7 @@ export function uninstallStatusLineTap({ home = homedir() } = {}) {
     }
   }
   if (existsSync(chainFile)) rmSync(chainFile, { force: true });
-  return { restored, hadChained: Boolean(chain?.command) };
+  return { restored, hadChained: Boolean(chain?.command && !isManagedStatusLineCommand(chain.command)) };
 }
 
 export function inspectStatusLineTap({ home = homedir() } = {}) {
@@ -606,7 +623,7 @@ export function inspectStatusLineTap({ home = homedir() } = {}) {
   return {
     installed: isManagedStatusLineCommand(cmd),
     enabled: Boolean(settings?.statusLine?.enabled !== false && isManagedStatusLineCommand(cmd)),
-    chained: Boolean(chain?.command),
+    chained: Boolean(chain?.command && !isManagedStatusLineCommand(chain.command)),
   };
 }
 
@@ -842,7 +859,18 @@ export function shouldAutoProbeQuota({
     const cache = readLocalQuotaCache({ home });
     const slot = (cacheAccountKey && cache?.accounts?.[cacheAccountKey]) || (!cacheAccountKey && cache?.accounts?.[cache?.lastAccountKey]) || null;
     const obs = Number(slot?.observedAt || slot?.updatedAt || 0);
-    if (obs > 0 && now - obs < minAgeMs) {
+    const hasExpiredReset = Boolean(
+      slot?.buckets &&
+        ['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly'].some((k) => {
+          const b = slot.buckets[k];
+          if (!b || typeof b !== 'object') return false;
+          const rawReset = b.resetTs ?? b.resetTime ?? b.reset_time ?? null;
+          const resetMs = typeof rawReset === 'number' ? rawReset : rawReset ? Date.parse(String(rawReset)) : NaN;
+          const frac = Number(b.remainingFraction ?? b.remaining_fraction ?? 1);
+          return Number.isFinite(resetMs) && resetMs > EPOCH_SENTINEL_MS && resetMs <= now && frac < 0.999;
+        }),
+    );
+    if (!hasExpiredReset && obs > 0 && now - obs < minAgeMs) {
       return { shouldProbe: false, reason: 'cache-fresh', ageMs: now - obs, emailHash: cacheAccountKey };
     }
     const probeState = readJsonSafe(quotaProbeStatePath(home));

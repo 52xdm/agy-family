@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { drainPendingSync, wakePendingSync } from '../packages/cli/src/pending-sync.mjs';
 import { getOrCreateSharedDeviceId, rememberServerSyncInterval, buildStatusLineTapCommand } from '../packages/core/src/index.mjs';
@@ -15,6 +15,7 @@ import {
   FAMILY_HOOK_NAME,
   handlePreInvocation,
   handleStop,
+  HOOK_CLIENT_VERSION,
   inspectAntigravityIntegration,
   installAntigravityIntegration,
   legacyAgySkillDir,
@@ -761,16 +762,18 @@ test('per-pool model-aware auto-lock: Claude over-quota blocks Claude/auto, allo
   assert.equal(webSync.member.lock.locked, true);
   assert.equal(webSync.member.lock.lockedPools, undefined, '0% web-only members must be full-locked across all models on misuse');
 
-  // 5. Offline manager + substantial provisional Gemini over-quota still blocks Gemini via PreInvocation hook
-  //    with auto-recheck explanation, while letting Claude pass through!
-  clock += 10 * 60_000;
+  // 5. Offline manager + substantial provisional Gemini over-quota in the new weekly cycle still blocks Gemini
+  //    via PreInvocation hook with auto-recheck explanation, while letting Claude pass through!
+  //    (Advance past Mgr's prior 4-day reset window so Bob's new cycle is legitimate rather than a resetAt spoof.)
+  clock += 4 * 24 * hour + 10 * 60_000;
+  const curHour2 = Math.floor(clock / hour) * hour;
   const resetGem2 = new Date(clock + 6 * 86_400_000).toISOString();
   const resetClaude2 = new Date(clock + 7 * 86_400_000).toISOString();
   await req('/api/sync', {
     method: 'POST',
     headers: { Authorization: `Bearer ${bob.token}` },
     body: syncAt(clock, 'dev_bob', 80, 12_000_000, [
-      { hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 12_000_000, steps: 80 },
+      { hourMs: curHour2, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 12_000_000, steps: 80 },
     ], {
       emailHash: bobHash,
       planTier: 'Google AI Pro',
@@ -1514,7 +1517,7 @@ test('/family update zero-token hook: detached fast-path, slow background handof
   };
   const slowRes = await handlePreInvocation(
     { invocationNum: 0, lastUserInput: '/family update' },
-    { home, cliPath: fakeCliPath, spawnFn: slowSpawn, updateWaitMs: 60 },
+    { home, cliPath: fakeCliPath, spawnFn: slowSpawn, updateWaitMs: 60, platform: 'darwin' },
   );
   assert.equal(killed, false, 'slow update must stay detached and never be killed mid-install');
   assert.equal(slowRes.terminationBehavior, 'terminate');
@@ -1556,4 +1559,210 @@ test('/family update zero-token hook: detached fast-path, slow background handof
   assert.equal(failRes.terminationBehavior, 'terminate');
   assert.match(failRes.injectSteps[0].errorMessage.userMessage, /升级失败.*EACCES permission denied/);
   assert.match(failRes.injectSteps[0].errorMessage.userMessage, /agy-family update/);
+});
+
+test('v0.7.11 hook & replay hardening: P1-2 cross-surface lock bypass guard, P1-3 win32 update & log precedence, P1-5 replay canReplay guard, P1-11 version clock skew, P2-10 model normalization', async (t) => {
+  const { EventEmitter } = await import('node:events');
+  const { hashEmailSha256 } = await import('../packages/core/src/index.mjs');
+  const { reconcileReplayTotals } = await import('../packages/cli/src/replay-totals.mjs');
+
+  // 1. P2-10: classifyHookModelPool normalizes protobuf enum placeholders
+  assert.equal(classifyHookModelPool('MODEL_PLACEHOLDER_M26'), 'thirdParty');
+  assert.equal(classifyHookModelPool('MODEL_PLACEHOLDER_M532'), 'gemini');
+
+  // 2. P1-5: reconcileReplayTotals MUST NOT checkpoint unverified `local` buckets into `pending` when !canReplay
+  const pending = new Map();
+  const records = {};
+  const changed = reconcileReplayTotals(
+    [{ hourMs: Date.now(), source: 'cli', model: 'Gemini 4 Neon', inputTokens: 1000, outputTokens: 200, cacheReadTokens: 0, thinkingTokens: 0, steps: 1, estUsd: 0.01 }],
+    pending,
+    records,
+    null,
+    {},
+    false,
+  );
+  assert.equal(changed, false);
+  assert.equal(pending.size, 0, 'unverified buckets must never be merged into pending when !canReplay');
+
+  // 3. P1-2: Personal account on Desktop App (`app_storage.json`) MUST NOT exempt a locked CLI turn,
+  //    and stale >15m active-account.json cache MUST NOT exempt a locked turn!
+  const home = mkdtempSync(join(tmpdir(), 'agf-p12-lock-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const cfgDir = clientConfigDir(home);
+  mkdirSync(cfgDir, { recursive: true });
+  const famHash = hashEmailSha256('fam-lock@gmail.com');
+  const perHash = hashEmailSha256('personal-other@gmail.com');
+  const now = Date.UTC(2026, 11, 14, 15, 0, 0);
+  writeFileSync(
+    join(cfgDir, 'client.json'),
+    JSON.stringify({ url: 'https://lock.test', token: 'tok_lock', memberId: 'mem_lock', expectedEmailHash: famHash }),
+  );
+  writeFileSync(
+    join(cfgDir, 'lock-state.json'),
+    JSON.stringify({
+      url: 'https://lock.test',
+      memberId: 'mem_lock',
+      checkedAt: now - 5_000,
+      serverSyncedAt: now - 5_000,
+      lock: { locked: true, source: 'manual', mode: 'locked', reason: 'test' },
+    }),
+  );
+  // Seed a stale (2 hours old) personal CLI cache + fresh personal desktop cache
+  writeFileSync(
+    join(cfgDir, 'active-account.json'),
+    JSON.stringify({
+      emailHash: perHash,
+      source: 'hook',
+      observedAt: now - 10_000,
+      desktop: { emailHash: perHash, source: 'hook', observedAt: now - 10_000 },
+      cli: { emailHash: perHash, source: 'hook', observedAt: now - 2 * 3_600_000 },
+    }),
+  );
+  // CLI turn has NO live CLI token and stale 2h CLI cache (while desktop cache is personal!) -> MUST stay blocked!
+  const cliBlocked = await handlePreInvocation(
+    { invocationNum: 0, lastUserInput: 'hello', transcriptPath: `${home}/.gemini/antigravity-cli/conversations/c1.db` },
+    { home, now, fetchFn: async () => { throw new Error('offline'); } },
+  );
+  assert.equal(cliBlocked.terminationBehavior, 'terminate', 'personal desktop cache & stale 2h CLI cache must NOT bypass CLI lock');
+
+  // 4. P1-11: Fast-clock PC (+5m ahead of server) unblocks immediately once /api/member/status clears minClientVersion
+  const skewHome = mkdtempSync(join(tmpdir(), 'agf-p111-skew-'));
+  t.after(() => rmSync(skewHome, { recursive: true, force: true }));
+  const skewDir = clientConfigDir(skewHome);
+  mkdirSync(skewDir, { recursive: true });
+  writeFileSync(
+    join(skewDir, 'client.json'),
+    JSON.stringify({ url: 'https://ver.test', token: 'tok_v', memberId: 'mem_v' }),
+  );
+  const serverNow = Date.UTC(2026, 11, 14, 16, 0, 0);
+  const localNow = serverNow + 5 * 60_000; // PC clock is 5m FAST relative to server
+  writeFileSync(
+    join(skewDir, 'last-result.json'),
+    JSON.stringify({
+      blockedByMinVersion: true,
+      minClientVersion: '9.9.9',
+      serverVersion: '9.9.9',
+      versionBlockedAt: localNow - 30_000, // recorded on client's fast clock!
+    }),
+  );
+  const unblocked = await handlePreInvocation(
+    { invocationNum: 0, lastUserInput: 'hello' },
+    {
+      home: skewHome,
+      now: localNow,
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            checkedAt: serverNow, // server clock is 5m behind localNow!
+            serverVersion: HOOK_CLIENT_VERSION,
+            minClientVersion: '', // admin cleared the version gate!
+            memberId: 'mem_v',
+            role: 'member',
+            lock: { locked: false, source: 'none', mode: 'auto' },
+          }),
+          { status: 200 },
+        ),
+    },
+  );
+  assert.deepEqual(unblocked, {}, 'fast-clock PC must unblock immediately once server clears minClientVersion');
+
+  // 5. P1-3: Windows /family update slow timeout gives honest guidance + generic res.error does NOT shadow real log line
+  const updHome = mkdtempSync(join(tmpdir(), 'agf-p13-upd-'));
+  t.after(() => rmSync(updHome, { recursive: true, force: true }));
+  const fakeCli = join(updHome, 'node_modules', 'agy-family', 'packages', 'cli', 'bin', 'agy-family.mjs');
+  mkdirSync(dirname(fakeCli), { recursive: true });
+  writeFileSync(fakeCli, '// stub', 'utf8');
+  const winSlow = await handlePreInvocation(
+    { invocationNum: 0, lastUserInput: '/family update' },
+    {
+      home: updHome,
+      cliPath: fakeCli,
+      platform: 'win32',
+      updateWaitMs: 60,
+      spawnFn: () => {
+        const c = new EventEmitter();
+        c.pid = process.pid;
+        c.unref = () => {};
+        return c;
+      },
+    },
+  );
+  assert.match(winSlow.injectSteps[0].errorMessage.userMessage, /Windows.*agy-family update/);
+  rmSync(join(clientConfigDir(updHome), 'update.lock'), { force: true });
+
+  const genericShadowRes = await handlePreInvocation(
+    { invocationNum: 0, lastUserInput: '/family update' },
+    {
+      home: updHome,
+      cliPath: fakeCli,
+      platform: 'darwin',
+      updateWaitMs: 500,
+      spawnFn: () => {
+        const c = new EventEmitter();
+        c.pid = process.pid;
+        c.unref = () => {};
+        setTimeout(() => {
+          writeFileSync(join(clientConfigDir(updHome), 'last-update.log'), 'npm ERR! code ETIMEDOUT registry unreachable\n', 'utf8');
+          writeFileSync(
+            join(clientConfigDir(updHome), 'last-update-result.json'),
+            JSON.stringify({ ok: false, error: 'npm exited with code 1' }),
+            'utf8',
+          );
+          rmSync(join(clientConfigDir(updHome), 'update.lock'), { force: true });
+          c.emit('exit', 1);
+        }, 10);
+        return c;
+      },
+    },
+  );
+  assert.match(genericShadowRes.injectSteps[0].errorMessage.userMessage, /ETIMEDOUT registry unreachable/);
+
+  // 6. Audit #4: trailing manual-retry hint line in log must NOT mask real npm or spawn error
+  const hintMaskedRes = await handlePreInvocation(
+    { invocationNum: 0, lastUserInput: '/family update' },
+    {
+      home: updHome,
+      cliPath: fakeCli,
+      platform: 'darwin',
+      updateWaitMs: 500,
+      spawnFn: () => {
+        const c = new EventEmitter();
+        c.pid = process.pid;
+        c.unref = () => {};
+        setTimeout(() => {
+          writeFileSync(
+            join(clientConfigDir(updHome), 'last-update.log'),
+            'Updating agy-family (current v0.7.10) via npm...\nnpm ERR! code EACCES real permission error\n✗ Failed to upgrade agy-family via npm. Try running manually:\n  npm i -g agy-family@latest && agy-family hook on\n',
+            'utf8',
+          );
+          rmSync(join(clientConfigDir(updHome), 'update.lock'), { force: true });
+          c.emit('exit', 1);
+        }, 10);
+        return c;
+      },
+    },
+  );
+  assert.match(hintMaskedRes.injectSteps[0].errorMessage.userMessage, /EACCES real permission error/);
+
+  // 7. Audit #8: fresher last-result.json with minClientVersion: '' must NOT fall back to stale lock-state.json minClientVersion
+  const clrHome = mkdtempSync(join(tmpdir(), 'agf-audit8-ver-'));
+  t.after(() => rmSync(clrHome, { recursive: true, force: true }));
+  const clrDir = clientConfigDir(clrHome);
+  mkdirSync(clrDir, { recursive: true });
+  const tClr = Date.UTC(2026, 11, 14, 19, 0, 0);
+  writeFileSync(join(clrDir, 'client.json'), JSON.stringify({ url: 'https://clr.test', token: 'tok_c', memberId: 'mem_c' }));
+  writeFileSync(
+    join(clrDir, 'lock-state.json'),
+    JSON.stringify({ url: 'https://clr.test', memberId: 'mem_c', checkedAt: tClr - 5_000, serverSyncedAt: tClr - 5_000, minClientVersion: '9.9.9', lock: { locked: false } }),
+  );
+  writeFileSync(
+    join(clrDir, 'last-result.json'),
+    JSON.stringify({ syncedAt: tClr - 1_000, localSavedAt: tClr - 1_000, minClientVersion: '', serverVersion: HOOK_CLIENT_VERSION, blockedByMinVersion: false }),
+  );
+  const clrPass = await handlePreInvocation(
+    { invocationNum: 0, lastUserInput: 'hello' },
+    { home: clrHome, now: tClr, fetchFn: async () => { throw new Error('offline'); } },
+  );
+  assert.deepEqual(clrPass, {}, 'Audit #8: fresher last-result with minClientVersion="" must not fall back to stale lock-state 9.9.9');
 });

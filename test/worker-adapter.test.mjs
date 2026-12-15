@@ -14,14 +14,18 @@ function createMockD1Binding() {
     close: () => sqlite.close(),
     prepare(sql) {
       let bound = [];
-      const execRun = () => {
+      const execInBatch = () => {
         if (/^\s*CREATE\s+(TABLE|INDEX)/i.test(sql)) stats.ddlCount += 1;
         const ps = sqlite.prepare(sql);
+        if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(sql)) {
+          const results = bound.length > 0 ? ps.all(...bound) : ps.all();
+          return { results, success: true };
+        }
         const info = bound.length > 0 ? ps.run(...bound) : ps.run();
-        return { success: true, meta: { changes: info.changes } };
+        return { results: [], success: true, meta: { changes: info.changes } };
       };
       const stmt = {
-        _execRun: execRun,
+        _execRun: execInBatch,
         bind(...params) {
           bound = params;
           return stmt;
@@ -36,7 +40,7 @@ function createMockD1Binding() {
           return (bound.length > 0 ? ps.get(...bound) : ps.get()) ?? null;
         },
         async run() {
-          return execRun();
+          return execInBatch();
         },
       };
       return stmt;

@@ -22,6 +22,7 @@ export function createD1Adapter(d1) {
   const bindStmt = (sql, params = []) => (params.length > 0 ? d1.prepare(sql).bind(...params) : d1.prepare(sql));
 
   return {
+    d1Ref: d1,
     async all(sql, params = []) {
       const res = await bindStmt(sql, params).all();
       return Array.isArray(res?.results) ? res.results : [];
@@ -44,6 +45,26 @@ export function createD1Adapter(d1) {
         results.push(await bindStmt(s.sql, s.params || []).run());
       }
       return results;
+    },
+    async batchRead(statements = []) {
+      if (!Array.isArray(statements) || statements.length === 0) return [];
+      if (typeof d1.batch === 'function') {
+        const prepared = statements.map((s) => bindStmt(s.sql, s.params || []));
+        const results = await d1.batch(prepared);
+        if (
+          Array.isArray(results) &&
+          results.length === statements.length &&
+          results.every((r) => Array.isArray(r?.results))
+        ) {
+          return results.map((r) => r.results);
+        }
+      }
+      const out = [];
+      for (const s of statements) {
+        const res = await bindStmt(s.sql, s.params || []).all();
+        out.push(Array.isArray(res?.results) ? res.results : []);
+      }
+      return out;
     },
   };
 }

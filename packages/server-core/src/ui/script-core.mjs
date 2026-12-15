@@ -597,7 +597,7 @@ function syncDisplayedVersion(ver) {
 async function fetchLatestReleaseInfo(opts) {
   const force = Boolean(opts && opts.force);
   const headers = {};
-  if (urlKey) headers['X-Board-Key'] = urlKey;
+  if (urlKey) headers['X-View-Key'] = urlKey;
   if (adminKey) headers['X-Admin-Key'] = adminKey;
   try {
     const res = await fetch('/api/release/latest' + (force ? '?force=1' : ''), {

@@ -66,6 +66,10 @@ function jetskiTokenPath(home) {
   return join(home, '.gemini', 'jetski-standalone-oauth-token');
 }
 
+function antigravityCliTokenPath(home) {
+  return join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+}
+
 function cloudOs(platform) {
   if (platform === 'darwin') return 'darwin';
   if (platform === 'win32') return 'windows';
@@ -244,20 +248,20 @@ export function readLocalAntigravityCredential({
   const cleanExpected = normalizeSha256Hex(expectedEmailHash);
   let fileFallback = null;
 
-  // 1. Prefer the `agy` CLI / standalone fallback token file when present (keeps CLI members deterministic).
-  const filePath = jetskiTokenPath(home);
-  if (existsSync(filePath)) {
+  // 1. Prefer the `agy` CLI / standalone token files when present (keeps CLI members deterministic).
+  for (const filePath of [jetskiTokenPath(home), antigravityCliTokenPath(home)]) {
+    if (!existsSync(filePath)) continue;
     try {
       const fromFile = parseAntigravityCredential(readFileSync(filePath, 'utf8'));
       if (hasUsableToken(fromFile)) {
         if (!cleanExpected || fromFile.emailHash === cleanExpected) {
           return fromFile;
         }
-        // CLI token file belongs to a different account; check OS keychain & saved family vault first.
-        fileFallback = fromFile;
+        // CLI token file belongs to a different account; remember first fallback and check OS keychain & vault.
+        if (!fileFallback) fileFallback = fromFile;
       }
     } catch {
-      // Fall through to the OS keychain.
+      // Fall through to next token path / OS keychain.
     }
   }
   // 2. Fall back to the OS keychain so Desktop-IDE-only members (or CLI/IDE split-account setups) can still refresh quota.
@@ -721,6 +725,7 @@ export async function syncPersonalAccountQuota({
   oauthClientSecret = '',
   credential = undefined,
   readKeyring = true,
+  timeoutMs = 15_000,
 } = {}) {
   const effectiveMinAgeMs =
     minAgeMs !== undefined && minAgeMs !== null
@@ -761,6 +766,7 @@ export async function syncPersonalAccountQuota({
       clientId: oauth.clientId,
       clientSecret: oauth.clientSecret,
       fetchFn,
+      timeoutMs,
     });
     if (refreshed?.expiresAtMs) nextExpiresAtMs = refreshed.expiresAtMs;
     return refreshed?.accessToken || '';
@@ -779,6 +785,7 @@ export async function syncPersonalAccountQuota({
       env,
       platform,
       arch,
+      timeoutMs,
     });
     if (fetched.reason === 'unauthorized') {
       const retried = await refreshIfPossible();
@@ -790,6 +797,7 @@ export async function syncPersonalAccountQuota({
           env,
           platform,
           arch,
+          timeoutMs,
         });
       }
     }

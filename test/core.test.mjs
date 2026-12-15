@@ -2583,3 +2583,182 @@ test('t3code and acp forked conversation DBs deduplicate inherited steps, genera
     [['acp', 3], ['t3code', 8]],
   );
 });
+
+test('v0.7.11 client P0-2, P0-4 & P2-10: Windows statusLine tap, Desktop App vs 2.x IDE source split, antigravity-cli token, expired bucket prune, and clock-jump guard', async (t) => {
+  const {
+    buildStatusLineTapCommand,
+    isManagedStatusLineCommand,
+    installStatusLineTap,
+    uninstallStatusLineTap,
+    inspectStatusLineTap,
+    ingestStatusLineQuotaPayload,
+    extractLocalSubscriptionQuota,
+    readLocalAntigravityCredential,
+    claimAutoSyncSlot,
+  } = await import('../packages/core/src/index.mjs');
+  const { DatabaseSync } = await import('node:sqlite');
+
+  // 1. P0-2: Windows statusLine command uses argv replacement (not argv.push) and auto-heals legacy broken commands
+  const winCmd = buildStatusLineTapCommand('C:\\Program Files\\nodejs\\node.exe', 'C:\\Users\\Alice\\agy-family.mjs', 'win32');
+  assert.ok(winCmd.includes("process.argv=['node','agy-family','hook-run','statusline']"));
+  assert.equal(isManagedStatusLineCommand(winCmd), true);
+
+  const legacyBrokenWinCmd =
+    'call "C:\\Program Files\\nodejs\\node.exe" -e "process.argv.push(\'hook-run\',\'statusline\');import(Buffer.from(\'ZmlsZTovLy9DOi9hZ3ktZmFtaWx5Lm1qcw==\',\'base64\').toString())"';
+  assert.equal(isManagedStatusLineCommand(legacyBrokenWinCmd), true, 'must recognize legacy broken Windows statusLine command');
+
+  const slHome = mkdtempSync(join(tmpdir(), 'agf-win-sl-'));
+  t.after(() => rmSync(slHome, { recursive: true, force: true }));
+  const agySettingsDir = join(slHome, '.gemini', 'antigravity-cli');
+  const agfCfgDir = join(slHome, '.config', 'agy-family');
+  mkdirSync(agySettingsDir, { recursive: true });
+  mkdirSync(agfCfgDir, { recursive: true });
+  // Simulate corrupted legacy install where both settings.json and statusline-chain.json held the broken tap
+  writeFileSync(
+    join(agySettingsDir, 'settings.json'),
+    JSON.stringify({ statusLine: { type: 'command', command: legacyBrokenWinCmd, enabled: true } }),
+  );
+  writeFileSync(
+    join(agfCfgDir, 'statusline-chain.json'),
+    JSON.stringify({ command: legacyBrokenWinCmd, enabled: true, type: 'command' }),
+  );
+  const healed = installStatusLineTap({
+    home: slHome,
+    executable: 'C:\\nodejs\\node.exe',
+    cliPath: 'C:\\Users\\Alice\\agy-family.mjs',
+    platform: 'win32',
+  });
+  assert.equal(healed.chained, false, 'corrupted self-chain must be auto-healed rather than re-chained');
+  assert.equal(inspectStatusLineTap({ home: slHome }).installed, true);
+  assert.equal(inspectStatusLineTap({ home: slHome }).chained, false);
+  const removed = uninstallStatusLineTap({ home: slHome });
+  assert.equal(removed.restored, true);
+  assert.equal(JSON.parse(readFileSync(join(agySettingsDir, 'settings.json'), 'utf8')).statusLine, undefined);
+
+  // 2. P0-4: Coexisting Desktop App (`personal`) + Antigravity 2.x IDE (`family`) in the SAME hour & model
+  const coexHome = mkdtempSync(join(tmpdir(), 'agf-coex-split-'));
+  t.after(() => rmSync(coexHome, { recursive: true, force: true }));
+  const famEmail = 'family-coex@gmail.com';
+  const perEmail = 'personal-coex@gmail.com';
+  const famHash = hashEmailSha256(famEmail);
+  const perHash = hashEmailSha256(perEmail);
+
+  const appDir = join(coexHome, '.gemini', 'antigravity', 'conversations');
+  const ideDir = join(coexHome, '.gemini', 'antigravity-ide', 'conversations');
+  mkdirSync(appDir, { recursive: true });
+  mkdirSync(ideDir, { recursive: true });
+
+  const now = Date.now();
+  const hourTs = Math.floor(now / 3_600_000) * 3_600_000 + 60_000;
+  const writeStepDb = (dbPath, inputTokens) => {
+    const d = new DatabaseSync(dbPath);
+    d.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB)');
+    const meta = makeStepMetadata({ tsMs: hourTs, input: inputTokens, output: 1000, cacheRead: 0 });
+    d.prepare('INSERT INTO steps VALUES (15, 3, ?)').run(meta);
+    d.close();
+  };
+  writeStepDb(join(appDir, 'app1.db'), 80_000);
+  writeStepDb(join(ideDir, 'ide1.db'), 30_000);
+
+  // Desktop App signed into personal account (`app_storage.json`), 2.x IDE signed into family account (`state.vscdb`)
+  const appSupportDir =
+    process.platform === 'darwin'
+      ? join(coexHome, 'Library', 'Application Support', 'Antigravity')
+      : process.platform === 'win32'
+        ? join(process.env.APPDATA || join(coexHome, 'AppData', 'Roaming'), 'Antigravity')
+        : join(coexHome, '.config', 'Antigravity');
+  // Test directly via applyAccountAttributionFilter + scanner tagging so it's 100% OS-independent
+  const scan = await scanLocalUsage({
+    home: coexHome,
+    roots: [
+      { source: 'desktop', dir: appDir },
+      { source: 'desktop', rootId: 'ide', dir: ideDir },
+    ],
+  });
+  assert.equal(scan.entries.length, 2);
+  assert.equal(scan.entries.find((e) => e.input === 80_000).surface, 'desktopApp');
+  assert.equal(scan.entries.find((e) => e.input === 30_000).surface, 'ide');
+
+  const rawBuckets = aggregateHourlyBuckets(scan.entries, { now, preserveSurface: true });
+  assert.equal(rawBuckets.length, 2, 'preserveSurface must keep desktopApp and ide separate before attribution');
+
+  // Board A (family): keeps ONLY ide (30k), excludes desktopApp (80k)
+  const boardA = applyAccountAttributionFilter(rawBuckets, {
+    expectedEmailHash: famHash,
+    activeEmailHash: famHash,
+    activeBySource: { desktop: famHash, desktopApp: perHash, ide: famHash, cli: null },
+    now,
+  });
+  assert.equal(boardA.buckets.length, 1);
+  assert.equal(boardA.buckets[0].source, 'desktop');
+  assert.equal(boardA.buckets[0].surface, undefined, 'output buckets must strip internal surface tag');
+  assert.equal(boardA.buckets[0].inputTokens, 30_000, 'personal Desktop App usage must NOT leak into family board');
+
+  // Board B (personal, multi-group): keeps ONLY desktopApp (80k), excludes ide (30k) -> zero double-billing!
+  const boardB = applyAccountAttributionFilter(rawBuckets, {
+    expectedEmailHash: perHash,
+    activeEmailHash: perHash,
+    activeBySource: { desktop: perHash, desktopApp: perHash, ide: famHash, cli: null },
+    now,
+  });
+  assert.equal(boardB.buckets.length, 1);
+  assert.equal(boardB.buckets[0].inputTokens, 80_000, 'multi-group Board B must only bill Desktop App usage');
+
+  // Same account on both Desktop App & 2.x IDE merges cleanly into one `desktop` bucket (110k)
+  const bothSame = applyAccountAttributionFilter(rawBuckets, {
+    expectedEmailHash: famHash,
+    activeEmailHash: famHash,
+    activeBySource: { desktop: famHash, desktopApp: famHash, ide: famHash, cli: null },
+    now,
+  });
+  assert.equal(bothSame.buckets.length, 1);
+  assert.equal(bothSame.buckets[0].inputTokens, 110_000);
+
+  // 3. P2-10: antigravity-cli/antigravity-oauth-token fallback + expired bucket prune + MAX_CACHE_AGE_MS + clock jump
+  const cliTokDir = join(coexHome, '.gemini', 'antigravity-cli');
+  mkdirSync(cliTokDir, { recursive: true });
+  const fakeJwt = `hdr.${Buffer.from(JSON.stringify({ email: famEmail })).toString('base64url')}.sig`;
+  writeFileSync(
+    join(cliTokDir, 'antigravity-oauth-token'),
+    JSON.stringify({ access_token: 'ya29.test', refresh_token: '1//test', id_token: fakeJwt }),
+  );
+  const cred = readLocalAntigravityCredential({ home: coexHome, readKeyring: false, expectedEmailHash: famHash });
+  assert.equal(cred?.emailHash, famHash, 'must read antigravity-cli/antigravity-oauth-token');
+
+  // Expired cached bucket omitted by fresh payload must be dropped, and stale >6h cache returns null
+  ingestStatusLineQuotaPayload(
+    {
+      emailHash: famHash,
+      quota: {
+        'gemini-5h': { remaining_fraction: 0.4, reset_time: new Date(now - 60_000).toISOString() },
+        'gemini-weekly': { remaining_fraction: 0.8, reset_time: new Date(now + 3 * 86_400_000).toISOString() },
+      },
+    },
+    { home: coexHome, now: now - 300_000 },
+  );
+  ingestStatusLineQuotaPayload(
+    {
+      emailHash: famHash,
+      quota: {
+        'gemini-weekly': { remaining_fraction: 0.78, reset_time: new Date(now + 3 * 86_400_000).toISOString() },
+      },
+    },
+    { home: coexHome, now },
+  );
+  const freshQ = extractLocalSubscriptionQuota({ home: coexHome, expectedEmailHash: famHash, now });
+  assert.equal(freshQ.buckets['gemini-5h'], undefined, 'expired cached bucket omitted by fresh payload must not be preserved');
+  assert.equal(freshQ.buckets['gemini-weekly'].remainingFraction, 0.78);
+  const staleQ = extractLocalSubscriptionQuota({ home: coexHome, expectedEmailHash: famHash, now: now + 7 * 3_600_000 });
+  assert.equal(staleQ, null, 'cache older than MAX_CACHE_AGE_MS (6h) must return null');
+
+  // Backward clock jump must not freeze auto-sync slot OR leave future lastCompletedAt causing sync storm (Audit #6)
+  const { noteAutoSyncCompleted, msUntilNextAutoSync } = await import('../packages/core/src/index.mjs');
+  claimAutoSyncSlot({ home: coexHome, now: now + 600_000 });
+  noteAutoSyncCompleted({ home: coexHome, now: now + 600_000 });
+  const afterBackJump = claimAutoSyncSlot({ home: coexHome, now });
+  assert.equal(afterBackJump.claimed, true, 'backward clock jump must not freeze auto-sync');
+  const immediateRetry = claimAutoSyncSlot({ home: coexHome, now: now + 1000 });
+  assert.equal(immediateRetry.claimed, false, 'Audit #6: after backward clock recovery, next turn 1s later must throttle cleanly (no storm)');
+  assert.ok(msUntilNextAutoSync({ home: coexHome, now: now + 1000 }) > 0, 'Audit #6: msUntilNextAutoSync must be positive after recovery');
+  assert.ok(appSupportDir.length > 0);
+});

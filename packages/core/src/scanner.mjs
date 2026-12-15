@@ -348,7 +348,13 @@ export async function scanLocalUsage({
   let skippedHostedDbs = 0;
 
   function recordEntry(entry, session, file) {
-    entries.push(entry);
+    // Preserve Desktop App vs Antigravity 2.x standalone IDE surface identity so per-surface
+    // account attribution never leaks personal usage or double-bills across coexisting installs.
+    const outEntry =
+      file.source === 'desktop'
+        ? { ...entry, surface: file.rootId === 'ide' ? 'ide' : 'desktopApp' }
+        : entry;
+    entries.push(outEntry);
     let summary = summaries.get(session);
     if (!summary) {
       summary = { source: file.source, file: file.file, ...(file.rootId ? { rootId: file.rootId } : {}),

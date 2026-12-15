@@ -3,6 +3,7 @@
 
 import { normalizeModelName } from '../../core/src/protobuf.mjs';
 import { randomId } from './crypto.mjs';
+import { runBatchedWrites } from './http-utils.mjs';
 import {
   evaluateSoloRateSamples,
   SOLO_MAX_BASELINE_AGE_MS,
@@ -17,6 +18,8 @@ import {
   classifyQuotaPoolForModel,
   computeBucketUsdServer,
   getPeriodWindow,
+  memberPinnedQuotaPct,
+  normalizeUnlimitedQuotaPools,
   resolveMinUnattributedAcuteUsd,
   resolveMinUnattributedCycleUsd,
   roundUsd,
@@ -221,7 +224,17 @@ export async function maybeAlertLowMasterQuota({ db, masterQuota, settings, now,
 
 // Only emit a family reconciliation alert when a quota drop has zero matching
 // reported usage; ordinary coverage lag is handled gently while keeping estimates visible.
-export async function reportQuotaChange({ db, board, prevMasterQuota, settings, now, fetchFn }) {
+export async function reportQuotaChange({
+  db,
+  board,
+  prevMasterQuota,
+  settings,
+  now,
+  fetchFn,
+  preloadedMembers = null,
+  preloadedBuckets = null,
+  preloadedBucketsRange = null,
+}) {
   const unattributed = (board.summary.quotaWindows || []).filter(
     (w) => !w.unlimited && w.status === 'pending' && (w.reason === 'no-matching-usage' || (w.pool.endsWith('weekly') && !w.tokens && !w.steps)),
   );
@@ -263,13 +276,27 @@ export async function reportQuotaChange({ db, board, prevMasterQuota, settings, 
       kind: 'quota.unattributed', title: `[${settings.boardTitle}] 家庭额度待核对`, message: summary, settings,
       payload: { pool: w.pool, previousPct: w.previousPct, remainingPct: w.remainingPct, dropPct: w.dropPct }, now, fetchFn });
   }
-  const extraFlagged = await maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, nextMasterQuota: board.masterSubscriptionQuota, settings, now, fetchFn, skipPools: alertedPools });
+  const extraFlagged = await maybeDetectUnattributedQuotaDrop({
+    db,
+    prevMasterQuota,
+    nextMasterQuota: board.masterSubscriptionQuota,
+    settings,
+    now,
+    fetchFn,
+    skipPools: alertedPools,
+    preloadedMembers,
+    preloadedBuckets,
+    preloadedBucketsRange,
+  });
   await maybeRecordSoloQuotaSamples({
     db,
     nextMasterQuota: board.masterSubscriptionQuota,
     settings,
     now,
     fetchFn,
+    preloadedMembers,
+    preloadedBuckets,
+    preloadedBucketsRange,
   });
   const flaggedPools = new Set(alertedPools);
   if (extraFlagged) {
@@ -290,18 +317,26 @@ export async function invalidateOverlappingSoloSamples(db, { memberId, prevLastS
   const cutoff = now - SOLO_OVERLAP_INVALIDATE_MS;
   const prevSeen = Number(prevLastSeenAt) || 0;
   try {
-    for (const poolKey of pools) {
-      await db.run(
-        'DELETE FROM quota_solo_samples WHERE pool = ? AND member_id != ? AND detected_at >= ? AND window_end_at > ?',
-        [poolKey, memberId, cutoff, prevSeen],
-      );
-    }
+    const stmts = pools.map((poolKey) => ({
+      sql: 'DELETE FROM quota_solo_samples WHERE pool = ? AND member_id != ? AND detected_at >= ? AND window_end_at > ?',
+      params: [poolKey, memberId, cutoff, prevSeen],
+    }));
+    await runBatchedWrites(db, stmts);
   } catch {
     // Ignore when migration 0013 has not yet been applied.
   }
 }
 
-export async function maybeRecordSoloQuotaSamples({ db, nextMasterQuota, settings, now, fetchFn }) {
+export async function maybeRecordSoloQuotaSamples({
+  db,
+  nextMasterQuota,
+  settings,
+  now,
+  fetchFn,
+  preloadedMembers = null,
+  preloadedBuckets = null,
+  preloadedBucketsRange = null,
+}) {
   if (!nextMasterQuota?.configured) return;
   if (nextMasterQuota.source === 'manual') return;
 
@@ -317,14 +352,18 @@ export async function maybeRecordSoloQuotaSamples({ db, nextMasterQuota, setting
   }
   const baselineMap = new Map(baselineRows.map((r) => [r.pool, r]));
 
-  const activeMembers =
-    (await db.all('SELECT id, name, role, last_seen_at, expected_email_hash, last_account_status FROM members WHERE active = 1')) || [];
+  const activeMembers = Array.isArray(preloadedMembers)
+    ? preloadedMembers
+    : (await db.all(
+        'SELECT id, name, role, quota_pct, quota_pct_gemini, quota_pct_3p, last_seen_at, expected_email_hash, last_account_status FROM members WHERE active = 1',
+      )) || [];
   const activeIdSet = new Set(activeMembers.map((m) => m.id));
 
   const pools = [
     { key: 'gemini', winKey: 'gemini-weekly', labelZh: 'Gemini 周池', next: nextMasterQuota.gemini },
     { key: 'thirdParty', winKey: '3p-weekly', labelZh: 'Claude 周池', next: nextMasterQuota.thirdParty },
   ];
+  const baselineWriteStmts = [];
 
   for (const p of pools) {
     const nextPctRaw = p.next?.weeklyPct;
@@ -335,11 +374,17 @@ export async function maybeRecordSoloQuotaSamples({ db, nextMasterQuota, setting
     const nextObs = Number(nextMasterQuota.windowObservedAt?.[p.winKey] || nextMasterQuota.observedAt || nextMasterQuota.updatedAt || now);
     const cycleStartMs = Math.floor(((nextResetAt || nextObs) - 7 * DAY_MS) / HOUR_MS) * HOUR_MS;
 
-    const cycleRows =
-      (await db.all(
-        'SELECT member_id, model, input_tokens, output_tokens, cache_read_tokens, steps, est_usd FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
-        [cycleStartMs, now + HOUR_MS],
-      )) || [];
+    const canReusePreloaded =
+      Array.isArray(preloadedBuckets) &&
+      preloadedBucketsRange &&
+      cycleStartMs >= preloadedBucketsRange.startMs &&
+      now + HOUR_MS <= preloadedBucketsRange.endMs;
+    const cycleRows = canReusePreloaded
+      ? preloadedBuckets.filter((r) => r.bucket_hour_ms >= cycleStartMs && r.bucket_hour_ms <= now + HOUR_MS)
+      : (await db.all(
+          'SELECT member_id, model, input_tokens, output_tokens, cache_read_tokens, steps, est_usd FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
+          [cycleStartMs, now + HOUR_MS],
+        )) || [];
     const curTotals = {};
     for (const r of cycleRows) {
       if (!activeIdSet.has(r.member_id)) continue;
@@ -356,9 +401,9 @@ export async function maybeRecordSoloQuotaSamples({ db, nextMasterQuota, setting
       curTotals[r.member_id].steps += st;
     }
 
-    const saveBaseline = async () => {
-      await db.run(
-        `INSERT INTO quota_solo_baselines (pool, remaining_pct, reset_at, observed_at, member_totals_json, updated_at)
+    const queueBaselineSave = () => {
+      baselineWriteStmts.push({
+        sql: `INSERT INTO quota_solo_baselines (pool, remaining_pct, reset_at, observed_at, member_totals_json, updated_at)
          VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(pool) DO UPDATE SET
            remaining_pct = excluded.remaining_pct,
@@ -366,13 +411,13 @@ export async function maybeRecordSoloQuotaSamples({ db, nextMasterQuota, setting
            observed_at = excluded.observed_at,
            member_totals_json = excluded.member_totals_json,
            updated_at = excluded.updated_at`,
-        [p.key, nextPct, nextResetAt, nextObs, JSON.stringify(curTotals), now],
-      );
+        params: [p.key, nextPct, nextResetAt, nextObs, JSON.stringify(curTotals), now],
+      });
     };
 
     const base = baselineMap.get(p.key);
     if (!base) {
-      await saveBaseline();
+      queueBaselineSave();
       continue;
     }
 
@@ -385,7 +430,7 @@ export async function maybeRecordSoloQuotaSamples({ db, nextMasterQuota, setting
       (!baseReset && !nextResetAt && nextObs >= baseObs && nextObs - baseObs < 7 * DAY_MS);
 
     if (!sameCycle || nextPct > basePct + 0.5) {
-      await saveBaseline();
+      queueBaselineSave();
       continue;
     }
 
@@ -414,17 +459,22 @@ export async function maybeRecordSoloQuotaSamples({ db, nextMasterQuota, setting
     if (dropPct < SOLO_MIN_DROP_PCT) {
       // Allow small 1%–2% single-member drops to accumulate until >=3%; reset immediately if mixed or stale.
       if (activeReporters.length >= 2 || nextObs - baseObs > SOLO_MAX_BASELINE_AGE_MS) {
-        await saveBaseline();
+        queueBaselineSave();
       }
       continue;
     }
 
     // Meaningful drop (>= 3%): qualify as a clean solo window if strictly 1 member reported new usage
-    // and every other active member was online & not mismatch during the window.
+    // and every other active member with a share in this pool (or synced device) was online & not mismatch during the window.
     if (dropPct <= SOLO_MAX_DROP_PCT && nextObs > baseObs && activeMembers.length >= 2 && activeReporters.length === 1) {
       const solo = activeReporters[0];
-      const others = activeMembers.filter((m) => m.id !== solo.member.id);
-      const allOthersIdle = others.every((o) => {
+      const others = activeMembers.filter((m) => {
+        if (m.id === solo.member.id) return false;
+        // Skip never-synced 0%-share web-only members so they cannot block solo-rate sampling indefinitely.
+        if (memberPinnedQuotaPct(m, p.key) === 0 && !m.last_seen_at) return false;
+        return true;
+      });
+      const allOthersIdle = others.length > 0 && others.every((o) => {
         const isMismatch = Boolean(o.expected_email_hash && o.last_account_status === 'mismatch');
         if (isMismatch) return false;
         const seen = Number(o.last_seen_at) || 0;
@@ -435,26 +485,31 @@ export async function maybeRecordSoloQuotaSamples({ db, nextMasterQuota, setting
       if (allOthersIdle && solo.deltaUsd >= 0.05) {
         const usdPerPct = Math.round((solo.deltaUsd / dropPct) * 1000) / 1000;
         const tokensPerPct = Math.round(solo.deltaTokens / dropPct);
-        await db.run(
-          `INSERT INTO quota_solo_samples
-            (id, pool, member_id, member_name, drop_pct, delta_usd, delta_tokens, usd_per_pct, tokens_per_pct, window_start_at, window_end_at, detected_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            randomId('solo'),
-            p.key,
-            solo.member.id,
-            solo.member.name,
-            dropPct,
-            solo.deltaUsd,
-            solo.deltaTokens,
-            usdPerPct,
-            tokensPerPct,
-            baseObs,
-            nextObs,
-            now,
-          ],
-        );
-        await db.run('DELETE FROM quota_solo_samples WHERE detected_at < ?', [now - SOLO_RATE_WINDOW_DAYS * DAY_MS]);
+        await runBatchedWrites(db, [
+          {
+            sql: `INSERT INTO quota_solo_samples
+              (id, pool, member_id, member_name, drop_pct, delta_usd, delta_tokens, usd_per_pct, tokens_per_pct, window_start_at, window_end_at, detected_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            params: [
+              randomId('solo'),
+              p.key,
+              solo.member.id,
+              solo.member.name,
+              dropPct,
+              solo.deltaUsd,
+              solo.deltaTokens,
+              usdPerPct,
+              tokensPerPct,
+              baseObs,
+              nextObs,
+              now,
+            ],
+          },
+          {
+            sql: 'DELETE FROM quota_solo_samples WHERE detected_at < ?',
+            params: [now - SOLO_RATE_WINDOW_DAYS * DAY_MS],
+          },
+        ]);
 
         // Evaluate solo-rate peer baseline immediately and emit deduped alert when member is flagged
         const poolSamples =
@@ -510,25 +565,43 @@ export async function maybeRecordSoloQuotaSamples({ db, nextMasterQuota, setting
       }
     }
 
-    await saveBaseline();
+    queueBaselineSave();
+  }
+
+  if (baselineWriteStmts.length > 0) {
+    await runBatchedWrites(db, baselineWriteStmts);
   }
 }
 
-export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, nextMasterQuota, settings, now, fetchFn, skipPools = null }) {
+export async function maybeDetectUnattributedQuotaDrop({
+  db,
+  prevMasterQuota,
+  nextMasterQuota,
+  settings,
+  now,
+  fetchFn,
+  skipPools = null,
+  preloadedMembers = null,
+  preloadedBuckets = null,
+  preloadedBucketsRange = null,
+}) {
   if (!nextMasterQuota?.configured) return;
   if (nextMasterQuota.source === 'manual') return;
   const prevObs = Number(prevMasterQuota?.observedAt || prevMasterQuota?.updatedAt || 0);
   const prevUpd = Number(prevMasterQuota?.updatedAt || prevMasterQuota?.observedAt || 0);
   const nextObs = Number(nextMasterQuota.observedAt || nextMasterQuota.updatedAt || 0);
+  const unlimitedPools = new Set(normalizeUnlimitedQuotaPools(settings?.unlimitedQuotaPools));
 
   const pools = [
     { key: 'gemini', labelZh: 'Gemini 周额度', prev: prevMasterQuota?.gemini, next: nextMasterQuota.gemini },
     { key: 'thirdParty', labelZh: 'Claude 周额度', prev: prevMasterQuota?.thirdParty, next: nextMasterQuota.thirdParty },
   ];
 
-  const activeMembers = (await db.all(
-    'SELECT id, name, role, last_seen_at, expected_email_hash, last_account_status FROM members WHERE active = 1',
-  )) || [];
+  const activeMembers = Array.isArray(preloadedMembers)
+    ? preloadedMembers
+    : (await db.all(
+        'SELECT id, name, role, last_seen_at, expected_email_hash, last_account_status FROM members WHERE active = 1',
+      )) || [];
   const activeIdSet = new Set(activeMembers.map((m) => m.id));
   const DAY_MS = 24 * 3_600_000;
 
@@ -626,21 +699,25 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
         [poolKey, mode, Math.min(now, snapAt) - dedupMs],
       );
       if (recentSnap) return;
-      await db.run(
-        'INSERT OR IGNORE INTO quota_drop_snapshots (id, pool, mode, drop_pct, remaining_pct, reported_usd, member_states_json, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        [
-          id || randomId('drop'),
-          poolKey,
-          mode,
-          Math.round(Number(dropPct || 0) * 10) / 10,
-          Math.round(Number(remainingPct || 0) * 10) / 10,
-          roundUsd(reportedUsd || 0),
-          JSON.stringify(memberStates || []),
-          snapAt,
-        ],
-      );
-      // Opportunistically prune snapshots older than 90 days to keep D1 footprint tiny.
-      await db.run('DELETE FROM quota_drop_snapshots WHERE detected_at < ?', [now - 90 * DAY_MS]);
+      await runBatchedWrites(db, [
+        {
+          sql: 'INSERT OR IGNORE INTO quota_drop_snapshots (id, pool, mode, drop_pct, remaining_pct, reported_usd, member_states_json, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          params: [
+            id || randomId('drop'),
+            poolKey,
+            mode,
+            Math.round(Number(dropPct || 0) * 10) / 10,
+            Math.round(Number(remainingPct || 0) * 10) / 10,
+            roundUsd(reportedUsd || 0),
+            JSON.stringify(memberStates || []),
+            snapAt,
+          ],
+        },
+        {
+          sql: 'DELETE FROM quota_drop_snapshots WHERE detected_at < ?',
+          params: [now - 90 * DAY_MS],
+        },
+      ]);
     } catch {
       // Ignore if migration 0012 has not yet been applied on an older DB.
     }
@@ -648,6 +725,7 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
 
   const flaggedPools = new Set();
   for (const p of pools) {
+    if (unlimitedPools.has(p.key)) continue;
     if (skipPools && skipPools.has(p.key)) continue;
     const nextPctRaw = p.next?.weeklyPct;
     if (nextPctRaw === null || nextPctRaw === undefined) continue;
@@ -678,16 +756,26 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
 
       if (dropPct >= 8 && sameCycle) {
         const windowStart = Math.min(prevPoolObs, prevUpd || prevPoolObs);
-        const recentRows =
-          (await db.all(
-            'SELECT member_id, model, input_tokens, output_tokens, cache_read_tokens, est_usd FROM usage_buckets WHERE updated_at > ? AND updated_at != ? AND bucket_hour_ms >= ?',
-            [windowStart, prevUpd || prevObs, windowStart - 2 * 3_600_000],
-          )) || [];
+        const canReuseAcute =
+          Array.isArray(preloadedBuckets) &&
+          preloadedBucketsRange &&
+          windowStart - 2 * 3_600_000 >= preloadedBucketsRange.startMs;
+        const recentRows = canReuseAcute
+          ? preloadedBuckets.filter(
+              (r) =>
+                Number(r.updated_at) > windowStart &&
+                Number(r.updated_at) !== (prevUpd || prevObs) &&
+                Number(r.bucket_hour_ms) >= windowStart - 2 * 3_600_000,
+            )
+          : (await db.all(
+              'SELECT member_id, model, input_tokens, output_tokens, cache_read_tokens, est_usd FROM usage_buckets WHERE updated_at > ? AND updated_at != ? AND bucket_hour_ms >= ?',
+              [windowStart, prevUpd || prevObs, windowStart - 2 * 3_600_000],
+            )) || [];
         const reportedByMember = new Map();
         let poolWindowUsd = 0;
         for (const r of recentRows) {
           if (!activeIdSet.has(r.member_id)) continue;
-          if (classifyQuotaPoolForModel(r.model) !== p.key) continue;
+          if (classifyQuotaPoolForModel(normalizeModelName(r.model)) !== p.key) continue;
           const usd = computeBucketUsdServer(r, settings);
           poolWindowUsd += usd;
           reportedByMember.set(r.member_id, (reportedByMember.get(r.member_id) || 0) + usd);
@@ -771,11 +859,17 @@ export async function maybeDetectUnattributedQuotaDrop({ db, prevMasterQuota, ne
       if (consumedPct >= 20) {
         const HOUR_MS = 3_600_000;
         const cycleStartMs = Math.floor((nextResetAt - 7 * DAY_MS) / HOUR_MS) * HOUR_MS;
-        const cycleRows =
-          (await db.all(
-            'SELECT member_id, model, input_tokens, output_tokens, cache_read_tokens, est_usd FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
-            [cycleStartMs, now + HOUR_MS],
-          )) || [];
+        const canReuseCycle =
+          Array.isArray(preloadedBuckets) &&
+          preloadedBucketsRange &&
+          cycleStartMs >= preloadedBucketsRange.startMs &&
+          now + HOUR_MS <= preloadedBucketsRange.endMs;
+        const cycleRows = canReuseCycle
+          ? preloadedBuckets.filter((r) => r.bucket_hour_ms >= cycleStartMs && r.bucket_hour_ms <= now + HOUR_MS)
+          : (await db.all(
+              'SELECT member_id, model, input_tokens, output_tokens, cache_read_tokens, est_usd FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
+              [cycleStartMs, now + HOUR_MS],
+            )) || [];
         const reportedByMember = new Map();
         let cyclePoolUsd = 0;
         for (const r of cycleRows) {

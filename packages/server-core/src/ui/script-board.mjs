@@ -1240,7 +1240,7 @@ function renderMemberRows(d) {
     const dotCls = presence === 'online' ? 'on' : presence === 'idle' ? 'idle' : 'off';
     const presenceLbl = presence === 'online' ? t('online') : presence === 'idle' ? t('idle') : t('offline');
     const onlineWinMin = Number(d.summary?.onlineWindowMinutes) || 15;
-    const offlineAlertHrs = Number(d.settings?.offlineAlertHours) || 48;
+    const offlineAlertHrs = Number(d.rules?.offlineAlertHours) || 48;
     const presenceTip = presence === 'online'
       ? (lang === 'zh' ? '近 ' + onlineWinMin + ' 分钟内有同步' : 'Synced within ' + onlineWinMin + 'm')
       : presence === 'idle'

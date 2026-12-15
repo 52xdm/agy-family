@@ -17,6 +17,7 @@ import {
   RECENT_CLIENT_VERSIONS,
   resolveEffectiveMinClientVersion,
   runBatchedWrites,
+  runBatchRead,
   safeDecodeURIComponent,
   SERVER_VERSION,
   UPSERT_SUBSCRIPTION_QUOTA_SQL,
@@ -34,6 +35,7 @@ import {
   buildEffectivePricingTable,
   checkOfflineMembersAndAlert,
   computeCreditsReconciliation,
+  computeMemberCapsFromBuckets,
   computeMemberCapsSnapshot,
   evaluateMemberLockState,
   getPeriodWindow,
@@ -44,6 +46,7 @@ import {
   normalizeMemberLockMode,
   normalizeSubscriptionQuotaPayload,
   normalizeUnlimitedQuotaPools,
+  reconcileFamilySubscriptionQuota,
   resolveFamilyPoolQuotas,
   resolveFamilyQuotas,
   roundQuotaDisplayPct,
@@ -186,6 +189,18 @@ function parseMemberQuotaInputs(body) {
   return { parsed, error: '' };
 }
 
+function parseOptionalUsdCap(rawVal) {
+  if (rawVal === undefined) return { provided: false, value: undefined, error: '' };
+  if (rawVal === null || (typeof rawVal === 'string' && rawVal.trim() === '')) {
+    return { provided: true, value: null, error: '' };
+  }
+  const n = Number(rawVal);
+  if (!Number.isFinite(n) || n < 0) {
+    return { provided: true, value: null, error: 'USD 上限必须为非负有效数字。' };
+  }
+  return { provided: true, value: Math.round(n * 100) / 100, error: '' };
+}
+
 const UPGRADE_COOLDOWN_MS = 30_000;
 const upgradeCooldownByDb = new WeakMap();
 
@@ -215,7 +230,14 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     const activeMemberRows = (membersRows || []).filter((m) => m.active);
     const resolvedQuotas = resolveFamilyQuotas(activeMemberRows);
     const resolvedPoolQuotas = resolveFamilyPoolQuotas(activeMemberRows);
-    const overviewBoard = await buildBoardPayload(db, { period: 'today', envDefaults, now });
+    const overviewRaw = {};
+    const overviewBoard = await buildBoardPayload(db, {
+      period: 'today',
+      envDefaults,
+      now,
+      preloadedSettings: settings,
+      outRaw: overviewRaw,
+    });
     const boardMemberById = new Map((overviewBoard.members || []).map((bm) => [bm.id, bm]));
     let deviceRows = [];
     try {
@@ -266,10 +288,13 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         deviceCount: versionDeviceCounts.get(version) || 0,
         isServerLatest: version === SERVER_VERSION,
       }));
-    const members = await Promise.all((membersRows || []).map(async (m) => {
+    const members = (membersRows || []).map((m) => {
       const q = resolvedQuotas.get(m.id);
       const bm = boardMemberById.get(m.id) || null;
-      const mCaps = m.active ? await computeMemberCapsSnapshot(db, m, settings, now) : { capStatus: 'ok', capReason: '' };
+      const mCaps = m.active
+        ? overviewRaw.capsByMemberId?.get(m.id) ||
+          computeMemberCapsFromBuckets(overviewRaw.buckets || [], m, settings, now)
+        : { capStatus: 'ok', capReason: '' };
       const mResetAt = bm?.subscriptionUsage?.[bm?.limitingQuotaPool || 'gemini']?.resetAt || overviewBoard.summary.quotaResetAt || null;
       const lock = evaluateMemberLockState({
         member: m,
@@ -297,28 +322,29 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         versionReports: reports.get(m.id) || [],
         devices: devicesByMember.get(m.id) || [],
       };
-    }));
-    const snapshots = await db.all(
-      'SELECT id, balance, note, recorded_at FROM credit_snapshots ORDER BY recorded_at DESC LIMIT 20',
-    );
-    const alerts = await db.all(
-      'SELECT alert_key, kind, summary, sent_at FROM alert_log ORDER BY sent_at DESC LIMIT 20',
-    );
-    let integrityEvents = [];
-    try {
-      integrityEvents = await db.all(
-        'SELECT id, member_id, member_name, kind, severity, summary, detected_at FROM integrity_events ORDER BY detected_at DESC LIMIT 30',
-      );
-    } catch {
-      integrityEvents = [];
-    }
-    const masterSubscriptionQuota = await loadMasterSubscriptionQuota(db, now);
+    });
+    const [snapshots, alerts, integrityEvents, activeVersionBlockedRows] = await runBatchRead(db, [
+      { sql: 'SELECT id, balance, note, recorded_at FROM credit_snapshots ORDER BY recorded_at DESC LIMIT 20', optional: true },
+      { sql: 'SELECT alert_key, kind, summary, sent_at FROM alert_log ORDER BY sent_at DESC LIMIT 20', optional: true },
+      {
+        sql: 'SELECT id, member_id, member_name, device_id, kind, severity, summary, detected_at FROM integrity_events ORDER BY detected_at DESC LIMIT 30',
+        optional: true,
+      },
+      {
+        sql: 'SELECT member_id, device_id, blocked_version FROM device_version_state WHERE blocked_at IS NOT NULL AND success_at IS NULL',
+        optional: true,
+      },
+    ]);
+    const masterSubscriptionQuota = await loadMasterSubscriptionQuota(db, now, activeMemberRows);
     const auditDiagnostics = await buildAdminAuditDiagnostics(db, {
       members,
       settings,
       masterSubscriptionQuota,
       integrityEvents,
+      activeVersionBlockedRows,
       now,
+      preloadedBuckets: overviewRaw.buckets,
+      preloadedBucketsRange: overviewRaw.bucketsRange,
     });
     return adminJsonRes({
       settings: sanitizeAdminSettings(settings),
@@ -386,9 +412,14 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     const emailHint = emailParsed.action === 'set' ? emailParsed.hint : null;
     const emailAddress = emailParsed.action === 'set' ? emailParsed.email : null;
     const initAccountStatus = expectedEmailHash ? 'unknown' : 'unbound';
-    const dailyCap = body.dailyCapUsd === null || body.dailyCapUsd === undefined ? null : Math.max(0, Number(body.dailyCapUsd));
-    const weeklyCap = body.weeklyCapUsd === null || body.weeklyCapUsd === undefined ? null : Math.max(0, Number(body.weeklyCapUsd));
-    const cycleCap = body.cycleCapUsd === null || body.cycleCapUsd === undefined ? null : Math.max(0, Number(body.cycleCapUsd));
+    const dailyCapParsed = parseOptionalUsdCap(body.dailyCapUsd);
+    const weeklyCapParsed = parseOptionalUsdCap(body.weeklyCapUsd);
+    const cycleCapParsed = parseOptionalUsdCap(body.cycleCapUsd);
+    const capErr = dailyCapParsed.error || weeklyCapParsed.error || cycleCapParsed.error;
+    if (capErr) return adminJsonRes({ error: capErr }, 400);
+    const dailyCap = dailyCapParsed.provided ? dailyCapParsed.value : null;
+    const weeklyCap = weeklyCapParsed.provided ? weeklyCapParsed.value : null;
+    const cycleCap = cycleCapParsed.provided ? cycleCapParsed.value : null;
     const settings = await loadSettings(db, envDefaults);
     const usageSinceParsed = parseUsageSinceInput(body.usageSince, { timezoneOffsetMin: settings.timezoneOffsetMin, now });
     if (usageSinceParsed.error) {
@@ -586,9 +617,14 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       }
       const quotaProvided = Object.values(quotaInputs.parsed).some((res) => res.provided);
       const nextQuotaPct = nextQuota.quota_pct;
-      const nextDaily = body.dailyCapUsd === undefined ? existing.daily_cap_usd : body.dailyCapUsd === null ? null : Math.max(0, Number(body.dailyCapUsd));
-      const nextWeekly = body.weeklyCapUsd === undefined ? existing.weekly_cap_usd : body.weeklyCapUsd === null ? null : Math.max(0, Number(body.weeklyCapUsd));
-      const nextCycle = body.cycleCapUsd === undefined ? existing.cycle_cap_usd : body.cycleCapUsd === null ? null : Math.max(0, Number(body.cycleCapUsd));
+      const nextDailyParsed = parseOptionalUsdCap(body.dailyCapUsd);
+      const nextWeeklyParsed = parseOptionalUsdCap(body.weeklyCapUsd);
+      const nextCycleParsed = parseOptionalUsdCap(body.cycleCapUsd);
+      const patchCapErr = nextDailyParsed.error || nextWeeklyParsed.error || nextCycleParsed.error;
+      if (patchCapErr) return adminJsonRes({ error: patchCapErr }, 400);
+      const nextDaily = nextDailyParsed.provided ? nextDailyParsed.value : existing.daily_cap_usd;
+      const nextWeekly = nextWeeklyParsed.provided ? nextWeeklyParsed.value : existing.weekly_cap_usd;
+      const nextCycle = nextCycleParsed.provided ? nextCycleParsed.value : existing.cycle_cap_usd;
       const nextActive = body.active === undefined ? existing.active : body.active ? 1 : 0;
 
       const quotaOrActivationChanging = quotaProvided || (Boolean(nextActive) && !existing.active);
@@ -753,6 +789,11 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         } catch {
           // Ignore when table is absent in minimal fixtures.
         }
+        try {
+          await db.run('UPDATE quota_pool_changes SET covered_pct = NULL, covered_at = NULL, covered_usd = NULL');
+        } catch {
+          // Ignore on pre-0018 DBs before covered_* columns exist.
+        }
       }
       return adminJsonRes({
         ok: true,
@@ -793,6 +834,11 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         await db.run('DELETE FROM quota_solo_samples WHERE member_id = ?', [id]);
       } catch {
         // Ignore when table not yet created.
+      }
+      try {
+        await db.run('UPDATE quota_pool_changes SET covered_pct = NULL, covered_at = NULL, covered_usd = NULL');
+      } catch {
+        // Ignore on pre-0018 DBs before covered_* columns exist.
       }
       return adminJsonRes({ ok: true, deleted: id });
     }
@@ -895,9 +941,13 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         400,
       );
     }
-    const mgr = await db.get(
-      "SELECT id, expected_email_hash, email_address, email_hint, name FROM members WHERE role = 'manager' AND active = 1 LIMIT 1",
-    );
+    const [activeMembersPre, prevQuotaRows] = await runBatchRead(db, [
+      {
+        sql: 'SELECT id, name, role, expected_email_hash, email_address, email_hint, last_account_status, active FROM members WHERE active = 1',
+      },
+      { sql: 'SELECT * FROM subscription_quotas', optional: true },
+    ]);
+    const mgr = (activeMembersPre || []).find((m) => m.role === 'manager') || null;
     const incomingHashRaw = String(body?.emailHash || '').trim().toLowerCase();
     const incomingHash = /^[a-f0-9]{64}$/.test(incomingHashRaw) ? incomingHashRaw : '';
     const mgrHash = String(mgr?.expected_email_hash || '').trim().toLowerCase();
@@ -915,20 +965,44 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       ...norm,
       accountLabel: norm.accountLabel || mgr?.email_address || mgr?.email_hint || mgr?.name || '',
     };
-    const prevMasterQuota = await loadMasterSubscriptionQuota(db, now);
+    const prevMasterQuota = reconcileFamilySubscriptionQuota(prevQuotaRows || [], activeMembersPre || [], now)
+      .masterSubscriptionQuota;
     await db.run(
       UPSERT_SUBSCRIPTION_QUOTA_SQL,
       buildSubscriptionQuotaParams('master', mgr?.id || null, normWithLabel, now),
     );
     const settings = await loadSettings(db, envDefaults);
-    const masterSubscriptionQuota = await loadMasterSubscriptionQuota(db, now);
+    const masterSubscriptionQuota = await loadMasterSubscriptionQuota(db, now, activeMembersPre || []);
     await recordPoolChanges(db, prevMasterQuota, masterSubscriptionQuota);
     await maybeAlertLowMasterQuota({ db, masterQuota: masterSubscriptionQuota, settings, now, fetchFn });
     if (masterSubscriptionQuota?.configured) {
-      let todayBoard = await buildBoardPayload(db, { period: 'today', envDefaults, now });
-      const flaggedPools = await reportQuotaChange({ db, board: todayBoard, prevMasterQuota, settings, now, fetchFn });
+      const boardRaw = {};
+      let todayBoard = await buildBoardPayload(db, {
+        period: 'today',
+        envDefaults,
+        now,
+        preloadedSettings: settings,
+        outRaw: boardRaw,
+      });
+      const flaggedPools = await reportQuotaChange({
+        db,
+        board: todayBoard,
+        prevMasterQuota,
+        settings,
+        now,
+        fetchFn,
+        preloadedMembers: boardRaw.membersRaw,
+        preloadedBuckets: boardRaw.buckets,
+        preloadedBucketsRange: boardRaw.bucketsRange,
+      });
       if (flaggedPools && flaggedPools.size > 0) {
-        todayBoard = await buildBoardPayload(db, { period: 'today', envDefaults, now });
+        todayBoard = await buildBoardPayload(db, {
+          period: 'today',
+          envDefaults,
+          now,
+          preloadedSettings: settings,
+          outRaw: boardRaw,
+        });
       }
       if (todayBoard.summary.quotaMode === 'subscription') {
         await recordCoveredWatermarks(db, todayBoard, { skipPools: flaggedPools });
@@ -940,7 +1014,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
           targetMembers: todayBoard.members || [],
           settings,
           dateKey: dayWin.dateKey,
-          weekKey: weekWin.dateKey,
+          weekKey: weekWin.windowKey,
           now,
           fetchFn,
         });
@@ -1066,7 +1140,8 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     if (!check.ok) {
       return adminJsonRes({ error: `部署 Hook 地址安全校验未通过：${check.error}` }, 400);
     }
-    const lastTrigger = upgradeCooldownByDb.get(db) || 0;
+    const cooldownKey = db?.d1Ref || db;
+    const lastTrigger = upgradeCooldownByDb.get(cooldownKey) || 0;
     const waitMs = UPGRADE_COOLDOWN_MS - (now - lastTrigger);
     if (lastTrigger > 0 && waitMs > 0) {
       const retrySec = Math.max(1, Math.ceil(waitMs / 1000));
@@ -1106,7 +1181,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     if (!res.ok) {
       return adminJsonRes({ error: `部署 Hook 返回 HTTP ${res.status}，请检查 Hook URL 或 Token 是否有效。` }, 502);
     }
-    upgradeCooldownByDb.set(db, now);
+    upgradeCooldownByDb.set(cooldownKey, now);
     let targetHost = '';
     try {
       targetHost = new URL(check.url).hostname;

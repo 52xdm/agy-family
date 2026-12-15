@@ -1041,6 +1041,7 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
     z-index: 50;
   }
   .overlay.open { display: flex; }
+  #upgradeOverlay { z-index: 60; }
   html.modal-open,
   body.modal-open {
     overflow: hidden !important;

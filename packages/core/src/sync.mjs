@@ -224,6 +224,13 @@ export async function buildSyncPayload({
       ? { ...syncedHashes, ...diff.nextSyncedHashes }
       : diff.nextSyncedHashes;
 
+  // Old bound scans could carry Orca totals into later mismatch and delta syncs.
+  if (cleanExpected) {
+    for (const map of [nextSyncedHashes, attr.nextLedger.lastRaw, attr.nextLedger.excluded]) {
+      for (const key of Object.keys(map)) if (key.split('|', 2)[1] === 'orca') delete map[key];
+    }
+  }
+
   const effectiveStatus =
     diff.buckets.length > 0 && cleanExpected && attr.accountStatus === 'mismatch'
       ? 'verified'

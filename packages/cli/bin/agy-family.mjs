@@ -202,7 +202,7 @@ Join a Family Group (Member — supports multiple bound family groups on one dev
   agy-family sync [--group <name|index>] [--dry-run] [--watch] [--full] [--refresh-quota] [--no-probe] [--trust-hosted] [--quiet]
                                                 Sync local usage across all joined groups and upload personal 5h/weekly quota
   agy-family trust-hosted [on|off|status] [--group <name|index>]
-                                                Allow/disallow unverified Keychain-backed Orca/T3/ACP stores under bound-account mode
+                                                Trust unverified T3 Code/ACP stores for bound accounts. Orca history stays excluded.
   agy-family status [--period today|7d|cycle|30d] [--group <name|index>] [--url <url>] [--view-key <key>]
                                                 View your quota progress and family leaderboard
   agy-family audit [group]                      Inspect the exact last transmitted JSON payload
@@ -349,6 +349,14 @@ async function runMasterQuotaSync({
   return res;
 }
 
+function hostedSkipNotice(stats) {
+  const sources = stats.skippedHostedSources;
+  const advice = sources.includes('orca')
+    ? 'Orca history lacks account attribution. Trust settings cannot verify it.'
+    : 'If you use your family account there, run "agy-family trust-hosted on".';
+  return `ℹ Skipped ${stats.skippedHostedDbs} unverified hosted DB(s) (${sources.join(', ') || 'hosted'}) under bound-account mode. ${advice}`;
+}
+
 function runSyncOnce(options) {
   if (options.dryRun) return uploadUsage(options);
   const home = options.home || homedir();
@@ -457,10 +465,7 @@ async function uploadUsage({
       `\n[dry-run] Scanned ${scan.scannedDbs} updated + ${scan.cachedDbs} cached DBs -> ${payload.buckets.length} hourly buckets (account: ${stats.accountStatus}, nothing sent).`,
     );
     if (stats.skippedHostedDbs > 0) {
-      const srcList = stats.skippedHostedSources.join(', ') || 'hosted';
-      console.error(
-        `ℹ Skipped ${stats.skippedHostedDbs} unverified hosted DB(s) (${srcList}) under bound-account mode. If you use your family account there, run "agy-family trust-hosted on".`,
-      );
+      console.error(hostedSkipNotice(stats));
     }
     return null;
   }
@@ -566,10 +571,7 @@ async function uploadUsage({
       `${logPrefix}✓ Synced ${res.acceptedBuckets}/${stats.totalBuckets} buckets (${payload.syncMode}) as "${m.name || cfg.memberName || 'member'}"${acctNote} · ${quotaSummary}`,
     );
     if (stats.skippedHostedDbs > 0) {
-      const srcList = stats.skippedHostedSources.join(', ') || 'hosted';
-      console.log(
-        `${logPrefix}ℹ Skipped ${stats.skippedHostedDbs} unverified hosted DB(s) (${srcList}) under bound-account mode. If you use your family account there, run "agy-family trust-hosted on".`,
-      );
+      console.log(logPrefix + hostedSkipNotice(stats));
     }
     if (m.quotaStatus === 'over') {
       const msg = isZeroQuota
@@ -961,8 +963,8 @@ async function main() {
       });
       console.log(
         enabled
-          ? '✓ Enabled trustHostedSources: Keychain-backed Orca/T3/ACP stores will follow your active account attribution ledger.'
-          : '✓ Disabled trustHostedSources: only token-verified hosted stores will be included under bound-account mode.',
+          ? '✓ Enabled trustHostedSources: T3/ACP stores follow your active account ledger. Bound accounts still skip Orca history.'
+          : '✓ Disabled trustHostedSources: bound accounts include only token-verified T3/ACP stores and skip Orca history.',
       );
       return;
     }

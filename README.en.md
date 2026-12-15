@@ -122,6 +122,10 @@ Usage syncs automatically after each turn, and you can use zero-token `/family` 
 - `/family audit` — inspect exact last uploaded JSON payload
 - `/family sync` · `agy-family update` · `agy-family uninstall` — manual sync / upgrade / uninstall
 
+> **Members bound to a Google account**: Orca conversation databases currently cannot identify the account responsible for each usage record. The client skips Orca usage, including unsent records from older clients. Signing in, running `trust-hosted on`, or passing `sync --trust-hosted` cannot override this restriction. Other sources and unbound members are unaffected. Upgrade the client on each device. Older clients may still report mixed usage. Previously stored usage remains unchanged.
+>
+> If you previously reported Orca usage, the first complete sync after upgrading may trigger a database deletion or missing session alert as step or session counts fall. Other sources can still sync. Check the actual changes on the device before dismissing an alert.
+
 ### 4. Let AI Deploy &amp; Manage for You (Agent Skill)
 
 Install into Antigravity / Claude Code / Codex / Cursor ([`skills/agy-family/SKILL.md`](./skills/agy-family/SKILL.md)):

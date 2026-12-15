@@ -122,6 +122,10 @@ agy-family join "agyfam://join?d=..."
 - `/family audit` — 查看最近一次上报的原始 JSON（验证无隐私）
 - `/family sync` · `agy-family update` · `agy-family uninstall` — 手动同步 / 一键升级 / 彻底卸载
 
+> **已绑定 Google 账号的成员**：目前 Orca 的会话库无法证明每条用量产生时使用的账号，因此会跳过 Orca 用量，包括旧版未发出的记录。当前登录账号、`trust-hosted on` 和 `sync --trust-hosted` 都不能解除此限制。其他来源和未绑定成员不受影响。请升级各设备的客户端，旧版仍可能上报混合用量。已入库的历史统计会保留。
+>
+> 如果此前上报过 Orca 用量，升级后首次完整同步时，累计步数或会话数减少可能触发删库或会话消失告警。其他来源仍可正常同步。请结合设备上的实际会话变化核实告警。
+
 ### 4. 让 AI 帮你部署与管理（Agent Skill）
 
 一行安装到 Antigravity / Claude Code / Codex / Cursor（[`skills/agy-family/SKILL.md`](./skills/agy-family/SKILL.md)）：

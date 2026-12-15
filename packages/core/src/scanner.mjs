@@ -271,8 +271,10 @@ function reconcileHostedSteps(files, previous, roots) {
   reconcileHostedSource('acp', new Set(['acp']), files, previous, roots);
 }
 
-function inferHostedSourceFromRealPath(realDir) {
+function inferHostedSourceFromRealPath(realDir, includeCrossVolume = true) {
   const norm = String(realDir || '').replace(/\\/g, '/').toLowerCase();
+  // Windows cross-volume slots can outlive their original Orca profile.
+  if (includeCrossVolume && /\/\.gemini\/sessions\/[a-f0-9]{32}\/conversations(?:\/[^/]+)?$/.test(norm)) return 'orca';
   if (/\/agy-sessions\/[a-f0-9]{32}\/conversations(?:\/[^/]+)?$/i.test(norm)) return 'orca';
   if (/\/antigravity-(?:agy-)?chat\/antigravity-acp\/conversations(?:\/[^/]+)?$/i.test(norm)) return 'orca';
   if (/\/providers\/antigravity\/[a-f0-9]{64}\/antigravity-acp\/conversations(?:\/[^/]+)?$/i.test(norm)) return 't3code';
@@ -284,13 +286,18 @@ export function hasLocalHostedConversationDbs(home = homedir(), opts = {}) {
   const roots = defaultConversationRoots(home, opts);
   for (const root of roots) {
     try {
-      if (!isHostedUsageSource(root.source)) {
-        const inferred = inferHostedSourceFromRealPath(realpathSync.native(root.dir));
-        if (!inferred) continue;
-      }
-      const files = readdirSync(root.dir, { withFileTypes: true });
-      if (files.some((f) => f.name.endsWith('.db') && (f.isFile() || f.isSymbolicLink()))) {
-        return true;
+      const hosted = isHostedUsageSource(root.source) || inferHostedSourceFromRealPath(realpathSync.native(root.dir));
+      for (const file of readdirSync(root.dir, { withFileTypes: true })) {
+        if (!file.name.endsWith('.db')) continue;
+        if (hosted && (file.isFile() || file.isSymbolicLink())) return true;
+        // An individual link can be the only local sign that the server binding needs refreshing.
+        if (file.isSymbolicLink()) {
+          try {
+            if (inferHostedSourceFromRealPath(realpathSync.native(join(root.dir, file.name))) === 'orca') return true;
+          } catch {
+            // A dangling link must not hide later entries.
+          }
+        }
       }
     } catch {
       // Ignore missing or unreadable directories in this fast preflight check.
@@ -370,6 +377,7 @@ export async function scanLocalUsage({
   // A shared inode or symlink pointing to a hosted frontend store retains its hosted classification,
   // while benign symlinks (e.g. dotfile managers or macOS /tmp -> /private/tmp) stay native.
   const physicalRoots = new Map();
+  const priority = source => cleanExpected && source === 'orca' ? 2 : Number(isHostedUsageSource(source));
   function rootError(err, source) {
     if (err.code === 'ENOENT') return;
     if (cleanExpected && isHostedUsageSource(source)) hostedDiscoverySkipped = true;
@@ -378,14 +386,13 @@ export async function scanLocalUsage({
   for (const root of targetRoots) {
     try {
       const realDir = realpathSync.native(root.dir);
-      const inferredHosted = !isHostedUsageSource(root.source)
-        ? inferHostedSourceFromRealPath(realDir)
-        : null;
-      const effectiveRoot = inferredHosted ? { ...root, source: inferredHosted, dir: realDir } : root;
+      const physicalSource = inferHostedSourceFromRealPath(realDir, Boolean(cleanExpected));
+      const effectiveRoot = priority(physicalSource) > priority(root.source)
+        ? { ...root, source: physicalSource, dir: realDir } : root;
       const directory = statSync(effectiveRoot.dir, { bigint: true });
       const id = directory.ino ? directory.dev + ':' + directory.ino : realDir;
       const existing = physicalRoots.get(id);
-      if (!existing || (!isHostedUsageSource(existing.source) && isHostedUsageSource(effectiveRoot.source))) {
+      if (!existing || priority(effectiveRoot.source) > priority(existing.source)) {
         physicalRoots.set(id, effectiveRoot);
       }
     } catch (err) {
@@ -394,12 +401,24 @@ export async function scanLocalUsage({
   }
 
   // Evaluate hosted roots before native roots so hardlinked/aliased hosted DBs cannot leak into native scans.
-  const orderedRoots = [...physicalRoots.values()].sort(
-    (a, b) => Number(isHostedUsageSource(b.source)) - Number(isHostedUsageSource(a.source)),
-  );
+  const orderedRoots = [...physicalRoots.values()].sort((a, b) => priority(b.source) - priority(a.source));
 
   for (const { source, dir, rootId = '' } of orderedRoots) {
-    if (sourceFilter !== 'all' && source !== sourceFilter) continue;
+    // Orca exposes no historical account proof. Reserve its inodes even on filtered scans
+    // so a hard link in a trusted or native directory cannot bypass the exclusion.
+    const excludeOrca = cleanExpected && source === 'orca';
+    if (!excludeOrca && sourceFilter !== 'all' && source !== sourceFilter) continue;
+    function reserveSkippedFile(file) {
+      try {
+        const path = join(dir, file);
+        const st = statSync(path, { bigint: true });
+        const fid = st.ino ? `${st.dev}:${st.ino}` : realpathSync.native(path);
+        if (excludeOrca) seenFileIds.add(fid);
+        else skippedHostedFileIds.add(fid);
+      } catch {
+        // Ignore transient disappearance.
+      }
+    }
     let filenames = [];
     try {
       const files = readdirSync(dir, { withFileTypes: true });
@@ -408,8 +427,11 @@ export async function scanLocalUsage({
         if (!file.name.endsWith('.db')) continue;
         if (!file.isFile() && !file.isSymbolicLink()) continue;
         if (isHostedUsageSource(source) && file.isSymbolicLink()) continue;
-        // A staged Orca migration still has its original database in another root.
-        if (source === 'orca' && names.has(file.name + '.migrating')) continue;
+        // Bound scans must reserve even staged Orca inodes before a native alias is visited.
+        if (source === 'orca' && names.has(file.name + '.migrating')) {
+          if (excludeOrca) reserveSkippedFile(file.name);
+          continue;
+        }
         filenames.push(file.name);
       }
       readableRoots++;
@@ -419,31 +441,20 @@ export async function scanLocalUsage({
     }
 
     if (cleanExpected && isHostedUsageSource(source)) {
-      const rootAuth = inspectHostedRootAuth(dir);
-      const recordSkippedFileIds = () => {
-        for (const file of filenames) {
-          try {
-            const st = statSync(join(dir, file), { bigint: true });
-            const fid = st.ino ? `${st.dev}:${st.ino}` : realpathSync.native(join(dir, file));
-            skippedHostedFileIds.add(fid);
-          } catch {
-            // Ignore transient disappearance.
-          }
-        }
-      };
+      const rootAuth = excludeOrca ? { kind: 'unverified' } : inspectHostedRootAuth(dir);
       if (rootAuth.kind === 'non-oauth') {
         // Explicit API key / Agent Platform profile: never part of the Google Family subscription pool.
-        recordSkippedFileIds();
+        filenames.forEach(reserveSkippedFile);
         continue;
       }
       if (rootAuth.kind === 'oauth') {
         if (rootAuth.emailHash !== cleanExpected) {
           // Verified to belong to a different Google account.
-          recordSkippedFileIds();
+          filenames.forEach(reserveSkippedFile);
           continue;
         }
         verifiedHostedSources.add(source);
-      } else if (trustHostedSources) {
+      } else if (trustHostedSources && !excludeOrca) {
         // Keychain-backed hosted store explicitly opted in by the user; filtered via account-ledger.
         unverifiedHostedSources.add(source);
       } else {
@@ -451,7 +462,7 @@ export async function scanLocalUsage({
         if (filenames.length > 0) {
           skippedHostedDbs += filenames.length;
           skippedHostedSources.add(source);
-          recordSkippedFileIds();
+          filenames.forEach(reserveSkippedFile);
         }
         continue;
       }
@@ -465,11 +476,18 @@ export async function scanLocalUsage({
         stat = statSync(fullPath);
         const biStat = statSync(fullPath, { bigint: true });
         fileId = biStat.ino ? `${biStat.dev}:${biStat.ino}` : realpathSync.native(fullPath);
-        if (!isHostedUsageSource(source) && cleanExpected && !trustHostedSources) {
-          if (skippedHostedFileIds.has(fileId)) continue;
+        if (seenFileIds.has(fileId)) continue;
+        if (!isHostedUsageSource(source) && cleanExpected) {
+          if (!trustHostedSources && skippedHostedFileIds.has(fileId)) continue;
           const realFile = realpathSync.native(fullPath);
           const inferredFileHosted = inferHostedSourceFromRealPath(realFile);
-          if (inferredFileHosted) {
+          if (inferredFileHosted === 'orca') {
+            skippedHostedDbs += 1;
+            skippedHostedSources.add('orca');
+            seenFileIds.add(fileId);
+            continue;
+          }
+          if (inferredFileHosted && !trustHostedSources) {
             const fileAuth = inspectHostedRootAuth(dirname(realFile));
             if (fileAuth.kind !== 'oauth' || fileAuth.emailHash !== cleanExpected) {
               if (fileAuth.kind === 'unverified') {
@@ -484,7 +502,6 @@ export async function scanLocalUsage({
         complete = false;
         continue;
       }
-      if (seenFileIds.has(fileId)) continue;
       seenFileIds.add(fileId);
       totalDbFiles += 1;
 

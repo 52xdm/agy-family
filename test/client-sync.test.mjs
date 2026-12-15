@@ -354,13 +354,20 @@ test('CLI and hook confirm binding before first hosted sync, preserve native cov
     assert.equal(usage[0].body.odometer.dbFiles, 1);
     assert.equal(usage[0].body.odometer.allTimeSteps, 1);
     assert.equal(typeof usage[0].body.usageThroughAt, 'number');
-    if (!hook) assert.match(out.stdout, /Skipped 1 unverified hosted DB\(s\) \(orca\)/);
+    if (!hook) {
+      assert.match(out.stdout, /Skipped 1 unverified hosted DB\(s\) \(orca\)/);
+      assert.doesNotMatch(out.stdout, /trust-hosted on/);
+    }
 
     // Subsequent syncs on an already-bound client do not waste an extra /api/auth/me round-trip.
     available = false;
     requests.length = 0;
-    await runCli(home, origin, ['sync', '--no-probe']);
-    assert.deepEqual(requests.map((r) => r.path), ['/api/sync']);
+    await runCli(home, origin, ['trust-hosted', 'on']);
+    await runCli(home, origin, ['sync', '--no-probe', '--full']);
+    await runCli(home, origin, ['trust-hosted', 'off']);
+    await runCli(home, origin, ['sync', '--no-probe', '--full', '--trust-hosted']);
+    assert.deepEqual(requests.map((r) => r.path), ['/api/sync', '/api/sync']);
+    for (const { body } of requests) assert.deepEqual(body.buckets.map(b => b.source), ['desktop']);
     available = true;
   }
   for (const hook of [false, true]) {
@@ -518,6 +525,36 @@ test('saved usage stays scoped to the original binding, member and device', asyn
         } });
       assert.deepEqual(sent, [bucket]);
     }
+  }
+});
+
+test('bound upgrade excludes old Orca retries and replay floors while preserving partial native ACKs', async t => {
+  for (const legacy of [false, true]) {
+    const home = profile(t);
+    const dir = clientConfigDir(home);
+    const hash = hashEmailSha256('fixture@family.test');
+    const cfg = { url: 'https://board.test', token: 'fixture', syncScope: 'scope', memberId: 'one', joinedAt: 1, expectedEmailHash: hash };
+    const hourMs = Date.now();
+    const account = { status: 'verified', emailHash: hash };
+    const buckets = ['orca', 'cli', 'desktop'].map(source => ({ hourMs, source, model: 'fixture', inputTokens: 101, steps: 1 }));
+    const scope = JSON.stringify(['scope', 'one', 'device', hash]);
+    const save = (name, value) => writeFileSync(join(dir, name + '.json'), JSON.stringify(value));
+    const payload = { deviceId: 'device', account, buckets: [] };
+    if (legacy) {
+      save('last-payload', { ...payload, syncedAt: 5, buckets });
+      save('last-result', { blockedByMinVersion: true, versionBlockedAt: 6 });
+    } else {
+      save('pending-buckets', { scope, buckets });
+    }
+    save('replay-totals', { scope, buckets: { [`${hourMs}|orca|fixture`]: { bucket: buckets[0], rows: null } } });
+    for (const expected of [['cli', 'desktop'], ['desktop'], []]) {
+      await pushClientSync({ home, cfg, payload, nextSyncedHashes: {}, fetchFn: async (_, opts) => {
+        assert.deepEqual(JSON.parse(opts.body).buckets.map(b => b.source), expected);
+        return Response.json({ ok: true, acceptedBuckets: expected.length ? 1 : 0, acceptedBucketIndexes: expected.length ? [0] : [] });
+      } });
+    }
+    const replay = JSON.parse(readFileSync(join(dir, 'replay-totals.json'), 'utf8'));
+    assert.deepEqual(Object.keys(replay.buckets).sort(), [`${hourMs}|cli|fixture`, `${hourMs}|desktop|fixture`]);
   }
 });
 

@@ -910,7 +910,7 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, attribute
   }
   // Only verified local scans may extend a prior device/account observation.
   const canReplay = !binding || (payload.account?.status === 'verified' && payload.account.emailHash === binding);
-  const fresh = payload.buckets.filter(bucket => !expired.has(bucketKey(bucket)));
+  const fresh = payload.buckets.filter(bucket => !expired.has(bucketKey(bucket)) && !(binding && bucket.source === 'orca'));
   for (const key of expired.keys()) pending.delete(key);
   const basisPath = join(dir, 'replay-totals.json');
   const savedBasis = readJsonSafe(basisPath);
@@ -920,7 +920,17 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, attribute
     else rmSync(basisPath, { force: true });
   };
   assertCurrent?.();
-  const pruned = pruneReplayRecords(bases);
+  let pruned = pruneReplayRecords(bases);
+  // Neither the 426 fallback nor an old pending/replay snapshot proves Orca ownership.
+  // A verified native login must not release those totals with the next batch.
+  if (binding) {
+    for (const [key, bucket] of pending) if (bucket.source === 'orca') pending.delete(key);
+    for (const key of Object.keys(bases)) {
+      if (key.split('|', 2)[1] !== 'orca') continue;
+      delete bases[key];
+      pruned = true;
+    }
+  }
   if (reconcileReplayTotals(fresh, pending, bases, scan, attributedHashes, canReplay) || pruned || (savedBasis && savedBasis.scope !== scope)) saveBasis();
   const checkpoint = () => {
     if (pending.size) writeJsonAtomic(pendingPath, { scope, buckets: [...pending.values()] }, 0o600);

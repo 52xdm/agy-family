@@ -48,7 +48,7 @@ import {
   writeActiveAccountCache,
   writeMasterConfig,
 } from '../../core/src/index.mjs';
-import { requestQuota, runQuotaAuthCommand } from '../src/quota-refresh.mjs';
+import { quotaRefreshHint, requestQuota, runQuotaAuthCommand } from '../src/quota-refresh.mjs';
 import { QUOTA_STALE_MS, QUOTA_WINDOWS } from '../../core/src/quota-windows.mjs';
 import { openUrlInSystemBrowser } from '../src/browser.mjs';
 import { drainPendingSync, wakePendingSync, withClientConfigLock, withClientSyncLock } from '../src/pending-sync.mjs';

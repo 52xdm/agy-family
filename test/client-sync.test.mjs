@@ -85,6 +85,9 @@ esac
     await local('master','unlink');
     assert.match((await local('login','--status')).stdout, /No independent/);
     assert.ok(existsSync(join(home,'signed-in')));
+    rmSync(join(home, 'signed-in'));
+    assert.match((await local('master', 'status')).stdout, /Official agy.*no-cli-login.*agy-family login/);
+    assert.equal(existsSync(join(home, 'signed-in')), false);
   });
 
 test('multiple saved quota accounts require an explicit binding or logout target', {

@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   applyAccountAttributionFilter,
   detectLocalActiveAccountHash,
@@ -157,6 +159,24 @@ test('account hints follow live CLI switches, ignoring future and expired eviden
   assert.equal(hint(now + 1000).emailHash, personalHash);
   assert.equal(hint(now - 1000).emailHash, familyHash);
   assert.equal(hint(now + 25 * 3600_000).emailHash, familyHash);
+});
+
+test('master status explains a missing agy and still shows bound account, hooks and cached quota', (t) => {
+  const home = tempHome(t);
+  writeMasterConfig({ emailHash: familyHash, maskedEmail: 'fa***@example.invalid' }, { home });
+  ingestStatusLineQuotaPayload({ email: family, quota: { 'gemini-weekly': { remaining_fraction: 0.63 } } }, { home });
+  const cli = fileURLToPath(new URL('../packages/cli/bin/agy-family.mjs', import.meta.url));
+  const preload = new URL('./fixtures/isolated-cli.mjs', import.meta.url).href;
+  const result = spawnSync(process.execPath, ['--import', preload, cli, 'master', 'status'], {
+    env: { ...process.env, AGY_TEST_PROFILE: home, HOME: home, USERPROFILE: home, GEMINI_HOME: join(home, '.gemini') },
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Official agy.*agy-not-found.*AGY_BIN/);
+  assert.match(result.stdout, /Bound Account.*fa\*\*\*@example\.invalid/);
+  assert.match(result.stdout, /IDE Stop/);
+  assert.match(result.stdout, /gemini-weekly.*63%/);
 });
 
 test('IDE-managed agy and the Windows installer work without PATH or a plaintext login file', async (t) => {

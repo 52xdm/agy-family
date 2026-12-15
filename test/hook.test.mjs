@@ -1766,3 +1766,32 @@ test('v0.7.11 hook & replay hardening: P1-2 cross-surface lock bypass guard, P1-
   );
   assert.deepEqual(clrPass, {}, 'Audit #8: fresher last-result with minClientVersion="" must not fall back to stale lock-state 9.9.9');
 });
+
+test('a manager who only bound quota gets a throttled IDE Stop sync without joining as a member', async (t) => {
+  const { writeMasterConfig, hashEmailSha256 } = await import('../packages/core/src/index.mjs');
+  const { upsertHostEntry } = await import('../packages/cli/src/host.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'agf-stop-master-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const workers = [];
+  const options = {
+    home,
+    cliPath: '/bin/cli.mjs',
+    spawnFn(_exe, args, opts) {
+      workers.push({ args, opts });
+      return { pid: process.pid, unref() {} };
+    },
+  };
+  installAntigravityIntegration(options);
+  writeMasterConfig({ emailHash: hashEmailSha256('test@example.invalid') }, { home });
+  handleStop(options);
+  assert.equal(workers.length, 0);
+  upsertHostEntry({ id: 'host', url: 'https://board.example', adminKey: 'private' }, { home });
+  handleStop(options);
+  handleStop(options);
+  assert.equal(workers.length, 1);
+  assert.deepEqual(workers[0].args, [options.cliPath, 'master', 'sync', '--quiet', '--after-turn']);
+  assert.equal(workers[0].opts.detached, true);
+  uninstallAntigravityIntegration({ home });
+  handleStop(options);
+  assert.equal(workers.length, 1);
+});

@@ -1,6 +1,14 @@
 // Unified SQLite / Cloudflare D1 schema.
 // Identical SQL works on both Cloudflare D1 and Node.js built-in node:sqlite.
 
+import { QUOTA_WINDOWS } from '../../core/src/quota-windows.mjs';
+
+const quotaMetadataColumns = QUOTA_WINDOWS.flatMap(({column}) => [
+  [column + '_observed_at', 'INTEGER'],
+  [column + '_provider', 'TEXT'],
+  [column + '_verified', 'INTEGER'],
+]);
+
 // Google Family Group official seat limit: 1 family manager + up to 5 family members = 6 total.
 export const MAX_FAMILY_MEMBERS = 6;
 
@@ -9,9 +17,11 @@ export const MAX_FAMILY_MEMBERS = 6;
 // settings.key = 'schema_version' and cold starts then cost a single D1 round-trip.
 // .1 = v0.7.7 upstream columns (members.quota_pct_gemini / members.quota_pct_3p).
 // 2026-12-14.1 = v0.7.10 pool full-coverage watermark (quota_pool_changes.covered_pct/at/usd).
-export const SCHEMA_VERSION = '2026-12-14.1';
+// 2026-12-15.1 = individual quota window timestamps, provenance and identity verification.
+export const SCHEMA_VERSION = '2026-12-15.1';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
-export const INTERNAL_SETTING_KEYS = new Set([SCHEMA_VERSION_SETTING_KEY]);
+export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
+export const INTERNAL_SETTING_KEYS = new Set([SCHEMA_VERSION_SETTING_KEY, QUOTA_REFRESH_KEY]);
 
 export const SCHEMA_STATEMENTS = Object.freeze([
   `CREATE TABLE IF NOT EXISTS settings (
@@ -182,6 +192,7 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     third_party_5h_reset_at INTEGER,
     third_party_weekly_pct REAL,
     third_party_weekly_reset_at INTEGER,
+    ${quotaMetadataColumns.map(([name, type]) => name + ' ' + type).join(',\n    ')},
     source TEXT,
     observed_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -245,6 +256,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
 });
 
 const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
+  ['subscription_quotas', quotaMetadataColumns.map(([name, type]) =>
+    [name, `ALTER TABLE subscription_quotas ADD COLUMN ${name} ${type}`])],
   [
     'members',
     [

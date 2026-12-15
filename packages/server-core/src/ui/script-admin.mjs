@@ -66,6 +66,10 @@ function showInvite(uri, name) {
 }
 
 function setAdminUnlockedState(unlocked) {
+  if (!unlocked) {
+    clearTimeout(quotaRefreshTimer);
+    quotaRefreshState = null;
+  }
   const modal = document.getElementById('adminModal');
   if (modal) modal.classList.toggle('is-locked', !unlocked);
   const authBox = document.getElementById('adminAuthBox');
@@ -427,62 +431,8 @@ async function loadAdmin() {
   renderAdminQuotaSummaryBar();
   adminMembersCache.forEach((m) => syncEditMemberQuotaHint(m.id, false));
 
-  // Master Subscription Quota panel
-  const mq = data.masterSubscriptionQuota || null;
-  const mqView = document.getElementById('adminMasterQuotaView');
-  const clearMqBtn = document.getElementById('clearMasterQuotaBtn');
-  if (clearMqBtn) clearMqBtn.style.display = mq && mq.configured ? 'inline-flex' : 'none';
-  if (mqView) {
-    if (!mq || !mq.configured) {
-      mqView.innerHTML =
-        '<div style="padding:12px;border-radius:var(--r-md);background:var(--canvas-soft);border:1px dashed var(--hairline-strong);font-size:12px;color:var(--muted);margin-bottom:12px">' +
-          (lang === 'zh'
-            ? '尚未收到订阅额度快照。主号或任一已核验成员同步一次后会自动显示，或运行下方命令立即刷新。'
-            : 'No subscription quota synced yet. It appears automatically after any verified member syncs, or run the command below to refresh now.') +
-        '</div>';
-    } else {
-      const g = mq.gemini || {};
-      const tp = mq.thirdParty || {};
-      const gaugeCard = (title, pct, resetAt, resetMs) => {
-        const hasVal = pct !== null && pct !== undefined;
-        const cls = mqHealthCls(pct);
-        const cd = fmtResetCountdown(resetMs);
-        const resetTxt = cd
-          ? (lang === 'zh' ? cd + ' 后重置' : 'resets in ' + cd)
-          : (hasVal ? (lang === 'zh' ? '满额待触发' : 'Full / ready') : '—');
-        const tip = resetAt ? new Date(resetAt).toLocaleString() : '';
-        return '<div class="mq-gauge-card" title="' + esc(tip) + '">' +
-          '<div class="mq-gauge-head"><span>' + esc(title) + '</span><span class="mono">' + esc(resetTxt) + '</span></div>' +
-          '<div class="mq-gauge-val mono ' + cls + '">' + (hasVal ? esc(pct + '%') : '—') + '</div>' +
-          '<div class="mq-track" style="height:5px"><div class="mq-fill ' + cls + '" style="width:' + (hasVal ? Math.max(0, Math.min(100, Number(pct))) : 0) + '%"></div></div>' +
-        '</div>';
-      };
-      const contribNames = Array.isArray(mq.contributors) ? mq.contributors.map((c) => c.name).filter(Boolean) : [];
-      const contribTag =
-        mq.syncMode === 'collaborative' && contribNames.length
-          ? '<span class="ntag ntag-good">' + esc((lang === 'zh' ? '成员协同：' : 'Via members: ') + contribNames.join(' / ')) + '</span>'
-          : mq.syncMode === 'reconciled' && contribNames.length > 1
-            ? '<span class="ntag ntag-good">' + esc((lang === 'zh' ? '多源综合校准：' : 'Reconciled: ') + contribNames.join(' + ')) + '</span>'
-            : '';
-      mqView.innerHTML =
-        '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:12px;flex-wrap:wrap">' +
-          '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-            (mq.planTier ? '<span class="mq-tier-pill">' + esc(mq.planTier) + '</span>' : '') +
-            (mq.accountLabel ? '<span class="mono" style="color:var(--ink);font-weight:500">' + esc(mq.accountLabel) + '</span>' : '') +
-            contribTag +
-          '</div>' +
-          '<span class="mono" style="font-size:11px;color:' + (mq.stale ? 'var(--warn)' : 'var(--muted)') + '">' +
-            esc((mq.source || 'sync') + ' · ' + fmtAgo(mq.observedAt || mq.updatedAt)) +
-          '</span>' +
-        '</div>' +
-        '<div class="mq-admin-grid">' +
-          gaugeCard('Gemini · 5h', g.fiveHourPct, g.fiveHourResetAt, g.fiveHourResetInMs) +
-          gaugeCard(lang === 'zh' ? 'Gemini · 每周' : 'Gemini · Weekly', g.weeklyPct, g.weeklyResetAt, g.weeklyResetInMs) +
-          gaugeCard('Claude · 5h', tp.fiveHourPct, tp.fiveHourResetAt, tp.fiveHourResetInMs) +
-          gaugeCard(lang === 'zh' ? 'Claude · 每周' : 'Claude · Weekly', tp.weeklyPct, tp.weeklyResetAt, tp.weeklyResetInMs) +
-        '</div>';
-    }
-  }
+  renderMasterQuotaPanel(data);
+  showQuotaRefresh(data.quotaRefresh);
   syncCustomSelects(document.getElementById('adminOverlay') || document);
 
   // Live attribution & sync health diagnostics (pinpoints suspects directly inside Audit tab)
@@ -634,6 +584,8 @@ document.getElementById('newMemberColor').addEventListener('input', (e) => {
 function activateAdminTab(tab) {
   if (typeof closeMinClientVerMenu === 'function') closeMinClientVerMenu(false);
   currentAdminTab = tab;
+  if (tab === 'master' && quotaRefreshState) showQuotaRefresh(quotaRefreshState);
+  if (tab !== 'master') clearTimeout(quotaRefreshTimer);
   document.querySelectorAll('#adminTabs button').forEach((b) => b.classList.toggle('active', b.getAttribute('data-tab') === tab));
   document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === 'pane-' + tab));
   updateAdminHeaderTitle();
@@ -2129,6 +2081,138 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
       await loadAdmin();
       await fetchBoard({ silent: true });
     });
+  }
+});
+
+function renderMasterQuotaPanel(data) {
+  // Master Subscription Quota panel
+  const mq = data.masterSubscriptionQuota || null;
+  const mqView = document.getElementById('adminMasterQuotaView');
+  const clearMqBtn = document.getElementById('clearMasterQuotaBtn');
+  if (clearMqBtn) clearMqBtn.style.display = mq && mq.configured ? 'inline-flex' : 'none';
+  if (mqView) {
+    if (!mq || !mq.configured) {
+      mqView.innerHTML =
+        '<div style="padding:12px;border-radius:var(--r-md);background:var(--canvas-soft);border:1px dashed var(--hairline-strong);font-size:12px;color:var(--muted);margin-bottom:12px">' +
+          (lang === 'zh'
+            ? '尚未收到订阅额度快照。主号或任一已核验成员同步一次后会自动显示，或运行下方命令立即刷新。'
+            : 'No subscription quota synced yet. It appears automatically after any verified member syncs, or run the command below to refresh now.') +
+        '</div>';
+    } else {
+      const g = mq.gemini || {};
+      const tp = mq.thirdParty || {};
+      const gaugeCard = (key, title, pct, resetAt, resetMs) => {
+        const info = quotaWindowInfo(mq, key);
+        const hasVal = pct !== null && pct !== undefined;
+        const cls = mqHealthCls(pct);
+        const cd = fmtResetCountdown(resetMs);
+        const resetTxt = cd
+          ? (lang === 'zh' ? cd + ' 后重置' : 'resets in ' + cd)
+          : (hasVal && pct === 100 ? (lang === 'zh' ? '满额待触发' : 'Full / ready') : '—');
+        const tip = resetAt ? new Date(resetAt).toLocaleString() : '';
+        return '<div class="mq-gauge-card" title="' + esc(tip) + '">' +
+          '<div class="mq-gauge-head"><span>' + esc(title) + '</span><span class="mono">' + esc(resetTxt) + '</span></div>' +
+          '<div class="mq-gauge-val mono ' + cls + '">' + (hasVal ? esc(pct + '%') : '—') + '</div>' +
+          '<div class="mq-track" style="height:5px"><div class="mq-fill ' + cls + '" style="width:' + (hasVal ? Math.max(0, Math.min(100, Number(pct))) : 0) + '%"></div></div>' +
+          (hasVal ? '<div class="mq-window-info' + (info.warn ? ' warn' : '') + '" title="' + esc(info.time) + '">' + esc(info.text) + '</div>' : '') +
+        '</div>';
+      };
+      const contribNames = Array.isArray(mq.contributors) ? mq.contributors.map((c) => c.name).filter(Boolean) : [];
+      const contribTag =
+        mq.syncMode === 'collaborative' && contribNames.length
+          ? '<span class="ntag ntag-good">' + esc((lang === 'zh' ? '成员协同：' : 'Via members: ') + contribNames.join(' / ')) + '</span>'
+          : mq.syncMode === 'reconciled' && contribNames.length > 1
+            ? '<span class="ntag ntag-good">' + esc((lang === 'zh' ? '多源综合校准：' : 'Reconciled: ') + contribNames.join(' + ')) + '</span>'
+            : '';
+      mqView.innerHTML =
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:12px;flex-wrap:wrap">' +
+          '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+            (mq.planTier ? '<span class="mq-tier-pill">' + esc(mq.planTier) + '</span>' : '') +
+            (mq.accountLabel ? '<span class="mono" style="color:var(--ink);font-weight:500">' + esc(mq.accountLabel) + '</span>' : '') +
+            contribTag +
+          '</div>' +
+          '<span class="mono" style="font-size:11px;color:' + (mq.stale ? 'var(--warn)' : 'var(--muted)') + '">' +
+            esc((mq.source || 'sync') + ' · ' + fmtAgo(mq.observedAt || mq.updatedAt)) +
+          '</span>' +
+        '</div>' +
+        '<div class="mq-admin-grid">' +
+          gaugeCard('gemini-5h', 'Gemini · 5h', g.fiveHourPct, g.fiveHourResetAt, g.fiveHourResetInMs) +
+          gaugeCard('gemini-weekly', lang === 'zh' ? 'Gemini · 每周' : 'Gemini · Weekly', g.weeklyPct, g.weeklyResetAt, g.weeklyResetInMs) +
+          gaugeCard('3p-5h', 'Claude · 5h', tp.fiveHourPct, tp.fiveHourResetAt, tp.fiveHourResetInMs) +
+          gaugeCard('3p-weekly', lang === 'zh' ? 'Claude · 每周' : 'Claude · Weekly', tp.weeklyPct, tp.weeklyResetAt, tp.weeklyResetInMs) +
+        '</div>';
+    }
+  }
+}
+
+let quotaRefreshTimer;
+let quotaRefreshState;
+function watchingQuotaPanel() {
+  return currentAdminTab === 'master' && hasAdminAuth() && document.getElementById('adminOverlay')?.classList.contains('open');
+}
+function showQuotaRefresh(state) {
+  clearTimeout(quotaRefreshTimer);
+  quotaRefreshState = state || {};
+  const box = document.getElementById('quotaRefreshState');
+  const btn = document.getElementById('requestQuotaRefreshBtn');
+  if (!box || !btn) return;
+  const zh = lang === 'zh';
+  const stage = state?.state;
+  const waiting = stage === 'pending' || stage === 'running';
+  btn.disabled = waiting;
+  box.className = stage === 'failed' || stage === 'expired' ? 'warn' : stage === 'captured' ? 'done' : '';
+  const status = {
+    pending: zh ? '等待主号设备同步' : 'Waiting for the manager device to sync',
+    running: zh ? '主号设备正在核对账号并查询额度' : 'Verifying the account and checking quota',
+    captured: zh ? '已收到新的额度数据' : 'New quota received',
+    expired: zh ? '请求已过期。请确认主号电脑在线后重试。' : 'Request expired. Check the manager device and try again.',
+  };
+  const reason = state?.reason || '';
+  let message = status[stage] || '';
+  if (stage === 'failed') {
+    if (reason === 'agy-not-found') message = zh ? '未找到 agy，请检查 IDE 安装及 AGY_BIN 路径。' : 'Check the IDE installation and AGY_BIN path.';
+    else if (reason === 'no-cli-login') message = zh ? '请在主号电脑上运行 agy-family login 登录。' : 'Run agy-family login on the manager device.';
+    else if (reason === 'profile-expired') message = zh ? '主号独立授权已过期，请在主号电脑上运行 agy-family login 重新授权。' : 'The saved sign-in expired. Run agy-family login on the manager device.';
+    else if (reason === 'profile-unavailable') message = zh ? '暂时无法读取主号独立授权，请在主号电脑上检查 agy-family login --status。' : 'Check agy-family login --status on the manager device.';
+    else if (reason === 'rate-limited') message = zh ? '请求过于频繁，请稍后重试。' : 'Too many requests. Try again later.';
+    else if (reason === 'empty-quota' || reason === 'no-new-data') message = zh ? '未收到有效的新读数，已保留之前的额度和时间。' : 'No new readings. Previous values and timestamps were retained.';
+    else if (reason === 'upload-failed') message = zh ? '已查询额度，但未能上传。请检查主号绑定和看板连接。' : 'Upload failed. Check the manager binding and board connection.';
+    else if (['email-unknown','account-mismatch','account-changed'].includes(reason)) message = zh ? '请核对主号绑定。想保留当前登录，可在主号电脑上运行 agy-family login 单独授权主号。' : 'Check the binding. To keep the current session, run agy-family login on the manager device and choose the bound account.';
+    else if (['subscription-required','forbidden'].includes(reason)) message = zh ? 'Google 未确认额度权限。请在官方客户端核对套餐。' : 'Check the subscription in Antigravity. Google denied quota access.';
+    else if (['unknown-version','old-version','identity-unsupported'].includes(reason)) message = zh ? '请更新 IDE 或使用 agy 1.5.28 及以上版本。' : 'Update the IDE or use agy 1.5.28 or later.';
+    else message = zh ? '未能更新，请在主号设备上检查额度。' : 'Refresh failed. Check quota on the manager device.';
+    message += ' (' + reason + ')';
+  }
+  box.textContent = message ? message + ' · ' + fmtAgo(state.updatedAt) : '';
+  if (waiting && watchingQuotaPanel()) {
+    quotaRefreshTimer = setTimeout(async () => {
+      if (!watchingQuotaPanel()) return;
+      try {
+        const next = await adminReq('/api/admin/master-quota/refresh');
+        if (quotaRefreshState !== state || !watchingQuotaPanel()) return;
+        showQuotaRefresh(next);
+        if (next.state === 'captured') {
+          const data = await adminReq('/api/admin/overview');
+          if (quotaRefreshState !== next || !watchingQuotaPanel()) return;
+          renderMasterQuotaPanel(data);
+          await fetchBoard({silent:true});
+        }
+      } catch {
+        btn.disabled = false;
+        box.textContent = zh ? '无法获取刷新进度，请重试。' : 'Could not check the refresh. Please retry.';
+      }
+    }, stage === 'running' ? 3000 : 8000);
+  }
+}
+document.getElementById('requestQuotaRefreshBtn')?.addEventListener('click', async (event) => {
+  const btn = event.currentTarget;
+  btn.disabled = true;
+  try {
+    const state = await adminReq('/api/admin/master-quota/refresh', {method:'POST', body:JSON.stringify({action:'request'})});
+    if (hasAdminAuth()) showQuotaRefresh(state);
+  } catch {
+    btn.disabled = false;
+    showToast(lang === 'zh' ? '未能请求刷新，请重试' : 'Refresh request failed', 'err');
   }
 });
 

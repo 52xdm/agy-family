@@ -1,5 +1,7 @@
 // Each percentage belongs to its own provider reset window. Keep its last change
 // so another device can catch up without chasing identical quota observations.
+import { quotaWindowProblem } from '../../core/src/quota-windows.mjs';
+
 const HOUR = 3_600_000;
 const RESET_TOLERANCE = 10 * 60_000;
 const windows = [
@@ -27,7 +29,7 @@ export async function recordPoolChanges(db, before, after) {
     const prev = before?.[family];
     const next = after[family];
     const pct = next?.[period + 'Pct'];
-    if (pct == null) continue;
+    if (pct == null || quotaWindowProblem(after, pool)) continue;
     const reset = next[period + 'ResetAt'] || null;
     const prevPct = prev?.[period + 'Pct'];
     const prevReset = prev?.[period + 'ResetAt'];
@@ -36,7 +38,9 @@ export async function recordPoolChanges(db, before, after) {
     // A reset may synthesize 100% between observations. Only compare measured values.
     const prior = saved.find((row) => row.pool === pool);
     const measuredBefore = !prior || (prior.remaining_pct === prevPct && sameReset(prior.reset_at, prevReset));
-    const comparable = measuredBefore && prevPct != null && prevPct > pct && prevAt < at && after.source !== 'manual' && before?.source !== 'manual' &&
+    const comparable = measuredBefore && prevPct != null && prevPct > pct && prevAt < at &&
+      (after.windowSource?.[pool] || after.source) !== 'manual' &&
+      (before?.windowSource?.[pool] || before?.source) !== 'manual' && before?.windowVerified?.[pool] !== false &&
       ((prevReset && reset && sameReset(prevReset, reset)) || (prevPct === 100 && !prevReset && reset) ||
        (!prevReset && !reset && at - prevAt < hours * HOUR));
     const maxNoResetSpanMs = hours * HOUR;
@@ -108,7 +112,8 @@ export async function recordCoveredWatermarks(db, board, { skipPools = null } = 
     if (!w || !String(w.pool || '').endsWith('weekly')) continue;
     const poolKey = w.pool.startsWith('gemini') ? 'gemini' : 'thirdParty';
     if (skipPools && skipPools.has(poolKey)) continue;
-    if (w.status !== 'ready' || w.reason !== null || w.unlimited || w.unattributedSuspected) continue;
+    if (w.status !== 'ready' || w.reason !== null || w.unlimited || w.unattributedSuspected ||
+        quotaWindowProblem(board.masterSubscriptionQuota, w.pool)) continue;
     const pct = Number(w.remainingPct);
     const obsAt = Number(w.observedAt);
     const usd = Math.max(0, Math.round((Number(w.usd) || 0) * 10_000) / 10_000);
@@ -248,7 +253,8 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
       }
     }
     const coverageDenom = expectedMembers > 0 ? expectedMembers : members.length;
-    const reason = pct >= 100 ? null : coveredMembers < coverageDenom ? 'coverage' : !matchingActivity ? 'no-matching-usage' : null;
+    const problem = quotaWindowProblem(quota, pool);
+    const reason = pct >= 100 ? null : problem || (coveredMembers < coverageDenom ? 'coverage' : !matchingActivity ? 'no-matching-usage' : null);
     out[pool] = { info: { pool, remainingPct: pct, previousPct, previousAt: prevAt || null, dropPct: previousPct == null ? null : Math.round((previousPct - pct) * 10) / 10,
       observedAt, resetAt, cycleStartMs, evidenceStart, coveredMembers, memberCount: coverageDenom,
       coveredPct, coveredAt, coveredUsd,

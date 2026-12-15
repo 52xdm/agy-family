@@ -6,11 +6,14 @@ Detailed command reference, deployment alternatives, multi-group management, quo
 
 ### Overview & Passwordless Access
 - `agy-family ls [--offline] [--json]` — List all hosted and joined family groups, URLs, bound accounts, members, and hook status.
+- `agy-family login` — Optional separate Google authorization for quota on this device, managed by the official `agy` 1.5.28+ with isolated storage. Choose the bound email once to keep checking its quota while the regular IDE or CLI uses another account. This leaves board bindings and usage attribution unchanged.
+- `agy-family login --status` — Check the saved accounts by masked email. Reauthorize locally if a sign-in expires. A regular IDE or CLI login alone does not create this independent authorization.
+- `agy-family logout [--email <address>|--all]` — Delete local quota sign-ins. The regular IDE and CLI stay signed in. Removing local files does not revoke the Google grant.
 - `agy-family open [group] [--joined] [--link] [--readonly] [--ttl 60]` — Open a board via a one-time CLI login ticket (sets a 7-day `HttpOnly` cookie; `--link` prints a 5-minute single-use URL for mobile).
 
 ### Member Commands
 - `agy-family join <agyfam://join?...> [--no-hook]` — Verify invite, store credentials in `~/.config/agy-family/client.json`, run initial sync, and register `/family` skill + `PreInvocation` / `Stop` hooks in `~/.gemini/config/hooks.json`.
-- `agy-family sync [--dry-run] [--watch] [--full] [--refresh-quota] [--no-probe] [--quiet]` — Scan local Antigravity Desktop IDE & CLI SQLite conversation databases (including live `-wal` frames and context-compacted `status = 5` steps), upload delta buckets, and refresh personal 5h/weekly Cloud Code quota.
+- `agy-family sync [--dry-run] [--watch] [--full] [--refresh-quota] [--no-probe] [--quiet]` — Scan local usage and upload deltas with matching cached quota. Use `--refresh-quota` for one live check. `--no-probe` skips live checks and pending admin requests.
 - `agy-family status [--period today|7d|cycle|30d] [--group <name|index>] [--url <url>] [--view-key <key>]` — Print family leaderboard and personal quota progress in terminal.
 - `agy-family audit` — Print the exact last uploaded JSON payload (`~/.config/agy-family/last-payload.json`).
 - `agy-family pricing [sync]` — Inspect or refresh the 3-tier pricing table (`customPricing` > live `models.dev` / `litellm` cache > built-in rates).
@@ -24,7 +27,7 @@ Detailed command reference, deployment alternatives, multi-group management, quo
 - `agy-family host [show|ls|use <group>|link|unlink [group]] [--reveal-key]` — Manage multiple hosted family boards on one machine (`adminKey` is redacted by default in `show`, `ls --json`, and routine deploy upgrades; `--reveal-key` explicitly prints it — never run `--reveal-key` inside AI chats).
   - Link an existing browser-deployed or Docker board:
     `agy-family host link --url https://<your-board> --admin-key <adm_key> [--name <alias>]`
-- `agy-family master [bind|sync|set|status|unlink] [--group <group>] [--email <gmail>] [--refresh]` — Bind master Google account, chain the passive `statusLine` tap without overwriting existing status bars (e.g. `agy-bar`), or push/inspect master subscription quota.
+- `agy-family master [bind|sync|set|status|unlink] [--group <group>] [--email <gmail>] [--no-hook] [--no-probe]` — Bind the manager, chain a passive `statusLine` tap, inspect status or sync Gemini and Claude quota. `master sync` requests a fresh reading by default.
 - `agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--quota-gemini <pct>] [--quota-claude <pct>] [--role member|manager]` — Create a member slot (max 6 active members: 1 manager + up to 5 members) and print a ready-to-paste join command. `--quota-gemini` / `--quota-claude` optionally override the share for one subscription weekly pool (omitted = inherit `--quota`, `0` = no share in that pool).
 - `agy-family serve [--port 8787] [--db path] [--admin-key <key>] [--title "..."]` — Run the zero-dependency Node.js built-in SQLite server locally or on a VPS.
 
@@ -92,7 +95,10 @@ HOST=127.0.0.1 npm run serve
    - If the bound email on the board is wrong, update it in Admin Console → Members.
 4. **Quota shows `5h 100%` unexpectedly or weekly % lags**:
    - Expired 5h windows auto-reset visually to `100%` once `resetAt <= now` until the next client sync.
-   - Run `agy-family sync --refresh-quota` on a machine logged into the family account (reads OS keychain / Windows Credential Manager or `~/.gemini/jetski-standalone-oauth-token` and queries Google Cloud Code directly; obeys 120s backoff on HTTP 429).
+   - Inspect `agy-family master status`. The client checks `~/.gemini/bin` for an IDE-managed `agy`. Set `AGY_BIN` to the absolute path of the official binary if needed. Use `agy` 1.5.28+ for account checks around `agy usage --json`.
+   - If the user wants to keep their personal session, have them run `agy-family login` on the linked device and choose the family account. Automatic checks run after a turn when quota needs updating. `sync --watch` does not poll Google.
+   - On a linked device, run `agy-family sync --refresh-quota` for a requested refresh. A denied or empty result leaves previous timestamps intact. For `#3501`, verify the plan in Antigravity. A verified member can contribute missing readings. Avoid scheduling usage requests or reading token files.
+   - The four windows have independent timestamps. Readings older than two hours and unverified readings cannot trigger automatic quota locks. A dashboard request expires after 10 minutes if the manager device stays offline.
 5. **Risk / integrity alert appears on board**:
    - Expand the member row or open Admin Console → Notifications/Audit for the plain-language explanation.
    - Server always protects historical usage with monotonic `MAX()`. Alerts trigger only on material wipes (corroborated DB deletion, single-hour drop `>= 50%` & `>= $3`, multi-hour drop `>= $5`, or significant unattributed shared-pool drops).
@@ -106,10 +112,11 @@ All local state lives in `~/.config/agy-family/`:
 - `client.json` (**SECRET** — contains member bearer token; never print raw file)
 - `host.json` / `hosts.json` (**SECRET** — contains `adminKey`; never print raw file)
 - `master.json` — bound master email hash & display label
+- `quota-profiles/` — private OAuth sessions managed by the official agy. Never print, copy or upload this directory. Use `agy-family login --status` for diagnostics.
 - `device-id` — anonymous per-machine ID
 - `last-payload.json` — last uploaded privacy-safe JSON payload (safe to inspect via `agy-family audit`)
 - `last-result.json` — last server sync acknowledgement
-- `quota-cache.json` — cached per-account 5h/weekly quota percentages & reset timestamps
+- `quota-cache.json` — cached per-account 5h/weekly quota, reset timestamps, observation times and sources
 - `sync-schedule.json` — last auto-sync timestamp & server-pushed interval
 - `account-ledger.json` — per-bucket exclusion offsets for non-family account isolation
 - `scan-cache.json` — SQLite scan cache (versioned; safe to delete to force clean rescan)

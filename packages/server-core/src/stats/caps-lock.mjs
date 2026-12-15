@@ -392,8 +392,9 @@ export function evaluateMemberLockState({
       const tpPool = subscriptionUsage.thirdParty;
       const gAvail = Boolean(gPool?.available);
       const cAvail = Boolean(tpPool?.available);
-      const gOver = gAvail && gPool.status === 'over';
-      const cOver = cAvail && tpPool.status === 'over';
+      const awaitingReading = p => p?.quotaStale || p?.quotaVerified === false;
+      const gOver = gAvail && !awaitingReading(gPool) && gPool.status === 'over';
+      const cOver = cAvail && !awaitingReading(tpPool) && tpPool.status === 'over';
       const gProvisional = Boolean(gPool?.provisional);
       const cProvisional = Boolean(tpPool?.provisional);
       // Pools may carry their own share (`quota_pct_gemini` / `quota_pct_3p`); older payloads fall back to the member share.
@@ -443,12 +444,12 @@ export function evaluateMemberLockState({
         if (quotaTriggered && !confirmedCapOver) {
           // Scope the lock to the exceeded pool unless the other pool is also a 0% share (nothing left to keep open).
           // Treat an explicitly unlimited other pool as open even if its gauge has not been reported yet.
-          if (!gZero && cLockable && !gLockable && (gAvail || gPool?.unlimited)) {
+          if ((!gZero || awaitingReading(gPool)) && cLockable && !gLockable && (gAvail || gPool?.unlimited)) {
             lockedPools = ['thirdParty'];
             effectiveResetAt = tpPool.resetAt || resetAt;
             lockProvisional = cProvisional;
             lockPendingMembers = cProvisional ? scopedPending(tpPool) : [];
-          } else if (!cZero && gLockable && !cLockable && (cAvail || tpPool?.unlimited)) {
+          } else if ((!cZero || awaitingReading(tpPool)) && gLockable && !cLockable && (cAvail || tpPool?.unlimited)) {
             lockedPools = ['gemini'];
             effectiveResetAt = gPool.resetAt || resetAt;
             lockProvisional = gProvisional;

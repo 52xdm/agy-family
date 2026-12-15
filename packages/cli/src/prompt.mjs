@@ -14,6 +14,8 @@ import {
   readEmailFromIdeStateDb,
 } from '../../core/src/account.mjs';
 import { readMasterConfig } from '../../core/src/quota.mjs';
+import { listQuotaProfiles } from '../../core/src/quota-profiles.mjs';
+import { readQuotaProfileLogin } from '../../core/src/official-quota.mjs';
 
 function readDesktopAppStorageEmail({ home, platform, env }) {
   for (const filePath of defaultDesktopAppStoragePaths({ home, platform, env })) {
@@ -54,6 +56,7 @@ export async function discoverLocalAccountCandidates({
   home = homedir(),
   platform = process.platform,
   env = process.env,
+  officialEmail = '',
 } = {}) {
   const byEmail = new Map();
   const add = (rawEmail, tag, isActive) => {
@@ -76,10 +79,15 @@ export async function discoverLocalAccountCandidates({
 
   const desktopEmail = readDesktopAppStorageEmail({ home, platform, env });
   const ideEmail = await readDesktopStateDbEmail({ home, platform, env });
-  const cliEmail = readEmailFromCliTokenFile(home).email;
+  const confirmed = normalizeEmail(officialEmail);
+  if (confirmed) add(confirmed, 'CLI', true);
   if (desktopEmail) add(desktopEmail, 'Desktop', true);
   if (ideEmail) add(ideEmail, 'IDE', true);
-  if (cliEmail) add(cliEmail, 'CLI', true);
+  if (!confirmed) add(readEmailFromCliTokenFile(home).email, 'CLI', true);
+  for (const saved of listQuotaProfiles({ home })) {
+    const result = await readQuotaProfileLogin({ home, env, platform, expectedEmailHash: saved.emailHash });
+    if (result.email) add(result.email, '独立额度授权', false);
+  }
 
   try {
     const master = readMasterConfig({ home });
@@ -100,7 +108,8 @@ export async function discoverLocalAccountCandidates({
     };
   });
 
-  list.sort((a, b) => Number(b.isActive) - Number(a.isActive));
+  list.sort((a, b) => Number(b.sources.includes('独立额度授权')) - Number(a.sources.includes('独立额度授权')) ||
+    Number(b.isActive) - Number(a.isActive));
   return list;
 }
 

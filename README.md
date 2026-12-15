@@ -124,6 +124,29 @@ agy-family join "agyfam://join?d=..."
 
 > **已绑定 Google 账号的成员（Orca 说明）**：由于 Orca 的会话库不记录逐条步骤的历史账号归属且不触发 CLI Stop 钩子，绑定模式下**默认跳过 Orca 用量**（即使目录里存在本地 OAuth 凭据文件，也不会自动放行），以防同会话切换个人号时混报。若你在这台设备上**仅用家庭账号**使用 Orca，可显式运行 `agy-family trust-hosted on`（或单次 `agy-family sync --trust-hosted`）计入；随时可运行 `agy-family trust-hosted off` 关闭，下次同步会自动清理遗留的未发送 Orca 重试/重放记录（已入库的历史统计保留，且 `v0.7.12+` 升级切换默认排除时服务端自动一次性平滑重设基线，不误报删库）。其他来源与未绑定成员不受影响。
 
+#### 只使用 IDE 时如何同步双池额度
+
+成员用绑定了家庭邮箱的邀请加入即可。管理员可在部署向导中绑定主号，也可以在已经关联看板的电脑上运行 `agy-family master bind`。**只要 IDE 已经提供可用并已登录的官方 `agy`，就不用单独安装 CLI 或额外的额度工具。** 只绑定主号、没有加入成员席位的电脑也支持对话结束后同步。
+
+| 使用情况 | 操作 |
+| --- | --- |
+| 只用 IDE | 正常对话。对话结束触发同步，客户端按需读取官方 [statusLine](https://antigravity.google/docs/cli/statusline/)，不会发送模型提示词。 |
+| 经常切换账号，或本机 `agy` 尚未登录 | 可选运行一次 `agy-family login`，按官方 [Google 登录流程](https://antigravity.google/docs/install/?tab=cli) 选择已绑定的家庭账号。管理员和成员都可以用。 |
+| 想立刻核对余额 | 运行 `agy-family sync --refresh-quota`。仅刷新主号用 `agy-family master sync`。建议使用 `agy` 1.5.28+，以便在 [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/) 前后核对登录账号。 |
+| 找不到额度 | 运行 `agy-family master status` 检查登录状态、各窗口采集时间、来源和上次刷新结果。账号不一致或出现 `#3501` 时，先在官方客户端核对账号和套餐。 |
+
+**切到个人号后继续查主号额度**。在绑定主号的电脑上运行 `agy-family login`，用主号授权一次。此后刷新优先使用与绑定邮箱匹配的独立授权。IDE 和日常 CLI 可以继续使用个人号，个人号用量仍按原规则排除。只在 IDE、`agy` 或旧预览版登录过的用户，如需这项能力，也要单独授权一次。此前的登录信息不会自动复制。
+
+- `agy-family login --status` 显示脱敏邮箱和授权状态。若授权过期，重新运行 `agy-family login`。选错账号或取消登录会保留已有授权。
+- `agy-family logout` 删除本机独立授权，保留 IDE 和日常 CLI 的登录。多个账号时用 `agy-family logout --email <邮箱>` 或 `agy-family logout --all`。本地删除不会撤销 Google 端的授权。
+- 独立授权需要支持隔离存储的官方 `agy` 1.5.28+。这一做法参考了 [T3 Code 的账号隔离方案](https://github.com/pingdotgg/t3code/issues/41973)。若无法确认隔离，程序会停止授权。官方 `agy` 在 `~/.config/agy-family/quota-profiles/` 下保存和刷新登录凭据。该目录含敏感文件，请勿分享或同步到其他设备。程序不保证文件在磁盘上加密，看板不接收 Google 凭据。
+
+客户端会检查 `~/.gemini/bin`、`~/.local/bin`、Windows 的 `%LOCALAPPDATA%\agy\bin` 和 `PATH` 等位置，也可以用 `AGY_BIN` 指定官方可执行文件的绝对路径。Windows 使用 `agy.exe` 和 PowerShell/ConPTY，macOS 优先使用系统 `expect`，其他 POSIX 环境使用 Python 3。后台只在对话结束且数据缺失、已重置或超过 15 分钟时尝试采集，尝试间隔至少 10 分钟。`sync --watch` 不会定时查询 Google。`--no-probe` 只使用已有额度。
+
+管理面板的「主号订阅 → 请求主号刷新」会发出一条有效期为 10 分钟的请求，由绑定主号的设备在下一次常规同步时领取。看板只接收额度和状态，不接收 Google 令牌。升级旧部署时请同时升级服务端，Cloudflare 部署会应用 `0019_quota_windows.sql`，Node.js 自托管会自动升级数据库。
+
+Gemini 和 Claude 的 5 小时、每周额度分别保留采集时间。某项读数缺失时，不会自动补成 100%。超过 2 小时或来源待核验的旧读数只供参考，不会据此自动锁定。若只有桌面 App、IDE 未提供可用的 `agy` 或官方账号无权查看额度，仍可同步用量，由已核验成员补充共享额度。管理员也可从官方界面核对后手动录入，例如 `agy-family master set --tier Pro --gemini-weekly 68 --3p-weekly 42`，数字为剩余百分比。
+
 ### 4. 让 AI 帮你部署与管理（Agent Skill）
 
 一行安装到 Antigravity / Claude Code / Codex / Cursor（[`skills/agy-family/SKILL.md`](./skills/agy-family/SKILL.md)）：
@@ -189,7 +212,7 @@ agy-family update --server              # 管理员同时升级本地 CLI 与云
 <details>
 <summary><strong>隐私保护与防篡改原理</strong></summary>
 
-- **零隐私上报**：以只读方式解析本机 `conversations/*.db`（含 `.db-wal` 实时帧与压缩历史），只提取时间桶、模型、Token 与参考金额；Google 凭据仅在本机请求官方额度接口，绝不上传看板。
+- **本地处理**　只读解析本机 `conversations/*.db`（含 `.db-wal` 实时帧与压缩历史），提取时间桶、模型、Token 与参考金额。额度查询由本机官方 `agy` 处理，Google 凭据不会上传到看板。
 - **切号自动免计**：成员邮箱仅做 SHA-256 哈希比对，切到非家庭组号时自动跳过上报（看板显示 `非家庭组号 · 免计`）。
 - **超额拦截与按池子分模型放行**：后台开启 `auto-lock` 或手动锁定后，客户端 `PreInvocation` Hook 在发给模型前 0-Token 拦截并显示恢复倒计时（主号/管理员默认豁免，切回非家庭组号自动放行，`/family` 始终可用）；双池订阅模式下若仅单池（如 Claude）超额，显式切回仍有额度的 Gemini 模型直接放行。若有人卸载/禁用本地 Hook 硬用，3 分钟宽限期后会记录高危 `lock.bypassed` 事件并推 Webhook 告警。
 - **多层防篡改**：服务端按 `MAX()` 锁定单调高水位绝不少算；提供匿名会话级里程表（抓 `session.wipe` 删记录）、14 天跨时段掉额交集排查、**单人活跃时段掉额换算率对比**（`rate.underreport` 辅助排查按比例缩水上报）、协同额度离群拦截（`quota.outlier`）、设备指纹尾号 `#xxxx` 以及逐设备版本落后提醒与最低版本门禁（`426` 拒收旧版并给出恢复指引）。

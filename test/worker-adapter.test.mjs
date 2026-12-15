@@ -222,3 +222,38 @@ test('Worker ticket consumption creates exactly one session per valid ticket und
   assert.equal((await redeem(expired.enterUrl)).status, 401);
   assert.equal((await d1.prepare('SELECT COUNT(*) AS n FROM web_sessions').first()).n, 1);
 });
+
+test('Worker D1 claims just one manager request and keeps earlier quota timestamps on a partial upload', async (t) => {
+  const db = createMockD1Binding();
+  t.after(() => db.close());
+  const env = { DB: db, AGY_FAMILY_ADMIN_KEY: 'admin-test-only' };
+  const base = 'https://quota.workers.dev/api/admin/';
+  const api = async (path, body) => {
+    const res = await workerEntry.fetch(
+      new Request(base + path, {
+        method: body ? 'POST' : 'GET',
+        headers: { 'Content-Type': 'application/json', 'X-Admin-Key': env.AGY_FAMILY_ADMIN_KEY },
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+      env,
+    );
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  const refresh = (action, fields = {}) => api('master-quota/refresh', { action, ...fields });
+  const emailHash = 'f'.repeat(64);
+  const observedAt = Date.now() - 900_000;
+  await api('master-quota', { emailHash, source: 'agy-family-statusline', thirdPartyWeeklyPct: 72, observedAt });
+  assert.equal((await refresh('request')).state, 'pending');
+  const claims = await Promise.all([refresh('claim'), refresh('claim')]);
+  assert.equal(claims.filter((c) => c.id).length, 1);
+  const { id } = claims.find((c) => c.id);
+  await api('master-quota', { emailHash, source: 'agy-usage', geminiWeeklyPct: 61, observedAt: Date.now() });
+  await refresh('finish', { id, reason: 'captured' });
+  const { quotaRefresh, masterSubscriptionQuota: quota, settings } = await api('overview');
+  assert.equal(quotaRefresh.state, 'captured');
+  assert.equal(quota.windowObservedAt['3p-weekly'], observedAt);
+  assert.equal(quota.windowSource['gemini-weekly'], 'agy-usage');
+  assert.equal(settings.master_quota_refresh, undefined);
+  assert.equal(JSON.stringify(quotaRefresh).includes(id), false);
+});

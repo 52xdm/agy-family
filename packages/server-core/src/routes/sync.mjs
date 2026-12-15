@@ -228,19 +228,20 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       const blockedVersion = safeVersion(incomingClientVer);
       // Keep device state independent of audit retention and six-hour alert deduplication.
       // At most eight unregistered IDs can occupy observation slots for this member.
+      // Node 22.13 treats numbered SQLite placeholders as named parameters.
       const write = await db.run(`INSERT INTO device_version_state (member_id, device_id, blocked_version, blocked_at, block_revision)
-        SELECT ?1, ?2, ?3, ?4, 1 WHERE EXISTS (
-          SELECT 1 FROM device_version_state WHERE member_id=?1 AND device_id=?2
+        SELECT ?, ?, ?, ?, 1 WHERE EXISTS (
+          SELECT 1 FROM device_version_state WHERE member_id=? AND device_id=?
         ) OR EXISTS (
-          SELECT 1 FROM member_devices WHERE member_id=?1 AND device_id=?2
-        ) OR (SELECT COUNT(*) FROM device_version_state s WHERE s.member_id=?1 AND NOT EXISTS (
+          SELECT 1 FROM member_devices WHERE member_id=? AND device_id=?
+        ) OR (SELECT COUNT(*) FROM device_version_state s WHERE s.member_id=? AND NOT EXISTS (
           SELECT 1 FROM member_devices d WHERE d.member_id=s.member_id AND d.device_id=s.device_id
-        )) < ?5
+        )) < ?
         ON CONFLICT(member_id, device_id) DO UPDATE SET
           blocked_version=excluded.blocked_version, blocked_at=excluded.blocked_at,
           block_revision=block_revision+1, success_at=NULL, success_version=NULL
         WHERE excluded.blocked_at >= MAX(COALESCE(blocked_at,0), COALESCE(success_at,0))`,
-        [member.id, deviceId, blockedVersion, now, MAX_DEVICES_PER_MEMBER]);
+        [member.id, deviceId, blockedVersion, now, member.id, deviceId, member.id, deviceId, member.id, MAX_DEVICES_PER_MEMBER]);
       const recorded = (write?.meta?.changes ?? write?.changes) > 0;
       const recentBlock = recorded && await db.get(
         `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'version.blocked' AND detected_at >= ? LIMIT 1`,
@@ -957,6 +958,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     let masterQuotaUpdated = false;
     if (normSubQuota) {
       // Never allow member sync payloads to spoof `source: "manual"` and bypass observedAt monotonic guards.
+      const measured = normSubQuota.source !== 'manual' && normSubQuota.source !== 'sync';
       normSubQuota.source = 'sync';
       const isMismatch = accountStatus === 'mismatch';
       const isExplicitMaster = Boolean(body.subscriptionQuota?.isMasterExplicit);
@@ -964,8 +966,12 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       const validIncomingHash = /^[a-f0-9]{64}$/.test(incomingQuotaHash) ? incomingQuotaHash : '';
       const boundHash = String(member.expected_email_hash || '').trim().toLowerCase();
       const quotaVerifiedForBound = Boolean(
-        boundHash && (validIncomingHash ? validIncomingHash === boundHash : accountStatus === 'verified'),
+        boundHash && (validIncomingHash ? validIncomingHash === boundHash
+          : !measured && !incomingQuotaHash && accountStatus === 'verified'),
       );
+      // Legacy boards without an email binding authenticate their manager by
+      // the manager's membership token. A bound account always requires a match.
+      normSubQuota.verified = quotaVerifiedForBound || (!boundHash && member.role === 'manager' && !isMismatch);
       const canWriteMemberQuota = boundHash ? quotaVerifiedForBound : !isMismatch;
       const canWriteMasterQuota = boundHash ? quotaVerifiedForBound : (!isMismatch || isExplicitMaster);
       const safeLabel = normSubQuota.accountLabel || member.email_hint || member.name || '';

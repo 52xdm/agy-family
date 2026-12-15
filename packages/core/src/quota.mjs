@@ -7,11 +7,12 @@ import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   defaultDesktopAppStoragePaths,
   defaultIdeStateDbPaths,
+  extractEmailFromHookPayload,
   extractEmailFromSystemCredentialSecret,
   hashEmailSha256,
   maskEmailHint,
@@ -19,8 +20,12 @@ import {
   normalizeSha256Hex,
   readEmailFromCliTokenFile,
   readEmailFromIdeStateDbSync,
+  readRecentCliSession,
+  writeActiveAccountCache,
 } from './account.mjs';
 import { normalizeBaseUrl } from './invite.mjs';
+import { normalizeQuotaSource, QUOTA_WINDOWS } from './quota-windows.mjs';
+import { isCurrentQuotaProfile, quotaProfileEnv } from './quota-profiles.mjs';
 import { readAntigravitySystemCredentialSecret, resolvePowerShellBinary } from './system-credential.mjs';
 
 export { resolvePowerShellBinary };
@@ -80,7 +85,7 @@ function readAgyBarQuotaSlot({ home = homedir(), agyBarKey = '', now = Date.now(
   if (!qEntry || !qEntry.buckets || typeof qEntry.buckets !== 'object') return null;
 
   const obs = Number(qEntry.updatedAt || qEntry.observedAt) || 0;
-  if (!obs || now - obs > MAX_CACHE_AGE_MS) return null;
+  if (!obs || obs > now || now - obs > MAX_CACHE_AGE_MS) return null;
   return {
     observedAt: obs,
     updatedAt: obs,
@@ -184,11 +189,17 @@ export function writeLocalQuotaCache(cacheObj, { home = homedir() } = {}) {
 
 export function readLocalActiveEmailHint({
   home = homedir(),
+  now = Date.now(),
   platform = process.platform,
   env = process.env,
   readSystemCredential = undefined,
   execFileSyncFn = undefined,
 } = {}) {
+  const recent = readRecentCliSession({ home, now, allowSaved: platform === 'win32' });
+  if (recent) {
+    const label = readLocalQuotaCache({ home })?.accounts?.[recent.emailHash]?.accountLabel;
+    return { email: '', emailHash: recent.emailHash, maskedEmail: label || 'CLI session', source: recent.source };
+  }
   const cliTok = readEmailFromCliTokenFile(home);
   if (cliTok.email) {
     return {
@@ -261,17 +272,20 @@ export function readLocalActiveEmailHint({
   return null;
 }
 
-function normalizeBucketEntry(raw, observedAt) {
-  if (!raw || typeof raw !== 'object' || raw.disabled === true) return null;
-  const f = Number(raw.remaining_fraction ?? raw.remainingFraction ?? raw.remaining);
-  if (!Number.isFinite(f) || f < 0) return null;
-  const clamped = Math.round(Math.max(0, Math.min(1, f > 1 && f <= 100 ? f / 100 : f)) * 10_000) / 10_000;
+function normalizeBucketEntry(raw, observedAt, defaultSource = '') {
+  if (!raw || typeof raw !== 'object' || raw.disabled) return null;
+  const fraction = raw.remaining_fraction ?? raw.remainingFraction;
+  const value = fraction ?? raw.remaining;
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null;
+  const f = Number(value);
+  if (!Number.isFinite(f) || f < 0 || f > (fraction == null ? 100 : 1)) return null;
+  const clamped = Math.round((f > 1 ? f / 100 : f) * 10_000) / 10_000;
   const rawReset = raw.reset_ts ?? raw.resetAt ?? raw.reset_time ?? raw.resetTime ?? null;
   let resetTime = null;
   let resetTs = null;
   if (rawReset !== null && rawReset !== undefined && rawReset !== '') {
     const ms = typeof rawReset === 'number' ? rawReset : Date.parse(String(rawReset));
-    if (Number.isFinite(ms) && ms > EPOCH_SENTINEL_MS) {
+    if (Number.isFinite(ms) && ms > EPOCH_SENTINEL_MS && ms <= 8.64e15) {
       resetTs = Math.round(ms);
       resetTime = new Date(resetTs).toISOString();
     }
@@ -280,11 +294,13 @@ function normalizeBucketEntry(raw, observedAt) {
     remainingFraction: clamped,
     ...(resetTime ? { resetTime } : {}),
     ...(resetTs ? { resetTs } : {}),
-    observedAt: Number(raw.observedAt) || observedAt,
+    observedAt: Math.min(Number(raw.observedAt) || observedAt, observedAt),
+    source: normalizeQuotaSource(raw.source || defaultSource),
   };
 }
 
 function pickFresherQuotaBucket(incoming, cached, now) {
+  if (cached && cached.observedAt > now) cached = null;
   if (!incoming) {
     if (!cached) return null;
     if (now - (Number(cached.observedAt) || 0) > MAX_CACHE_AGE_MS) return null;
@@ -293,6 +309,7 @@ function pickFresherQuotaBucket(incoming, cached, now) {
     return cached;
   }
   if (!cached) return incoming;
+  if (cached.observedAt > incoming.observedAt && cached.observedAt <= now) return cached;
   if (now - (Number(cached.observedAt) || 0) > MAX_CACHE_AGE_MS) return incoming;
   const inTs = incoming.resetTs || null;
   const caTs = cached.resetTs || null;
@@ -312,35 +329,48 @@ function pickFresherQuotaBucket(incoming, cached, now) {
   return incoming;
 }
 
-function normalizeBucketsForOutput(rawBuckets, observedAt) {
+function normalizeBucketsForOutput(rawBuckets, observedAt, now, source) {
   if (!rawBuckets || typeof rawBuckets !== 'object') return null;
   const out = {};
-  for (const key of ['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly']) {
-    const b = normalizeBucketEntry(rawBuckets[key], observedAt);
-    if (b) {
+  for (const { id: key } of QUOTA_WINDOWS) {
+    const b = normalizeBucketEntry(rawBuckets[key], observedAt, source);
+    if (b && b.observedAt <= now && now - b.observedAt <= MAX_CACHE_AGE_MS) {
       out[key] = {
         remainingFraction: b.remainingFraction,
         ...(b.resetTime ? { resetTime: b.resetTime } : {}),
+        observedAt: b.observedAt,
+        source: b.source,
       };
     }
   }
   return Object.keys(out).length > 0 ? out : null;
 }
 
-/**
- * Passively ingest Antigravity CLI's official `statusLine` JSON payload into `~/.config/agy-family/quota-cache.json`.
- * Never stores plaintext email — stores only SHA-256 hash + masked hint + numeric quota fractions & reset timestamps.
- */
+// A CLI event must identify its own account. The email remains useful for
+// attributing usage even when the quota section is empty or absent.
+export function ingestActiveStatusLine(payload, { home = homedir(), now = Date.now() } = {}) {
+  const email = extractEmailFromHookPayload(payload);
+  if (!email) return { captured: false, matchedMaster: false, quota: null };
+  const emailHash = hashEmailSha256(email);
+  const busy = ['working', 'reviewing', 'tool_use', 'authenticating', 'initializing'].includes(payload.agent_state);
+  writeActiveAccountCache(emailHash, { home, now, slot: 'cli', source: 'statusline', busy });
+  const result = ingestStatusLineQuotaPayload({ ...payload, email }, { home, now });
+  return { ...result, emailHash };
+}
+
+// Local adapters can supply a pre-verified hash. The cache contains only a
+// masked label and numeric readings, never the plaintext email.
 export function ingestStatusLineQuotaPayload(payload, { home = homedir(), now = Date.now(), source = '' } = {}) {
   if (!payload || typeof payload !== 'object' || !payload.quota || typeof payload.quota !== 'object') {
     return { captured: false, matchedMaster: false, quota: null };
   }
 
-  const rawEmail = normalizeEmail(payload.email || payload.account?.email || payload.user_email || '');
+  const rawEmail = extractEmailFromHookPayload(payload);
   const emailHash = rawEmail ? hashEmailSha256(rawEmail) : normalizeSha256Hex(payload.emailHash || '');
+  if (!emailHash) return { captured: false, matchedMaster: false, quota: null };
   const maskedEmail = rawEmail ? maskEmailHint(rawEmail) : String(payload.maskedEmail || '').trim().slice(0, 80);
   const agyBarKey = rawEmail ? hashAgyBarAccountKey(rawEmail) : normalizeAgyBarKey(payload.agyBarKey || '');
-  const accountKey = emailHash || 'default';
+  const accountKey = emailHash;
   const planTier = normalizePlanTier(payload.plan_tier || payload.planTier || payload.tier || '');
 
   const existing = readLocalQuotaCache({ home }) || { version: 1, accounts: {} };
@@ -349,15 +379,27 @@ export function ingestStatusLineQuotaPayload(payload, { home = homedir(), now = 
   const prevBuckets = prevSlot.buckets && typeof prevSlot.buckets === 'object' ? prevSlot.buckets : {};
 
   const mergedBuckets = {};
-  for (const key of ['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly']) {
-    const inc = normalizeBucketEntry(payload.quota[key], now);
-    const prev = normalizeBucketEntry(prevBuckets[key], prevSlot.updatedAt || now);
+  const provider = normalizeQuotaSource(source || 'agy-family-statusline');
+  let valid = false;
+  let captured = false;
+  for (const { id: key } of QUOTA_WINDOWS) {
+    const entry = normalizeBucketEntry(payload.quota[key], now);
+    const inc = entry && now - entry.observedAt <= MAX_CACHE_AGE_MS ? entry : null;
+    if (inc) {
+      valid = true;
+      inc.source = provider;
+    }
+    const prev = normalizeBucketEntry(prevBuckets[key], prevSlot.observedAt || prevSlot.updatedAt || now, prevSlot.source);
     const winner = pickFresherQuotaBucket(inc, prev, now);
+    if (winner && winner === inc) captured = true;
     if (winner) mergedBuckets[key] = winner;
   }
 
-  if (Object.keys(mergedBuckets).length === 0) {
+  if (!valid || !Object.keys(mergedBuckets).length) {
     return { captured: false, matchedMaster: false, quota: null };
+  }
+  if (!captured) {
+    return { captured: false, matchedMaster: false, emailHash, quota: extractLocalSubscriptionQuota({ home, expectedEmailHash: emailHash, now }) };
   }
 
   const nextSlot = {
@@ -365,8 +407,8 @@ export function ingestStatusLineQuotaPayload(payload, { home = homedir(), now = 
     ...(agyBarKey || prevSlot.agyBarKey ? { agyBarKey: agyBarKey || prevSlot.agyBarKey } : {}),
     accountLabel: maskedEmail || prevSlot.accountLabel || '',
     planTier: planTier || prevSlot.planTier || '',
-    source: String(source || 'agy-family-statusline').slice(0, 24) || 'agy-family-statusline',
-    observedAt: now,
+    source: provider,
+    observedAt: Math.max(...Object.values(mergedBuckets).map(b => b.observedAt)),
     updatedAt: now,
     buckets: mergedBuckets,
   };
@@ -384,7 +426,7 @@ export function ingestStatusLineQuotaPayload(payload, { home = homedir(), now = 
 
   const mCfg = readMasterConfig({ home });
   const mHash = normalizeSha256Hex(mCfg?.emailHash || '');
-  const matchedMaster = Boolean(mCfg && (!mHash || (emailHash && emailHash === mHash)));
+  const matchedMaster = Boolean(mHash && emailHash === mHash);
 
   const quotaOut = {
     emailHash: nextSlot.emailHash || '',
@@ -392,8 +434,8 @@ export function ingestStatusLineQuotaPayload(payload, { home = homedir(), now = 
     accountLabel: nextSlot.accountLabel || (matchedMaster && mCfg?.maskedEmail) || '',
     source: nextSlot.source,
     isMasterExplicit: matchedMaster,
-    observedAt: now,
-    buckets: normalizeBucketsForOutput(mergedBuckets, now),
+    observedAt: nextSlot.observedAt,
+    buckets: normalizeBucketsForOutput(mergedBuckets, nextSlot.observedAt, now, provider),
   };
 
   return { captured: true, matchedMaster, emailHash, quota: quotaOut };
@@ -456,34 +498,35 @@ export function extractLocalSubscriptionQuota({
     slot = agyBarOnly;
     if (masterAppliesToBoard) isMasterExplicit = true;
   } else {
-    // If agy-bar has a strictly newer quota refresh for the exact same bound account (e.g. user ran
-    // `agy-bar account refresh` while switched to a personal account), merge per-bucket via pickFresherQuotaBucket.
+    // Compare each bucket separately. A newer Gemini timestamp says nothing
+    // about the age of Claude from the same account.
     const slotAgyBarKey = normalizeAgyBarKey(slot.agyBarKey || masterAgyBarKey || '');
     if (slotAgyBarKey) {
       const agyBarSlot = readAgyBarQuotaSlot({ home, agyBarKey: slotAgyBarKey, now });
       const slotObs = Number(slot.observedAt || slot.updatedAt) || 0;
-      if (agyBarSlot && agyBarSlot.observedAt > slotObs) {
+      if (agyBarSlot) {
         const merged = {};
-        for (const key of ['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly']) {
-          const inc = normalizeBucketEntry(agyBarSlot.buckets?.[key], agyBarSlot.observedAt);
-          const prev = normalizeBucketEntry(slot.buckets?.[key], slotObs || now);
-          const winner = pickFresherQuotaBucket(inc, prev, now);
+        for (const { id: key } of QUOTA_WINDOWS) {
+          const inc = normalizeBucketEntry(agyBarSlot.buckets?.[key], agyBarSlot.observedAt, agyBarSlot.source);
+          const prev = slotObs > 0 && slotObs <= now ? normalizeBucketEntry(slot.buckets?.[key], slotObs, slot.source) : null;
+          const winner = inc && (!prev || inc.observedAt > prev.observedAt) ? pickFresherQuotaBucket(inc, prev, now) : prev;
           if (winner) merged[key] = winner;
         }
+        const newer = agyBarSlot.observedAt > slotObs || slotObs > now;
         slot = {
           ...slot,
-          ...agyBarSlot,
-          buckets: Object.keys(merged).length > 0 ? merged : agyBarSlot.buckets,
+          ...(newer ? agyBarSlot : {}),
+          buckets: merged,
           emailHash: slot.emailHash || (isMasterExplicit ? mHash : '') || cleanExpected || '',
-          planTier: agyBarSlot.planTier || slot.planTier || '',
-          accountLabel: agyBarSlot.accountLabel || slot.accountLabel || '',
+          planTier: (newer && agyBarSlot.planTier) || slot.planTier || agyBarSlot.planTier || '',
+          accountLabel: slot.accountLabel || agyBarSlot.accountLabel || '',
         };
       }
     }
   }
-  const obs = Number(slot.observedAt || slot.updatedAt) || now;
-  if (obs > 0 && now - obs > MAX_CACHE_AGE_MS) return null;
-  const buckets = normalizeBucketsForOutput(slot.buckets, obs);
+  const obs = Number(slot.observedAt || slot.updatedAt);
+  if (!obs || obs > now || now - obs > MAX_CACHE_AGE_MS) return null;
+  const buckets = normalizeBucketsForOutput(slot.buckets, obs, now, slot.source);
   if (!buckets) return null;
 
   const resolvedEmailHash = normalizeSha256Hex(slot.emailHash || (isMasterExplicit ? mHash : '') || cleanExpected || '');
@@ -496,7 +539,7 @@ export function extractLocalSubscriptionQuota({
     accountLabel: String(slot.accountLabel || (isMasterExplicit ? mCfg?.maskedEmail : '') || ''),
     source: String(slot.source || 'agy-family-statusline'),
     isMasterExplicit,
-    observedAt: obs,
+    observedAt: Math.max(...Object.values(buckets).map(b => b.observedAt)),
     buckets,
   };
 }
@@ -693,9 +736,10 @@ export function quotaProbeStatePath(home = homedir()) {
 }
 
 function isExecutableFile(fp, platform = process.platform) {
-  if (!fp || !existsSync(fp)) return false;
-  if (platform === 'win32') return true;
+  if (!fp || !isAbsolute(fp) || !existsSync(fp)) return false;
   try {
+    if (!statSync(fp).isFile()) return false;
+    if (platform === 'win32') return true;
     accessSync(fp, fsConstants.X_OK);
     return true;
   } catch {
@@ -711,6 +755,19 @@ function getEnvValueCaseInsensitive(env, name) {
     if (k.toLowerCase() === lower) return String(env[k] || '');
   }
   return '';
+}
+
+// No board keys or internal sync state should be inherited by agy or its plugins.
+export function agyChildEnv({ home, env, platform, interactive = false, profile = null }) {
+  const childEnv = profile
+    ? quotaProfileEnv(env, profile.dir, platform)
+    : Object.fromEntries(Object.entries(env).filter(([key]) => !/^AGY_FAMILY_/i.test(key)));
+  return {
+    ...childEnv,
+    ...(profile ? {} : platform === 'win32' ? { USERPROFILE: home } : { HOME: home }),
+    AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+    ...(!interactive ? { BROWSER: 'false', NO_COLOR: '1' } : {}),
+  };
 }
 
 function withPrependedPath(env, extraDirs, platform = process.platform) {
@@ -739,17 +796,21 @@ function withPrependedPath(env, extraDirs, platform = process.platform) {
   return next;
 }
 
-export function resolveAgyCliBinary({ home = homedir(), env = process.env, platform = process.platform } = {}) {
+export function resolveAgyCliBinary({
+  home = homedir(), env = process.env, platform = process.platform, allowConPtyShim = false,
+} = {}) {
   const override = getEnvValueCaseInsensitive(env, 'AGY_BIN').trim();
-  if (override && isExecutableFile(override, platform)) return override;
+  if (override) return isExecutableFile(override, platform) ? override : null;
   const sep = platform === 'win32' ? ';' : ':';
-  const binNames = platform === 'win32' ? ['agy.exe', 'agy.cmd', 'agy.bat', 'agy'] : ['agy'];
+  const name = platform === 'win32' ? 'agy.exe' : 'agy';
   const localAppData = getEnvValueCaseInsensitive(env, 'LOCALAPPDATA') || join(home, 'AppData', 'Local');
   const searchDirs = [
     join(home, '.local', 'bin'),
+    join(home, '.gemini', 'bin'),
     join(home, '.gemini', 'antigravity-cli', 'bin'),
     ...(platform === 'win32'
       ? [
+          join(localAppData, 'agy', 'bin'),
           join(localAppData, 'Programs', 'antigravity'),
           join(localAppData, 'Programs', 'Antigravity'),
           join(localAppData, 'Programs', 'Antigravity', 'bin'),
@@ -761,19 +822,24 @@ export function resolveAgyCliBinary({ home = homedir(), env = process.env, platf
         : ['/usr/local/bin', '/usr/bin']),
     ...getEnvValueCaseInsensitive(env, 'PATH')
       .split(sep)
+      .map(d => d.replace(/^"|"$/g, ''))
       .filter(Boolean),
   ];
   const seen = new Set();
+  let shim = null;
   for (const dir of searchDirs) {
     const key = platform === 'win32' ? dir.toLowerCase() : dir;
     if (seen.has(key)) continue;
     seen.add(key);
-    for (const name of binNames) {
-      const candidate = join(dir, name);
-      if (isExecutableFile(candidate, platform)) return candidate;
+    const candidate = join(dir, name);
+    if (isExecutableFile(candidate, platform)) return candidate;
+    // Only the legacy ConPTY runner understands command launchers. Always
+    // prefer a native executable, including one in a later search directory.
+    if (!shim && platform === 'win32' && allowConPtyShim) {
+      shim = ['agy.cmd', 'agy.bat'].map(file => join(dir, file)).find(file => isExecutableFile(file, platform)) || null;
     }
   }
-  return null;
+  return shim;
 }
 
 export function resolvePython3Binary({ env = process.env, platform = process.platform } = {}) {
@@ -798,14 +864,29 @@ export function resolvePython3Binary({ env = process.env, platform = process.pla
   return null;
 }
 
+export function isQuotaSnapshotFresh(quota, now, minAgeMs = DEFAULT_QUOTA_PROBE_MIN_AGE_MS, profile = null) {
+  const entries = Object.values(quota?.buckets || {});
+  // A busy native statusLine may continuously refresh just one pool. Give the
+  // saved login a chance to supply the rest, then honor its own partial result.
+  if (profile && entries.length < QUOTA_WINDOWS.length &&
+      !entries.some(b => b.source === 'agy-profile-statusline' || b.source === 'agy-profile-usage')) return false;
+  return entries.length > 0 && entries.every(b => {
+    const age = now - b.observedAt;
+    return age >= 0 && age < minAgeMs &&
+      !(b.resetTime && Date.parse(b.resetTime) <= now && b.remainingFraction < 1);
+  });
+}
+
 /**
  * Decide whether this device should run a zero-token headless `agy --settings` statusLine startup probe
  * to refresh live 5h/weekly subscription quota even when members only use Desktop IDE (never opening CLI).
- * Supports macOS / Linux (POSIX PTY via python3) and Windows 10/11 (native Win32 ConPTY via PowerShell).
+ * Supports macOS (system expect), Linux/POSIX (python3), and Windows 10/11 (ConPTY).
  */
 export function shouldAutoProbeQuota({
   home = homedir(),
+  profile = null,
   expectedEmailHash = '',
+  loginHash = '',
   minAgeMs = DEFAULT_QUOTA_PROBE_MIN_AGE_MS,
   backoffMs = DEFAULT_QUOTA_PROBE_BACKOFF_MS,
   now = Date.now(),
@@ -817,11 +898,14 @@ export function shouldAutoProbeQuota({
     return { shouldProbe: false, reason: 'unsupported-platform' };
   }
 
-  const localHint = readLocalActiveEmailHint({ home, platform, env });
+  const verified = normalizeSha256Hex(loginHash);
+  const localHint = verified
+    ? { emailHash: verified, source: 'agy-login' }
+    : readLocalActiveEmailHint({ home, platform, env, now });
   const cleanExpected = normalizeSha256Hex(expectedEmailHash);
 
   if (platform !== 'win32') {
-    if (!localHint || localHint.source !== 'cli-token' || !localHint.emailHash) {
+    if (!localHint?.emailHash || (!verified && localHint.source !== 'cli-token' && !force)) {
       return { shouldProbe: false, reason: 'no-cli-login' };
     }
     if (cleanExpected && localHint.emailHash !== cleanExpected) {
@@ -835,18 +919,23 @@ export function shouldAutoProbeQuota({
     }
   }
 
-  const agyBin = resolveAgyCliBinary({ home, env, platform });
+  const agyBin = resolveAgyCliBinary({ home, env, platform, allowConPtyShim: !profile });
   if (!agyBin) {
     return { shouldProbe: false, reason: 'agy-not-found', emailHash: localHint?.emailHash || '' };
   }
 
   let python3Bin = null;
+  let expectBin = null;
   let powershellBin = null;
   if (platform === 'win32') {
     powershellBin = resolvePowerShellBinary({ env, platform });
     if (!powershellBin) {
       return { shouldProbe: false, reason: 'powershell-not-found', emailHash: localHint?.emailHash || '' };
     }
+  } else if (platform === 'darwin' && process.platform === 'darwin' &&
+             !env.PYTHON3_BIN && isExecutableFile('/usr/bin/expect', platform)) {
+    // /usr/bin/python3 can be a developer tools installer stub on a fresh Mac.
+    expectBin = '/usr/bin/expect';
   } else {
     python3Bin = resolvePython3Binary({ env, platform });
     if (!python3Bin) {
@@ -856,26 +945,13 @@ export function shouldAutoProbeQuota({
 
   const cacheAccountKey = localHint?.emailHash || cleanExpected || '';
   if (!force) {
-    const cache = readLocalQuotaCache({ home });
-    const slot = (cacheAccountKey && cache?.accounts?.[cacheAccountKey]) || (!cacheAccountKey && cache?.accounts?.[cache?.lastAccountKey]) || null;
-    const obs = Number(slot?.observedAt || slot?.updatedAt || 0);
-    const hasExpiredReset = Boolean(
-      slot?.buckets &&
-        ['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly'].some((k) => {
-          const b = slot.buckets[k];
-          if (!b || typeof b !== 'object') return false;
-          const rawReset = b.resetTs ?? b.resetTime ?? b.reset_time ?? null;
-          const resetMs = typeof rawReset === 'number' ? rawReset : rawReset ? Date.parse(String(rawReset)) : NaN;
-          const frac = Number(b.remainingFraction ?? b.remaining_fraction ?? 1);
-          return Number.isFinite(resetMs) && resetMs > EPOCH_SENTINEL_MS && resetMs <= now && frac < 0.999;
-        }),
-    );
-    if (!hasExpiredReset && obs > 0 && now - obs < minAgeMs) {
-      return { shouldProbe: false, reason: 'cache-fresh', ageMs: now - obs, emailHash: cacheAccountKey };
+    const slot = extractLocalSubscriptionQuota({ home, expectedEmailHash: cacheAccountKey, now });
+    if (isQuotaSnapshotFresh(slot, now, minAgeMs, profile)) {
+      return { shouldProbe: false, reason: 'cache-fresh', ageMs: now - slot.observedAt, emailHash: cacheAccountKey };
     }
-    const probeState = readJsonSafe(quotaProbeStatePath(home));
+    const probeState = readJsonSafe(quotaProbeStatePath(profile?.dir || home));
     const lastAttempt = Number(probeState?.lastAttemptAt || 0);
-    if (lastAttempt > 0 && now - lastAttempt < backoffMs) {
+    if (lastAttempt > 0 && lastAttempt <= now && now - lastAttempt < backoffMs) {
       return { shouldProbe: false, reason: 'backoff', ageMs: now - lastAttempt, emailHash: cacheAccountKey };
     }
   }
@@ -884,11 +960,32 @@ export function shouldAutoProbeQuota({
     shouldProbe: true,
     reason: force ? 'forced' : 'stale-cache',
     agyBin,
+    expectBin,
     python3Bin,
     powershellBin,
     emailHash: cacheAccountKey,
   };
 }
+
+// Fixed Tcl source with paths passed as argv. Never send keystrokes or store
+// terminal output. -N and -n keep both global and user expect startup files off.
+const PTY_PROBE_EXPECT = `
+log_user 0
+lassign $argv agy settings output seconds
+spawn -noecho $agy --settings $settings
+set pid [exp_pid]
+set deadline [expr {[clock seconds] + $seconds}]
+while {[clock seconds] < $deadline && ![file exists $output]} {
+  expect -timeout 0 {
+    eof {break}
+    -re {.+} {}
+    timeout {after 100}
+  }
+}
+catch {exec /bin/kill -TERM $pid}
+catch close
+catch {wait -nowait}
+`;
 
 const PTY_PROBE_PY = [
   'import json, os, pty, select, signal, subprocess, sys, time',
@@ -1103,7 +1200,9 @@ export const WIN_CONPTY_PROBE_PS1 = [
  */
 export async function probeLiveQuotaViaAgyCli({
   home = homedir(),
+  profile = null,
   expectedEmailHash = '',
+  loginHash = '',
   force = false,
   minAgeMs = DEFAULT_QUOTA_PROBE_MIN_AGE_MS,
   backoffMs = DEFAULT_QUOTA_PROBE_BACKOFF_MS,
@@ -1114,9 +1213,14 @@ export async function probeLiveQuotaViaAgyCli({
   executable = process.execPath,
   probeRunner = null,
 } = {}) {
+  const revoked = () => profile && !isCurrentQuotaProfile(home, profile);
+  const cancelled = { captured: false, matchedMaster: false, quota: null, reason: 'account-changed' };
+  if (revoked()) return { ...cancelled, probed: false };
   const decision = shouldAutoProbeQuota({
     home,
+    profile,
     expectedEmailHash,
+    loginHash,
     minAgeMs,
     backoffMs,
     now,
@@ -1128,7 +1232,7 @@ export async function probeLiveQuotaViaAgyCli({
     return { probed: false, captured: false, matchedMaster: false, quota: null, reason: decision.reason };
   }
 
-  const stateFile = quotaProbeStatePath(home);
+  const stateFile = quotaProbeStatePath(profile?.dir || home);
   const prevState = readJsonSafe(stateFile) || {};
   try {
     writeJsonAtomic(
@@ -1144,10 +1248,19 @@ export async function probeLiveQuotaViaAgyCli({
 
   let capturedPayload = null;
   let tmpDir = '';
+  const childEnv = withPrependedPath(
+    { ...agyChildEnv({ home, env, platform, profile }), TERM: 'xterm-256color' },
+    platform === 'win32'
+      ? [dirname(decision.agyBin), dirname(executable)]
+      : [dirname(decision.agyBin), dirname(executable), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'],
+    platform,
+  );
   try {
     if (typeof probeRunner === 'function') {
       capturedPayload = await probeRunner({
+        env: childEnv,
         agyBin: decision.agyBin,
+        expectBin: decision.expectBin,
         python3Bin: decision.python3Bin,
         powershellBin: decision.powershellBin,
         timeoutMs,
@@ -1198,18 +1311,6 @@ export async function probeLiveQuotaViaAgyCli({
       );
 
       const timeoutSec = Math.max(5, Math.min(25, Math.round(timeoutMs / 1000)));
-      const childEnv = withPrependedPath(
-        {
-          ...env,
-          ...(platform === 'win32' ? { USERPROFILE: home } : { HOME: home }),
-          TERM: 'xterm-256color',
-        },
-        platform === 'win32'
-          ? [dirname(decision.agyBin), dirname(executable)]
-          : [dirname(decision.agyBin), dirname(executable), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'],
-        platform,
-      );
-
       await new Promise((resolveDone) => {
         let child;
         if (platform === 'win32') {
@@ -1236,13 +1337,21 @@ export async function probeLiveQuotaViaAgyCli({
               String(timeoutSec),
             ],
             {
+              cwd: tmpDir,
               env: childEnv,
               stdio: ['ignore', 'ignore', 'ignore'],
               windowsHide: true,
             },
           );
+        } else if (decision.expectBin) {
+          const expectFile = join(tmpDir, 'probe.exp');
+          writeFileSync(expectFile, PTY_PROBE_EXPECT, { mode: 0o600 });
+          child = spawn(decision.expectBin, [
+            '-N', '-n', '-f', expectFile, decision.agyBin, settingsFile, outFile, String(timeoutSec),
+          ], { cwd: tmpDir, env: childEnv, stdio: 'ignore' });
         } else {
           child = spawn(decision.python3Bin, ['-c', PTY_PROBE_PY, decision.agyBin, settingsFile, outFile, String(timeoutSec)], {
+            cwd: tmpDir,
             env: childEnv,
             stdio: ['ignore', 'ignore', 'ignore'],
           });
@@ -1267,9 +1376,19 @@ export async function probeLiveQuotaViaAgyCli({
       capturedPayload = readJsonSafe(outFile);
     }
 
+    // On logout, skip both the quota cache and the state file inside the
+    // old profile, including when the terminal returned no payload.
+    if (revoked()) return { ...cancelled, probed: true };
     if (capturedPayload && typeof capturedPayload === 'object' && capturedPayload.quota) {
       const doneNow = typeof probeRunner === 'function' ? now : Date.now();
-      const ingested = ingestStatusLineQuotaPayload(capturedPayload, { home, now: doneNow });
+      const hash = hashEmailSha256(capturedPayload.email);
+      const expected = normalizeSha256Hex(expectedEmailHash) || normalizeSha256Hex(loginHash);
+      const session = !profile && readRecentCliSession({ home, now: Math.max(Date.now(), doneNow) });
+      const changed = session && session.observedAt >= now && session.emailHash !== hash;
+      const rejected = !hash ? 'email-unknown' : expected && hash !== expected ? 'account-mismatch' : changed ? 'account-changed' : '';
+      const source = profile ? 'agy-profile-statusline' : 'agy-family-statusline';
+      const ingested = rejected ? {} : ingestStatusLineQuotaPayload(capturedPayload, { home, now: doneNow, source });
+      const reason = rejected || (ingested.captured ? 'captured' : 'empty-quota');
       try {
         writeJsonAtomic(
           stateFile,
@@ -1277,7 +1396,7 @@ export async function probeLiveQuotaViaAgyCli({
             lastAttemptAt: now,
             lastSuccessAt: ingested.captured ? doneNow : prevState.lastSuccessAt || 0,
             ok: Boolean(ingested.captured),
-            reason: ingested.captured ? 'captured' : 'empty-quota',
+            reason,
           },
           0o600,
         );
@@ -1288,7 +1407,7 @@ export async function probeLiveQuotaViaAgyCli({
         matchedMaster: Boolean(ingested.matchedMaster),
         emailHash: ingested.emailHash || '',
         quota: ingested.quota || null,
-        reason: ingested.captured ? 'captured' : 'empty-quota',
+        reason,
       };
     }
 

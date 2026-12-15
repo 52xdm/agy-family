@@ -1,6 +1,7 @@
 // HTTP response builders, request parsers, cookie/session encoding,
 // and shared SQL upsert helpers for server-core.
 
+import { QUOTA_SOURCES, QUOTA_WINDOWS } from '../../core/src/quota-windows.mjs';
 import { sha256Hex } from './crypto.mjs';
 
 export const SERVER_VERSION = '0.7.12';
@@ -426,44 +427,53 @@ export const UPSERT_MEMBER_DEVICE_SQL = `INSERT INTO member_devices
    last_city = CASE WHEN excluded.last_city != '' THEN excluded.last_city ELSE member_devices.last_city END,
    last_seen_at = excluded.last_seen_at`;
 
+// Keep one row per scope. A late Claude measurement may be newer for Claude
+// even when a newer Gemini write has already advanced the row's observed_at.
+const quotaColumns = QUOTA_WINDOWS.flatMap(({ column }) =>
+  ['pct', 'reset_at', 'observed_at', 'provider', 'verified'].map(suffix => column + '_' + suffix));
+const quotaFields = ['scope', 'member_id', 'account_label', 'plan_tier', ...quotaColumns, 'source', 'observed_at', 'updated_at'];
+const newerQuotaRow = "(excluded.observed_at >= subscription_quotas.observed_at OR excluded.source = 'manual')";
+const windowGuards = QUOTA_WINDOWS.map(({ column }) =>
+  `(excluded.${column}_pct IS NOT NULL AND (subscription_quotas.${column}_pct IS NULL
+    OR excluded.${column}_observed_at >= COALESCE(subscription_quotas.${column}_observed_at, subscription_quotas.observed_at)
+    OR excluded.source = 'manual'))`);
+const windowUpdates = QUOTA_WINDOWS.flatMap(({ column }, i) =>
+  ['pct', 'reset_at', 'observed_at', 'provider', 'verified'].map(suffix => {
+    const key = column + '_' + suffix;
+    // Freeze the old row metadata before a partial upload changes its shared fields.
+    const legacy = {
+      observed_at: 'subscription_quotas.observed_at',
+      provider: `CASE WHEN subscription_quotas.source IN ('manual','${QUOTA_SOURCES.join("','")}') THEN subscription_quotas.source ELSE 'sync' END`,
+      verified: "CASE WHEN subscription_quotas.source = 'sync-unbound' THEN 0 ELSE 1 END",
+    }[suffix];
+    const previous = legacy
+      ? `CASE WHEN subscription_quotas.${column}_pct IS NOT NULL THEN COALESCE(subscription_quotas.${key}, ${legacy}) END`
+      : 'subscription_quotas.' + key;
+    return `${key} = CASE WHEN ${windowGuards[i]} THEN excluded.${key} ELSE ${previous} END`;
+  }));
+
 export const UPSERT_SUBSCRIPTION_QUOTA_SQL = `INSERT INTO subscription_quotas
-  (scope, member_id, account_label, plan_tier, gemini_5h_pct, gemini_5h_reset_at, gemini_weekly_pct, gemini_weekly_reset_at, third_party_5h_pct, third_party_5h_reset_at, third_party_weekly_pct, third_party_weekly_reset_at, source, observed_at, updated_at)
- VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
- ON CONFLICT (scope)
- DO UPDATE SET
+  (${quotaFields.join(', ')}) VALUES (${quotaFields.map(() => '?').join(', ')})
+ ON CONFLICT (scope) DO UPDATE SET
    member_id = COALESCE(excluded.member_id, subscription_quotas.member_id),
-   account_label = CASE WHEN excluded.account_label != '' THEN excluded.account_label ELSE subscription_quotas.account_label END,
-   plan_tier = CASE WHEN excluded.plan_tier != '' THEN excluded.plan_tier ELSE subscription_quotas.plan_tier END,
-   gemini_5h_pct = COALESCE(excluded.gemini_5h_pct, subscription_quotas.gemini_5h_pct),
-   gemini_5h_reset_at = CASE WHEN excluded.gemini_5h_pct IS NOT NULL THEN excluded.gemini_5h_reset_at ELSE subscription_quotas.gemini_5h_reset_at END,
-   gemini_weekly_pct = COALESCE(excluded.gemini_weekly_pct, subscription_quotas.gemini_weekly_pct),
-   gemini_weekly_reset_at = CASE WHEN excluded.gemini_weekly_pct IS NOT NULL THEN excluded.gemini_weekly_reset_at ELSE subscription_quotas.gemini_weekly_reset_at END,
-   third_party_5h_pct = COALESCE(excluded.third_party_5h_pct, subscription_quotas.third_party_5h_pct),
-   third_party_5h_reset_at = CASE WHEN excluded.third_party_5h_pct IS NOT NULL THEN excluded.third_party_5h_reset_at ELSE subscription_quotas.third_party_5h_reset_at END,
-   third_party_weekly_pct = COALESCE(excluded.third_party_weekly_pct, subscription_quotas.third_party_weekly_pct),
-   third_party_weekly_reset_at = CASE WHEN excluded.third_party_weekly_pct IS NOT NULL THEN excluded.third_party_weekly_reset_at ELSE subscription_quotas.third_party_weekly_reset_at END,
-   source = excluded.source,
-   observed_at = excluded.observed_at,
+   account_label = CASE WHEN ${newerQuotaRow} AND excluded.account_label != '' THEN excluded.account_label ELSE subscription_quotas.account_label END,
+   plan_tier = CASE WHEN ${newerQuotaRow} AND excluded.plan_tier != '' THEN excluded.plan_tier ELSE subscription_quotas.plan_tier END,
+   ${windowUpdates.join(',\n   ')},
+   source = CASE WHEN ${newerQuotaRow} THEN excluded.source ELSE subscription_quotas.source END,
+   observed_at = MAX(excluded.observed_at, subscription_quotas.observed_at),
    updated_at = excluded.updated_at
- WHERE excluded.observed_at >= subscription_quotas.observed_at OR excluded.source = 'manual'`;
+ WHERE ${windowGuards.join(' OR ')}`;
 
 export function buildSubscriptionQuotaParams(scope, memberId, norm, now) {
   return [
-    scope,
-    memberId || null,
-    norm.accountLabel || '',
-    norm.planTier || '',
-    norm.gemini5hPct,
-    norm.gemini5hResetAt,
-    norm.geminiWeeklyPct,
-    norm.geminiWeeklyResetAt,
-    norm.thirdParty5hPct,
-    norm.thirdParty5hResetAt,
-    norm.thirdPartyWeeklyPct,
-    norm.thirdPartyWeeklyResetAt,
-    norm.source || 'sync',
-    norm.observedAt || now,
-    now,
+    scope, memberId || null, norm.accountLabel || '', norm.planTier || '',
+    ...QUOTA_WINDOWS.flatMap(({ id, field }) => {
+      const pct = norm[field + 'Pct'];
+      if (pct == null) return [null, null, null, null, null];
+      return [pct, norm[field + 'ResetAt'], norm.windowObservedAt[id],
+        norm.source === 'manual' ? 'manual' : norm.windowSource[id], norm.verified ? 1 : 0];
+    }),
+    norm.source || 'sync', norm.observedAt || now, now,
   ];
 }
 

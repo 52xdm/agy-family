@@ -2,8 +2,11 @@
 import childProcess from 'node:child_process';
 import os from 'node:os';
 import { syncBuiltinESMExports } from 'node:module';
+import { join } from 'node:path';
 
 os.homedir = () => process.env.AGY_TEST_PROFILE;
+// Never let the fixture run an agy from the developer's PATH or another profile.
+process.env.AGY_BIN = join(os.homedir(), '.gemini', 'bin', process.platform === 'win32' ? 'agy.exe' : 'agy');
 const disallowNativeProbe = () => { throw new Error('Native credential and quota probes are disabled in CLI tests'); };
 childProcess.execFileSync = disallowNativeProbe;
 childProcess.spawn = disallowNativeProbe;

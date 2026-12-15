@@ -22,6 +22,7 @@ const EMAIL_BASIC_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const LEDGER_RETENTION_MS = 35 * 24 * 60 * 60 * 1000;
 const ACTIVE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const SYSTEM_CRED_CACHE_TTL_MS = 5 * 60 * 1000;
+const CLI_SESSION_TTL_MS = 5 * 60 * 1000;
 
 export function normalizeEmail(rawEmail) {
   const s = String(rawEmail || '').trim().toLowerCase();
@@ -105,7 +106,7 @@ function writeAccountCacheAtomic(cacheFile, data) {
 
 export function writeActiveAccountCache(
   emailHash,
-  { home = homedir(), slot = 'any', source = 'detected', now = Date.now() } = {},
+  { home = homedir(), slot = 'any', source = 'detected', now = Date.now(), busy = false } = {},
 ) {
   const cleanHash = normalizeSha256Hex(emailHash);
   if (!cleanHash) return false;
@@ -120,6 +121,7 @@ export function writeActiveAccountCache(
       }
     }
     const entry = { emailHash: cleanHash, source: String(source || 'detected').slice(0, 24), observedAt: now };
+    if (busy && slot === 'cli') entry.busy = true;
     const next = {
       ...existing,
       emailHash: cleanHash,
@@ -143,6 +145,7 @@ function readActiveAccountCache(home, now, maxAgeMs = ACTIVE_CACHE_TTL_MS) {
     const fresh = (entry) =>
       entry &&
       normalizeSha256Hex(entry.emailHash) &&
+      now >= Number(entry.observedAt || 0) &&
       now - Number(entry.observedAt || 0) <= ttl
         ? normalizeSha256Hex(entry.emailHash)
         : '';
@@ -155,16 +158,29 @@ function readActiveAccountCache(home, now, maxAgeMs = ACTIVE_CACHE_TTL_MS) {
             observedAt: Number(sysRaw.observedAt),
           }
         : null;
+    const cli = fresh(cached.cli);
+    const cliEvidence = cli && ['hook', 'statusline', 'agy-login'].includes(cached.cli.source)
+      ? { emailHash: cli, observedAt: cached.cli.observedAt, source: cached.cli.source, busy: cached.cli.busy === true }
+      : null;
     return {
       any: fresh(cached),
       desktop: fresh(cached.desktop),
       ide: fresh(cached.ide),
-      cli: fresh(cached.cli),
+      cli,
+      cliEvidence,
+      cliSession: cliEvidence && now - cliEvidence.observedAt <= CLI_SESSION_TTL_MS ? cliEvidence : null,
       systemCred,
     };
   } catch {
     return { any: '', desktop: '', ide: '', cli: '', systemCred: null };
   }
+}
+
+// A live CLI observation belongs to this surface. A saved quota account or the
+// modification time of a refreshed legacy credential cannot establish that.
+export function readRecentCliSession({ home = homedir(), now = Date.now(), allowSaved = false } = {}) {
+  const cache = readActiveAccountCache(home, now);
+  return (allowSaved ? cache.cliEvidence : cache.cliSession) || null;
 }
 
 function writeSystemCredentialAccountCache(emailHash, { home = homedir(), scopeFp = '', now = Date.now() } = {}) {
@@ -612,11 +628,14 @@ export async function detectLocalActiveAccountHash({
     ideMtimeMs = chosen.mtimeMs;
   }
 
-  const cliInfo = readEmailFromCliTokenFile(home);
-  let cliHash = hashEmailSha256(cliInfo.email) || '';
-  let cliSource = cliHash ? 'cli-token' : '';
-  const cliMtimeMs = cliInfo.mtimeMs;
   const cached = readActiveAccountCache(home, now, maxCacheAgeMs);
+  // The legacy Windows slot may still identify the previous account long
+  // after a switch (#33). Until the next official login check, prefer the
+  // last direct observation within the normal, bounded account-cache TTL.
+  const cliInfo = (platform === 'win32' ? cached.cliEvidence : cached.cliSession) || readEmailFromCliTokenFile(home);
+  let cliHash = cliInfo.emailHash || hashEmailSha256(cliInfo.email) || '';
+  let cliSource = cliInfo.source || (cliHash ? 'cli-token' : '');
+  const cliMtimeMs = cliInfo.observedAt || cliInfo.mtimeMs;
 
   // Windows agy CLI (1.5+) stores its OAuth credential in Windows Credential Manager (`gemini:antigravity`)
   // instead of `~/.gemini/*oauth-token`. Fall back strictly to the live OS credential (never the saved

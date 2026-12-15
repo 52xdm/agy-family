@@ -1466,7 +1466,7 @@ function renderBoard(d) {
   const maxSeats = d.rules.maxMembers || 6;
   const allPendingWindows = (s.quotaWindows || []).filter((w) => w.status === 'pending' && !w.unlimited);
   const unattributedWindows = allPendingWindows.filter(
-    (w) => w.reason === 'no-matching-usage' || (String(w.pool || '').endsWith('weekly') && !(Number(w.tokens) > 0) && !(Number(w.steps) > 0)),
+    (w) => w.reason === 'no-matching-usage' || (w.reason === 'coverage' && String(w.pool || '').endsWith('weekly') && !(Number(w.tokens) > 0) && !(Number(w.steps) > 0)),
   );
   const unattrWindowKeys = new Set(unattributedWindows.map((w) => w.pool));
   const separatedUnattrNotes = (s.quotaWindows || [])
@@ -1807,7 +1807,8 @@ function renderBoard(d) {
       k4Meta.style.color = mq.stale ? 'var(--warn)' : 'var(--muted)';
       k4Meta.innerHTML = '<span class="mq-tier-pill">' + esc(shortTier) + '</span> ' + esc(syncAge);
     }
-    const renderSlot = (winLbl, pct, resetMs, resetAt) => {
+    const renderSlot = (key, winLbl, pct, resetMs, resetAt) => {
+      const info = quotaWindowInfo(mq, key);
       const hasVal = pct !== null && pct !== undefined;
       const cls = mqHealthCls(pct);
       const valStr = hasVal ? Math.round(Number(pct)) + '%' : '—';
@@ -1816,8 +1817,9 @@ function renderBoard(d) {
       const tip = cd
         ? (lang === 'zh' ? cd + ' 后重置' + (exactTm ? '（' + exactTm + '）' : '') : 'resets in ' + cd + (exactTm ? ' (' + exactTm + ')' : ''))
         : '';
-      return '<div class="mq-slot" title="' + esc(tip) + '">' +
-        '<div class="mq-slot-top"><span>' + esc(winLbl) + (cd ? ' ' + esc(cd) : '') + '</span><strong class="mono ' + cls + '">' + esc(valStr) + '</strong></div>' +
+      const details = hasVal ? [tip,info.text,info.time].filter(Boolean).join(' · ') : tip;
+      return '<div class="mq-slot" title="' + esc(details) + '">' +
+        '<div class="mq-slot-top"><span class="' + (hasVal && info.warn ? 'mq-warn' : '') + '">' + (hasVal && info.warn ? '! ' : '') + esc(winLbl) + (cd ? ' ' + esc(cd) : '') + '</span><strong class="mono ' + cls + '">' + esc(valStr) + '</strong></div>' +
         '<div class="mq-track"><div class="mq-fill ' + cls + '" style="width:' + (hasVal ? Math.max(0, Math.min(100, Number(pct))) : 0) + '%"></div></div>' +
       '</div>';
     };
@@ -1828,12 +1830,12 @@ function renderBoard(d) {
       k4Body.innerHTML =
         '<div class="mq-bars">' +
           '<div class="mq-row"><span class="mq-fam">Gemini</span>' +
-            renderSlot('5h', g.fiveHourPct, g.fiveHourResetInMs, g.fiveHourResetAt) +
-            renderSlot(wkLbl, g.weeklyPct, g.weeklyResetInMs, g.weeklyResetAt) +
+            renderSlot('gemini-5h', '5h', g.fiveHourPct, g.fiveHourResetInMs, g.fiveHourResetAt) +
+            renderSlot('gemini-weekly', wkLbl, g.weeklyPct, g.weeklyResetInMs, g.weeklyResetAt) +
           '</div>' +
           '<div class="mq-row"><span class="mq-fam">Claude</span>' +
-            renderSlot('5h', tp.fiveHourPct, tp.fiveHourResetInMs, tp.fiveHourResetAt) +
-            renderSlot(wkLbl, tp.weeklyPct, tp.weeklyResetInMs, tp.weeklyResetAt) +
+            renderSlot('3p-5h', '5h', tp.fiveHourPct, tp.fiveHourResetInMs, tp.fiveHourResetAt) +
+            renderSlot('3p-weekly', wkLbl, tp.weeklyPct, tp.weeklyResetInMs, tp.weeklyResetAt) +
           '</div>' +
         '</div>';
     }
@@ -1852,7 +1854,8 @@ function renderBoard(d) {
       } else if (mq.syncMode === 'reconciled' && mq.contributorCount > 1) {
         syncLabel = lang === 'zh' ? mq.contributorCount + ' 人协同校准' : mq.contributorCount + '-way reconciled';
       } else if (!mq.stale && (!mq.syncMode || mq.syncMode === 'master')) {
-        syncLabel = lang === 'zh' ? '主号实时同步' : 'Synced from master';
+        syncLabel = mq.source === 'manual' ? (lang === 'zh' ? '手动录入' : 'Manual') :
+          (lang === 'zh' ? '主号同步' : 'Synced from master');
       }
 
       const rows = [];
@@ -1864,10 +1867,10 @@ function renderBoard(d) {
           '</div>',
         );
       }
-      if (mq.stale) {
+      if (mq.stale || Object.values(mq.windowStale || {}).some(Boolean) || Object.values(mq.windowVerified || {}).includes(false)) {
         rows.push(
           '<div class="mq-sub-row"><span class="mq-sub-item warn">' +
-            esc(lang === 'zh' ? '缓存偏旧 · 待后台刷新' : 'Stale · awaiting auto-refresh') +
+            esc(lang === 'zh' ? '部分额度待核验 · 点击查看' : 'Check quota freshness') +
           '</span></div>',
         );
       } else if (next5h || nextWk) {

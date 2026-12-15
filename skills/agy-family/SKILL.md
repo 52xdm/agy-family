@@ -70,6 +70,7 @@ For browser 1-click Cloudflare deploy, Docker, VPS `serve`, or multi-group hosti
 | `非家庭组号 · 免计` (`mismatch`) | Active Google account differs from bound family email | Expected isolation — usage on personal/work account is excluded (and personal email hash is never sent); switch back to family email to resume |
 | Outdated client badge (`旧版`) or HTTP `426` (`CLIENT_VERSION_TOO_OLD`) | Older CLI or below admin minimum version gate | Run `agy-family update` |
 | `session.wipe` or `掉额重合` in Audit | Individual active conversation deleted/shrank or repeated overlap with unattributed quota drops | Inspect Admin Console → Integrity Audit (`实时对账与责任人排查`) and verify member sync / active account |
-| Stale 5h/weekly quota | IDE-only user hasn't synced recently or 429 backoff | Run `agy-family sync --refresh-quota` |
+| Stale 5h/weekly quota | A device is offline, the account differs or quota access failed | Inspect `agy-family master status`. If the user requests a fresh reading, run `agy-family sync --refresh-quota` once |
+| Keep checking family quota while using a personal account | The regular IDE or CLI login changes | The user can run `agy-family login` once with the bound email. Check `agy-family login --status` and use `agy-family logout` to remove the local quota sign-in. Keep `quota-profiles/` private |
 
 For detailed CLI flags, Docker/VPS setups, multi-group host commands, quota math, and deep diagnostics, see [REFERENCE.md](REFERENCE.md).

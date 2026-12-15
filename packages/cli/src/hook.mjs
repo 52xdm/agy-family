@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   buildSyncPayload,
   buildWindowsNodeInvocation,
+  claimAutoSyncSlot,
   detectLocalActiveAccountHash,
   extractEmailFromHookPayload,
   fetchBoardSummary,
@@ -32,7 +33,7 @@ import {
   writeActiveAccountCache,
 } from '../../core/src/index.mjs';
 import { openUrlInSystemBrowser } from './browser.mjs';
-import { readHostsRegistry, resolveHostEntry, savedBoardCredentials } from './host.mjs';
+import { readHostConfig, readHostsRegistry, resolveHostEntry, savedBoardCredentials } from './host.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
 import { wakePendingSync, withClientSyncLock } from './pending-sync.mjs';
 import {
@@ -117,7 +118,9 @@ Never print or expose secrets (\`AGY_FAMILY_ADMIN_KEY\`, \`host.json\`/\`hosts.j
 - **Quick diagnostics**:
   - \`Invalid or revoked member token\`: ask manager for a fresh invite and re-run \`agy-family join "..."\`.
   - Admin console re-prompts after key rotation / \`v0.6.40\` upgrade: run \`agy-family open\` to issue a fresh key-bound \`HttpOnly\` admin session.
-  - \`mismatch\` (\`非家庭组号 · 免计\`): active Google account differs from bound family email; non-family usage is safely excluded.
+  - For \`mismatch\` (\`非家庭组号 · 免计\`), check the active account in Antigravity. Non-family usage is excluded.
+  - For stale or missing quota, inspect \`agy-family master status\`. A requested \`agy-family sync --refresh-quota\` checks the official agy once.
+  - To keep checking quota across account switches, the user can run \`agy-family login\` with the bound account. Inspect \`agy-family login --status\` and remove the saved sign-in with \`agy-family logout\`. Keep \`quota-profiles/\` private.
   - Outdated client (\`旧版\`): upgrade with \`agy-family update\`.
 `;
 
@@ -184,6 +187,30 @@ function readHooksFile(filePath) {
   }
 }
 
+function stopCommand(executable, cliPath, platform) {
+  return [{ type: 'command', command: buildHookCommand(executable, cliPath, 'stop', platform), timeout: 5 }];
+}
+
+// Binding a manager alone needs a Stop event, without changing slash commands,
+// existing memberships or a hook that the user disabled in Antigravity.
+export function configureMasterStopHook({
+  home = homedir(), executable = process.execPath, cliPath, platform = process.platform, remove = false,
+} = {}) {
+  const file = agyHooksPath(home);
+  const { data, error } = readHooksFile(file);
+  if (error) throw new Error(`Cannot update ${file}: ${error}`);
+  const entry = data[FAMILY_HOOK_NAME];
+  if (remove) {
+    if (!entry || Object.keys(entry).length !== 1 || !entry.Stop?.[0]?.command?.includes('hook-run')) return false;
+    delete data[FAMILY_HOOK_NAME];
+  } else {
+    if (entry || !cliPath) return false;
+    data[FAMILY_HOOK_NAME] = { Stop: stopCommand(executable, cliPath, platform) };
+  }
+  writeJsonAtomic(file, data);
+  return true;
+}
+
 export function installAntigravityIntegration({
   home = homedir(),
   executable = process.execPath,
@@ -219,13 +246,7 @@ export function installAntigravityIntegration({
           timeout: 15,
         },
       ],
-      Stop: [
-        {
-          type: 'command',
-          command: buildHookCommand(executable, cliPath, 'stop', platform),
-          timeout: 5,
-        },
-      ],
+      Stop: stopCommand(executable, cliPath, platform),
     },
   };
   writeJsonAtomic(hooksFile, nextHooks);
@@ -1856,8 +1877,7 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
     lookbackDays,
     usageSince: cfg.usageSince ?? null,
     stateDir,
-    forcePersonalQuota: true,
-    personalQuotaTimeoutMs: 4_000,
+    refreshPersonalQuota: false,
     freshSystemCredential: true,
   });
   if (!scan.supported) {
@@ -1927,9 +1947,19 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
 export function handleStop({ home = homedir(), executable = process.execPath, cliPath, spawnFn = spawn } = {}) {
   try {
     const { memberships } = readClientMemberships(home);
-    if (memberships.length === 0 || !cliPath) return {};
+    if (!cliPath || !inspectAntigravityIntegration({ home }).hookEnabled) return {};
 
-    if (inspectAntigravityIntegration({ home }).hookEnabled) {
+    if (!memberships.some(m => m?.url && m?.token)) {
+      const host = readHostConfig({ home });
+      if (host?.url && host.adminKey && normalizeSha256Hex(readMasterConfig({ home })?.emailHash) &&
+          claimAutoSyncSlot({ home }).claimed) {
+        const child = spawnFn(executable, [cliPath, 'master', 'sync', '--quiet', '--after-turn'], {
+          detached: true, stdio: 'ignore', windowsHide: true,
+        });
+        child.on?.('error', () => {});
+        child.unref();
+      }
+    } else {
       for (const m of memberships) {
         if (!m?.url || !m?.token) continue;
         wakePendingSync({

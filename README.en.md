@@ -124,6 +124,29 @@ Usage syncs automatically after each turn, and you can use zero-token `/family` 
 
 > **Members bound to a Google account (Orca)**: Because Orca conversation databases do not record per-step account ownership and do not trigger CLI Stop hooks, bound-account mode **skips Orca usage by default** (even when a local OAuth token file matches your family email) so personal-account usage cannot mix in after mid-session switches. If you use Orca on a device **exclusively with your family account**, you can explicitly opt in via `agy-family trust-hosted on` (or one-shot `agy-family sync --trust-hosted`). Turning it off (`agy-family trust-hosted off`) clears queued Orca retries and replay baselines on the next sync while keeping already-stored history intact (`v0.7.12+` servers automatically perform a one-time odometer re-baseline on upgrade so default exclusion does not trigger false DB-deletion alerts). Other sources and unbound members are unaffected.
 
+#### Sync both quota pools when you only use the IDE
+
+Join with an invite bound to your family email. Managers can bind during deployment or run `agy-family master bind` on a linked computer. **If your IDE provides a signed-in official `agy` executable, you can use it without installing another CLI or quota tool.** A linked manager can sync after a turn even without a separate member seat.
+
+| Situation | What to do |
+| --- | --- |
+| IDE only | Use the IDE normally. At the end of a turn the client syncs usage and, when needed, reads the official [statusLine](https://antigravity.google/docs/cli/statusline/) without sending a model prompt. |
+| You switch accounts or `agy` is signed out | Optionally run `agy-family login` once and select the bound family account in the official [Google sign-in flow](https://antigravity.google/docs/install/?tab=cli). Members and managers can both use it. |
+| Check balances now | Run `agy-family sync --refresh-quota` or `agy-family master sync` for the manager alone. Use `agy` 1.5.28+ so the client can verify the signed-in account before and after [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/). |
+| Missing quota | Run `agy-family master status` for sign-in status, timestamps, sources and the last refresh result. For a mismatch or `#3501`, check the account and plan in the official app. |
+
+**Keep checking the manager quota after switching accounts** by running `agy-family login` once with the manager account on the bound device. Refreshes prefer the saved sign-in matching the bound email. The IDE and regular CLI can keep using a personal account. Personal usage remains excluded under the usual attribution rules. Sign in separately for this feature even if you signed in through your IDE, `agy` or an earlier preview. Existing credentials are never copied into the new profile.
+
+- `agy-family login --status` shows masked emails and sign-in status. If authorization expires, run `agy-family login` again. Cancelling or selecting the wrong account preserves the previous sign-in.
+- `agy-family logout` deletes the local quota sign-in and leaves the IDE and regular CLI signed in. For multiple accounts, use `agy-family logout --email <address>` or `agy-family logout --all`. Local removal does not revoke access at Google.
+- This feature requires an official `agy` 1.5.28+ build that supports isolated storage. It follows [T3 Code’s account isolation approach](https://github.com/pingdotgg/t3code/issues/41973). Sign-in stops if the client cannot verify isolation. The official `agy` saves and refreshes credentials under `~/.config/agy-family/quota-profiles/`. Keep this sensitive directory private and out of sync services. Encryption at rest is not guaranteed. The board never receives these credentials.
+
+Discovery includes `~/.gemini/bin`, `~/.local/bin`, `%LOCALAPPDATA%\agy\bin` on Windows, and `PATH`. Set `AGY_BIN` to the absolute path of the official executable to override discovery. Windows uses `agy.exe` with PowerShell/ConPTY. macOS prefers the system `expect` utility, with Python 3 as the POSIX fallback. Automatic collection runs after a turn when a reading is missing, reset or at least 15 minutes old, with 10 minutes between attempts. `sync --watch` never polls Google for quota. Use `--no-probe` to send existing readings only.
+
+**Admin → Master subscription → Request refresh** queues a single request for the next regular sync on the linked manager device. It expires after 10 minutes. The board receives quota and status without Google tokens. Upgrade the server alongside the client. Cloudflare deployments apply `0019_quota_windows.sql` and the self-hosted Node.js server migrates its database on startup.
+
+Gemini and Claude each have independent five-hour and weekly timestamps. Missing readings stay unknown. Readings older than two hours and unverified readings cannot trigger automatic quota locks. If you have only the desktop app, your IDE provides no usable `agy`, or Google denies quota access, usage still syncs. Verified members can supply shared readings. Managers can also enter remaining percentages from the official UI with a command such as `agy-family master set --tier Pro --gemini-weekly 68 --3p-weekly 42`.
+
 ### 4. Let AI Deploy &amp; Manage for You (Agent Skill)
 
 Install into Antigravity / Claude Code / Codex / Cursor ([`skills/agy-family/SKILL.md`](./skills/agy-family/SKILL.md)):
@@ -189,7 +212,7 @@ agy-family update --server              # Upgrade both local CLI & cloud board
 <details>
 <summary><strong>How Privacy &amp; Anti-Tamper Work</strong></summary>
 
-- **Zero-Privacy Upload**: Reads local `conversations/*.db` (including live `.db-wal` frames and compacted turns) strictly read-only, extracting only hour buckets, models, tokens, and reference USD. Google credentials stay on-device solely to query official quota endpoints.
+- **Local processing** reads numeric usage from `conversations/*.db`, including live `.db-wal` frames and compacted turns. The installed official `agy` handles sign-in and live quota checks. Google credentials never go to the board.
 - **Auto-Skip Non-Family Accounts**: Compares member emails via SHA-256 hash only; skips reporting automatically when switched to another account.
 - **Zero-Token Over-Quota Interception &amp; Per-Pool Lock**: When `auto-lock` or manual lock is active, the local `PreInvocation` hook blocks requests before the model runs (0 tokens) with a clear recovery countdown (manager exempt by default; personal non-family accounts and `/family` always pass through). In dual-pool subscription mode, exceeding only one pool (e.g. Claude) blocks that pool while allowing explicit models from the healthy pool (e.g. Gemini). Disabling the local hook to keep consuming raises a high-severity `lock.bypassed` audit event &amp; Webhook alert after a 3-minute grace window.
 - **Multi-Layer Anti-Tamper**: Server-side `MAX()` monotonic high-water locks prevent undercounting; anonymous per-conversation session odometer (`session.wipe`), 14-day multi-drop time-slice correlation, **solo-window drop-rate peer calibration** (`rate.underreport` to surface proportional under-reporting), collaborative quota outlier rejection (`quota.outlier`), anonymized device fingerprint `#xxxx`, and per-device update reminders with an admin-configurable minimum client version gate (`426 Upgrade Required`).

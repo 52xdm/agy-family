@@ -2,6 +2,7 @@
 // and deduped member/master threshold alerts.
 
 import { normalizeModelName } from '../../core/src/protobuf.mjs';
+import { quotaWindowProblem } from '../../core/src/quota-windows.mjs';
 import { randomId } from './crypto.mjs';
 import { runBatchedWrites } from './http-utils.mjs';
 import {
@@ -157,10 +158,11 @@ export function compareSemverStr(a, b) {
 export async function maybeAlertLowMasterQuota({ db, masterQuota, settings, now, fetchFn }) {
   if (!masterQuota?.configured || !settings?.webhookUrl) return;
   const tierTag = masterQuota.planTier ? ` (${masterQuota.planTier})` : '';
-  const g5h = masterQuota.gemini?.fiveHourPct;
-  const gWk = masterQuota.gemini?.weeklyPct;
-  const tp5h = masterQuota.thirdParty?.fiveHourPct;
-  const tpWk = masterQuota.thirdParty?.weeklyPct;
+  const usable = (id, pct) => quotaWindowProblem(masterQuota, id) ? null : pct ?? null;
+  const g5h = usable('gemini-5h', masterQuota.gemini?.fiveHourPct);
+  const gWk = usable('gemini-weekly', masterQuota.gemini?.weeklyPct);
+  const tp5h = usable('3p-5h', masterQuota.thirdParty?.fiveHourPct);
+  const tpWk = usable('3p-weekly', masterQuota.thirdParty?.weeklyPct);
 
   if (gWk !== null && gWk <= 15) {
     const winKey = masterQuota.gemini.weeklyResetAt || Math.floor(now / (24 * 3_600_000));
@@ -236,7 +238,8 @@ export async function reportQuotaChange({
   preloadedBucketsRange = null,
 }) {
   const unattributed = (board.summary.quotaWindows || []).filter(
-    (w) => !w.unlimited && w.status === 'pending' && (w.reason === 'no-matching-usage' || (w.pool.endsWith('weekly') && !w.tokens && !w.steps)),
+    (w) => !w.unlimited && w.status === 'pending' && !quotaWindowProblem(board.masterSubscriptionQuota, w.pool) &&
+      (w.reason === 'no-matching-usage' || (w.pool.endsWith('weekly') && !w.tokens && !w.steps)),
   );
   const alertedPools = new Set();
   for (const w of unattributed) {
@@ -366,6 +369,7 @@ export async function maybeRecordSoloQuotaSamples({
   const baselineWriteStmts = [];
 
   for (const p of pools) {
+    if (quotaWindowProblem(nextMasterQuota, p.winKey) || nextMasterQuota.windowSource?.[p.winKey] === 'manual') continue;
     const nextPctRaw = p.next?.weeklyPct;
     if (nextPctRaw === null || nextPctRaw === undefined) continue;
     const nextPct = Number(nextPctRaw);
@@ -734,6 +738,7 @@ export async function maybeDetectUnattributedQuotaDrop({
     const prevPctRaw = p.prev?.weeklyPct;
     const prevResetAt = p.prev?.weeklyResetAt ? Number(p.prev.weeklyResetAt) : null;
     const poolWinKey = p.key === 'gemini' ? 'gemini-weekly' : '3p-weekly';
+    if (quotaWindowProblem(nextMasterQuota, poolWinKey) || nextMasterQuota.windowSource?.[poolWinKey] === 'manual') continue;
     const prevPoolObs = Number(prevMasterQuota?.windowObservedAt?.[poolWinKey] || prevObs);
     const nextPoolObs = Number(nextMasterQuota?.windowObservedAt?.[poolWinKey] || nextObs);
 

@@ -2482,6 +2482,12 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
   .mq-gauge-val.ok { color: var(--good); }
   .mq-gauge-val.low { color: var(--warn); }
   .mq-gauge-val.limited { color: var(--danger); }
+  .mq-refresh-row { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin:20px 0 10px; }
+  #quotaRefreshState:not(:empty) { margin:0 0 10px; line-height:1.6; font-size:12px; color:var(--muted); }
+  .mq-window-info { font-size:11.5px; color:var(--muted); line-height:1.5; }
+  .mq-window-info.warn, .mq-slot .mq-warn, #quotaRefreshState.warn { color:var(--warn); }
+  #quotaRefreshState.done { color:var(--good); }
+  #masterCliCmd { min-width:0; overflow-wrap:anywhere; white-space:pre-wrap; }
   @media (prefers-reduced-motion: reduce) {
     .top-progress-bar, .panel-load-line::after, .skel, .inline-spin,
     .btn.btn-loading::before, .seg-group button.is-tab-loading::after,

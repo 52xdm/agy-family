@@ -23,5 +23,5 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Run Windows hook & real ConPTY PowerShell probe tests
-        run: node --test test/hook.test.mjs test/core.test.mjs
+      - name: Run Windows hooks, account isolation and ConPTY quota tests
+        run: node --test test/hook.test.mjs test/core.test.mjs test/quota-33.test.mjs test/quota-windows.test.mjs test/quota-profile.test.mjs

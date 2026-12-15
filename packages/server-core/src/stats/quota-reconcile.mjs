@@ -2,6 +2,7 @@
 // family percentage share resolution, and pricing-weighted weekly pool attribution.
 
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
+import { QUOTA_STALE_MS, QUOTA_WINDOWS, normalizeQuotaSource } from '../../../core/src/quota-windows.mjs';
 import { runBatchRead } from '../http-utils.mjs';
 import { assessQuotaWindows } from '../usage-coverage.mjs';
 import { normalizeUnlimitedQuotaPools } from './caps-lock.mjs';
@@ -20,31 +21,22 @@ export function normalizePlanTierLabel(raw) {
 }
 
 function parseQuotaPct(bucket, directPct) {
-  if (directPct !== undefined && directPct !== null && directPct !== '') {
-    const n = Number(directPct);
-    if (Number.isFinite(n)) return Math.round(Math.max(0, Math.min(100, n)) * 10) / 10;
-  }
-  if (!bucket || typeof bucket !== 'object' || bucket.disabled === true) return null;
-  if (bucket.remainingPct !== undefined && bucket.remainingPct !== null && bucket.remainingPct !== '') {
-    const n = Number(bucket.remainingPct);
-    if (Number.isFinite(n)) return Math.round(Math.max(0, Math.min(100, n)) * 10) / 10;
-  }
-  const frac = bucket.remainingFraction ?? bucket.remaining_fraction ?? bucket.remaining;
-  if (frac !== undefined && frac !== null && frac !== '') {
-    const f = Number(frac);
-    if (Number.isFinite(f)) {
-      const pct = f > 1 && f <= 100 ? f : f * 100;
-      return Math.round(Math.max(0, Math.min(100, pct)) * 10) / 10;
-    }
-  }
-  return null;
+  if (bucket?.disabled) return null;
+  const pct = directPct ?? bucket?.remainingPct;
+  const fraction = bucket?.remainingFraction ?? bucket?.remaining_fraction;
+  const value = pct ?? fraction ?? bucket?.remaining;
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0 || n > 100 || (pct == null && fraction != null && n > 1)) return null;
+  // Only the legacy "remaining" field accepts either a fraction or a percentage.
+  return Math.round((pct != null || n > 1 ? n : n * 100) * 10) / 10;
 }
 
 function parseQuotaResetAt(bucket, directReset) {
   const raw = directReset ?? bucket?.resetAt ?? bucket?.reset_ts ?? bucket?.resetTime ?? bucket?.reset_time ?? null;
   if (raw === null || raw === undefined || raw === '') return null;
   const ms = typeof raw === 'number' ? raw : Date.parse(String(raw));
-  if (!Number.isFinite(ms) || ms <= QUOTA_EPOCH_SENTINEL_MS) return null;
+  if (!Number.isFinite(ms) || ms <= QUOTA_EPOCH_SENTINEL_MS || ms > 8.64e15) return null;
   return Math.round(ms);
 }
 
@@ -81,9 +73,8 @@ export function normalizeSubscriptionQuotaPayload(raw, now = Date.now()) {
     : now;
   const planTier = normalizePlanTierLabel(raw.planTier ?? raw.plan_tier ?? raw.tier ?? '');
   const accountLabel = String(raw.accountLabel ?? raw.account_label ?? raw.maskedEmail ?? '').trim().slice(0, 48);
-  const source = String(raw.source || 'sync').trim().slice(0, 24) || 'sync';
-
-  return {
+  const source = raw.source === 'manual' ? 'manual' : normalizeQuotaSource(raw.source);
+  const result = {
     planTier,
     accountLabel,
     source,
@@ -96,7 +87,19 @@ export function normalizeSubscriptionQuotaPayload(raw, now = Date.now()) {
     thirdParty5hResetAt,
     thirdPartyWeeklyPct,
     thirdPartyWeeklyResetAt,
+    windowObservedAt: {},
+    windowSource: {},
   };
+  for (const { id, field } of QUOTA_WINDOWS) {
+    if (result[field + 'Pct'] == null) continue;
+    const bucket = b[id] || b[field];
+    const at = Number(bucket?.observedAt);
+    result.windowObservedAt[id] = Number.isFinite(at) && at > QUOTA_EPOCH_SENTINEL_MS
+      ? Math.min(observedAt, Math.round(at)) : observedAt;
+    result.windowSource[id] = normalizeQuotaSource(bucket?.source || source);
+  }
+  result.observedAt = Math.max(...Object.values(result.windowObservedAt));
+  return result;
 }
 
 function evalQuotaFamily(pct5hRaw, reset5hRaw, pctWkRaw, resetWkRaw, now) {
@@ -165,7 +168,7 @@ export function evaluateSubscriptionQuotaRow(row, now = Date.now()) {
 
   const observedAt = Number(row.observed_at) || Number(row.updated_at) || null;
   const updatedAt = Number(row.updated_at) || observedAt;
-  const stale = Boolean(observedAt && now - observedAt > 2 * HOUR_MS);
+  const stale = Boolean(observedAt && now - observedAt > QUOTA_STALE_MS);
 
   const statuses = [gemini.status, thirdParty.status];
   let status = 'ok';
@@ -347,8 +350,16 @@ function reconcileQuotaBucket(candidates, { now, maxAgeMs, poolKey = '' }) {
   const valid = candidates.filter((c) => c.pct !== null && c.pct !== undefined && Number.isFinite(Number(c.pct)));
   if (valid.length === 0) return { pct: null, resetAt: null, winner: null, outliers: [] };
 
-  const fresh = valid.filter((c) => c.observedAt > 0 && now - c.observedAt <= maxAgeMs);
-  const pool = fresh.length > 0 ? fresh : valid;
+  // Age can break ties within a reset window, but cannot make a single device
+  // authoritative for a different reset time.
+  const confirmed = valid.filter(c => c.verified);
+  const preferred = confirmed.length ? confirmed : valid;
+  const history = preferred.filter(c => c.observedAt > 0 && now - c.observedAt <= maxAgeMs);
+  const pool = history.length ? history : preferred;
+  const currentOrHistory = entries => {
+    const current = entries.filter(c => c.observedAt > 0 && now - c.observedAt <= QUOTA_STALE_MS);
+    return current.length ? current : entries;
+  };
 
   const annotated = pool.map((c) => {
     const rawReset = c.resetAt && Number(c.resetAt) > QUOTA_EPOCH_SENTINEL_MS ? Number(c.resetAt) : null;
@@ -443,7 +454,7 @@ function reconcileQuotaBucket(candidates, { now, maxAgeMs, poolKey = '' }) {
       winningCluster = supersedingPeerCluster || bestMaster;
     }
     const rawFullResets = annotated.filter((c) => !c.rawReset && c.effPct >= 99.5);
-    const sameWindowRaw = winningCluster.items;
+    const sameWindowRaw = currentOrHistory(winningCluster.items);
     const {
       kept: sameWindow,
       outliers,
@@ -563,7 +574,7 @@ function reconcileQuotaBucket(candidates, { now, maxAgeMs, poolKey = '' }) {
     return { pct: windowWinner.effPct, resetAt: windowWinner.rawReset, winner: windowWinner, outliers };
   }
 
-  const { kept: filtered, outliers } = filterOutlierCandidates(annotated, { now, poolKey });
+  const { kept: filtered, outliers } = filterOutlierCandidates(currentOrHistory(annotated), { now, poolKey });
   filtered.sort((a, b) => {
     const dt = Math.abs(b.observedAt - a.observedAt);
     if (dt <= 15 * 60_000 && Math.abs(a.effPct - b.effPct) > 0.5) return a.effPct - b.effPct;
@@ -619,20 +630,14 @@ export function reconcileFamilySubscriptionQuota(allRows = [], membersRaw = [], 
     }
   }
 
-  const isManualMaster = Boolean(masterRow && masterRow.source === 'manual');
-  const manualCutoffMs = isManualMaster ? Number(masterRow.updated_at || masterRow.observed_at || 0) : 0;
-  const postManualMembers = isManualMaster
-    ? eligibleMembers.filter((e) => e.observedAt > manualCutoffMs)
-    : eligibleMembers;
-
-  const authPlanTier = pickConsensusPlanTier(masterRow, postManualMembers);
+  const authPlanTier = pickConsensusPlanTier(masterRow, eligibleMembers);
   const tierAlignedMembers = authPlanTier
-    ? postManualMembers.filter((e) => {
+    ? eligibleMembers.filter((e) => {
         if (e.isMaster) return true;
         const mt = normalizePlanTierLabel(e.row?.plan_tier || '');
         return !mt || mt === authPlanTier;
       })
-    : postManualMembers;
+    : eligibleMembers;
 
   const allSources = [];
   if (masterRow) {
@@ -648,10 +653,6 @@ export function reconcileFamilySubscriptionQuota(allRows = [], membersRaw = [], 
     });
   }
   for (const e of tierAlignedMembers) {
-    // Avoid double-counting the manager's own older `member:<mgr>` row when `scope='master'` is already newer.
-    if (masterRow && (e.isMaster || e.member.id === masterRow.member_id) && e.observedAt <= Number(masterRow.observed_at || masterRow.updated_at || 0)) {
-      continue;
-    }
     allSources.push({
       row: e.row,
       isMaster: e.isMaster,
@@ -671,11 +672,13 @@ export function reconcileFamilySubscriptionQuota(allRows = [], membersRaw = [], 
     };
   }
 
-  const buildCands = (pctField, resetField) =>
-    allSources.map((s) => ({
-      pct: s.row[pctField],
-      resetAt: s.row[resetField],
-      observedAt: s.observedAt,
+  const buildCands = (column) => {
+    const candidates = allSources.map((s) => ({
+      pct: s.row[column + '_pct'],
+      resetAt: s.row[column + '_reset_at'],
+      observedAt: Number(s.row[column + '_observed_at']) || s.observedAt,
+      provider: s.row[column + '_provider'] || (s.source === 'manual' ? 'manual' : normalizeQuotaSource(s.source)),
+      verified: s.row[column + '_verified'] == null ? s.source !== 'sync-unbound' : Boolean(s.row[column + '_verified']),
       updatedAt: s.updatedAt,
       isMaster: s.isMaster,
       memberId: s.memberId,
@@ -683,11 +686,22 @@ export function reconcileFamilySubscriptionQuota(allRows = [], membersRaw = [], 
       role: s.role,
       source: s.source,
     }));
+    // A partial manual correction or duplicate manager upload applies to this
+    // window only. A newer Gemini timestamp must never hide a member's Claude data.
+    const master = masterRow && candidates[0];
+    if (master?.pct == null) return candidates;
+    return candidates.filter(c =>
+      c === master || c.observedAt > master.observedAt ||
+      (master.provider !== 'manual' && !c.isMaster && c.memberId !== master.memberId));
+  };
 
-  const g5 = reconcileQuotaBucket(buildCands('gemini_5h_pct', 'gemini_5h_reset_at'), { now, maxAgeMs: 12 * HOUR_MS, poolKey: 'gemini-5h' });
-  const gw = reconcileQuotaBucket(buildCands('gemini_weekly_pct', 'gemini_weekly_reset_at'), { now, maxAgeMs: 7 * DAY_MS, poolKey: 'gemini-weekly' });
-  const c5 = reconcileQuotaBucket(buildCands('third_party_5h_pct', 'third_party_5h_reset_at'), { now, maxAgeMs: 12 * HOUR_MS, poolKey: '3p-5h' });
-  const cw = reconcileQuotaBucket(buildCands('third_party_weekly_pct', 'third_party_weekly_reset_at'), { now, maxAgeMs: 7 * DAY_MS, poolKey: '3p-weekly' });
+  const byWindow = Object.fromEntries(QUOTA_WINDOWS.map(({id, column}) => [
+    id, reconcileQuotaBucket(buildCands(column), { now, maxAgeMs: id.endsWith('5h') ? 12 * HOUR_MS : 7 * DAY_MS, poolKey: id }),
+  ]));
+  const { 'gemini-5h': g5, 'gemini-weekly': gw, '3p-5h': c5, '3p-weekly': cw } = byWindow;
+  const windowInfo = get => Object.fromEntries(Object.entries(byWindow)
+    .filter(([, result]) => result.winner)
+    .map(([id, result]) => [id, get(result.winner)]));
   const outliers = [...(g5.outliers || []), ...(gw.outliers || []), ...(c5.outliers || []), ...(cw.outliers || [])];
 
   const winners = [g5.winner, gw.winner, c5.winner, cw.winner].filter(Boolean);
@@ -743,8 +757,10 @@ export function reconcileFamilySubscriptionQuota(allRows = [], membersRaw = [], 
     masterSubscriptionQuota: {
       ...evaluated,
       syncMode,
-      windowObservedAt: { 'gemini-5h': g5.winner?.observedAt, 'gemini-weekly': gw.winner?.observedAt,
-        '3p-5h': c5.winner?.observedAt, '3p-weekly': cw.winner?.observedAt },
+      windowObservedAt: windowInfo(w => w.observedAt),
+      windowSource: windowInfo(w => w.provider),
+      windowVerified: windowInfo(w => w.verified),
+      windowStale: windowInfo(w => now - w.observedAt > QUOTA_STALE_MS),
       contributorCount: contributors.length,
       contributors: contributors.map((c) => ({ name: c.name, role: c.role, observedAt: c.observedAt })),
       latestContributorName: contributors[0]?.name || '',
@@ -1286,9 +1302,15 @@ export function computeSubscriptionQuotaAllocation({
       const basis = denom.usd > 0 ? 'usd' : denom.tokens > 0 ? 'tokens' : 'steps';
       const hasUsage = denom[basis] > 0;
       const unattributedEmpty = consumed > 0 && !hasUsage;
-      const provisional = Boolean(consumed > 0 && (info.status === 'pending' || uMeta.unattributedSuspected));
+      // Age is based on the latest measurement, not the last drop used for coverage.
+      const quotaStale = Boolean(masterSubscriptionQuota.windowStale?.[key] ?? masterSubscriptionQuota.stale);
+      const quotaVerified = masterSubscriptionQuota.windowVerified?.[key] !== false;
+      const needsReading = consumed > 0 && (quotaStale || !quotaVerified);
+      const provisional = needsReading || Boolean(consumed > 0 && (info.status === 'pending' || uMeta.unattributedSuspected));
       const pendingReason = unlimited
         ? null
+        : needsReading
+          ? (quotaStale ? 'stale-quota' : 'unverified-quota')
         : uMeta.unattributedSuspected
           ? (info.reason === 'no-matching-usage' ? 'no-matching-usage' : 'unattributed')
           : info.reason || null;
@@ -1305,7 +1327,7 @@ export function computeSubscriptionQuotaAllocation({
       const warnThreshold = Number(settings.warnPct) || 80;
       const status = unlimited
         ? 'ok'
-        : unattributedEmpty
+        : needsReading || unattributedEmpty
         ? 'pending'
         : isZeroQuota
           ? (rawMemberPoolPct > 0 || memberUsage.steps > 0 || memberUsage.usd > 0 ? 'over' : 'ok')
@@ -1318,7 +1340,7 @@ export function computeSubscriptionQuotaAllocation({
       return { available: true, poolKey, quotaPct, isAutoQuota, unlimited, poolRemainingPct: info.remainingPct, poolConsumedPct: consumed,
         attributedConsumedPct: attributedConsumed, unattributedPct: uMeta.unattributedPct, pendingCoveragePct: uMeta.pendingCoveragePct,
         unattributedSuspected: uMeta.unattributedSuspected,
-        pendingReason, cycleStartMs: info.cycleStartMs, resetAt: info.resetAt, resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null,
+        quotaStale, quotaVerified, pendingReason, cycleStartMs: info.cycleStartMs, resetAt: info.resetAt, resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null,
         memberPoolPct, quotaUsedPct: unlimited ? null : quotaUsedPct, status, provisional: unlimited ? false : provisional, basis,
         memberUsd: roundUsd(memberUsage.usd), memberTokens: memberUsage.tokens, memberSteps: memberUsage.steps,
         pendingMembers };

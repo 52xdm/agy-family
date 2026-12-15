@@ -28,7 +28,8 @@ import {
   maybeAlertMemberQuotaThresholds,
   reportQuotaChange,
 } from '../quota-alerts.mjs';
-import { MAX_FAMILY_MEMBERS } from '../schema.mjs';
+import { MAX_FAMILY_MEMBERS, QUOTA_REFRESH_KEY } from '../schema.mjs';
+import { handleQuotaRefresh, readQuotaRefresh } from './quota-refresh.mjs';
 import {
   buildAdminAuditDiagnostics,
   buildBoardPayload,
@@ -222,6 +223,8 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
   const authErr = await auth.requireAdmin(request, now, url);
   if (authErr) return authErr;
 
+  if (path === '/api/admin/master-quota/refresh') return handleQuotaRefresh(db, request, now);
+
   if (request.method === 'GET' && path === '/api/admin/overview') {
     const settings = await loadSettings(db, envDefaults);
     const membersRows = await db.all(
@@ -354,6 +357,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       serverVersion,
       pricingTable: buildEffectivePricingTable(settings),
       masterSubscriptionQuota,
+      quotaRefresh: await readQuotaRefresh(db, now),
       members,
       maxMembers: MAX_FAMILY_MEMBERS,
       snapshots,
@@ -951,7 +955,8 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     const incomingHashRaw = String(body?.emailHash || '').trim().toLowerCase();
     const incomingHash = /^[a-f0-9]{64}$/.test(incomingHashRaw) ? incomingHashRaw : '';
     const mgrHash = String(mgr?.expected_email_hash || '').trim().toLowerCase();
-    if (mgrHash && incomingHash && incomingHash !== mgrHash) {
+    const measured = norm.source !== 'manual' && norm.source !== 'sync';
+    if ((mgrHash && incomingHash && incomingHash !== mgrHash) || (measured && !incomingHash)) {
       return adminJsonRes(
         {
           error:
@@ -963,6 +968,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     }
     const normWithLabel = {
       ...norm,
+      verified: norm.source === 'manual' || !mgrHash || incomingHash === mgrHash,
       accountLabel: norm.accountLabel || mgr?.email_address || mgr?.email_hint || mgr?.name || '',
     };
     const prevMasterQuota = reconcileFamilySubscriptionQuota(prevQuotaRows || [], activeMembersPre || [], now)
@@ -1024,7 +1030,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
   }
 
   if (request.method === 'DELETE' && path === '/api/admin/master-quota') {
-    await runBatchedWrites(db, [{ sql: 'DELETE FROM subscription_quotas' }, { sql: 'DELETE FROM quota_pool_changes' }]);
+    await runBatchedWrites(db, [{ sql: 'DELETE FROM subscription_quotas' }, { sql: 'DELETE FROM quota_pool_changes' }, { sql: 'DELETE FROM settings WHERE key = ?', params: [QUOTA_REFRESH_KEY] }]);
     try {
       await db.run('DELETE FROM quota_solo_baselines');
     } catch {

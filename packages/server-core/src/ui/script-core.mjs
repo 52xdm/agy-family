@@ -45,8 +45,8 @@ const I18N = {
     emailLbl: '家庭组 Google 邮箱（选填 · 默认在看板展示，可在规则中开启脱敏遮挡；切其他号自动免计）',
     acctVerified: '✓ 家庭组号', acctMismatch: '非家庭组号 · 免计', acctPending: '待核验',
     genInvite: '创建成员并生成邀请码', memberList: '已添加成员',
-    masterQuotaHead: '主号实时订阅额度', clearMasterQuota: '清除记录',
-    masterQuickSyncHead: '立即同步订阅额度', copyCmd: '复制',
+    masterQuotaHead: '订阅额度与采集时间', clearMasterQuota: '清除记录',
+    masterQuickSyncHead: '刷新订阅额度', requestQuotaRefresh: '请求主号刷新', copyCmd: '复制',
     rulesNoteShort: 'Google 家庭组最多 6 人 · 总额 100% · 支持 0% 仅网页端成员',
     rulesNoteMore: '规则说明',
     rulesNote: '遵循 Google 家庭组规则（最多 6 人：1 位主号 + 最多 5 位家庭成员）。成员总额 100%：支持手动指定单人比例，未指定成员自动继承剩余份额；可将仅享受网页端（如 Gemini Web / Google One）、不含 Antigravity 额度的成员设为 0%，不占共享池份额且不阻断校准，一旦误用 Antigravity 将立即标红超额。限额随主号周额度重置自动归零，历史用量永久保留。',
@@ -118,8 +118,8 @@ const I18N = {
     emailLbl: 'Family Google email (optional · shown on board unless masking is enabled; skips non-family accounts)',
     acctVerified: '✓ Family acct', acctMismatch: 'Other acct · paused', acctPending: 'Acct pending',
     genInvite: 'Add member & generate invite', memberList: 'Current members',
-    masterQuotaHead: 'Live Master Subscription Quota', clearMasterQuota: 'Clear',
-    masterQuickSyncHead: 'Sync Quota Now', copyCmd: 'Copy',
+    masterQuotaHead: 'Subscription quota and last readings', clearMasterQuota: 'Clear',
+    masterQuickSyncHead: 'Refresh quota', requestQuotaRefresh: 'Request refresh', copyCmd: 'Copy',
     rulesNoteShort: 'Up to 6 members · 100% total share · 0% supported for web-only members',
     rulesNoteMore: 'Details',
     rulesNote: 'Follows Google Family Group rules (up to 6: 1 master + 5 members). Total share is 100%: pin custom % per member and unassigned members auto-inherit the remainder; set 0% for web-only members (e.g. Gemini Web / Google One) who do not share Antigravity quota — excluded from pool split and offline/coverage noise, while any Antigravity usage immediately flags over-quota. Limits auto-reset with the master weekly quota while usage history stays recorded.',
@@ -466,6 +466,23 @@ function fmtResetTimeShort(resetAtMs, withDate) {
   return (dt.getMonth() + 1) + '/' + dt.getDate() + ' ' + hh + ':' + mm;
 }
 
+function quotaWindowInfo(mq, key) {
+  const zh = lang === 'zh';
+  const origin = mq.windowSource?.[key] || mq.source;
+  const source = ({
+    'agy-usage': 'agy usage', 'agy-family-statusline': 'agy statusLine', 'agy-bar-cache': 'agy-bar',
+    'agy-profile-usage': zh ? '独立授权 · 手动刷新' : 'Saved login · On demand',
+    'agy-profile-statusline': zh ? '独立授权 · 自动同步' : 'Saved login · Automatic',
+    'cloud-code': 'Cloud Code', manual: zh ? '手动录入' : 'Manual',
+  })[origin] || (zh ? '家庭组同步' : 'Family sync');
+  const observed = mq.windowObservedAt?.[key] || mq.observedAt;
+  const stale = mq.windowStale?.[key] ?? mq.stale;
+  const verified = mq.windowVerified?.[key] !== false;
+  const label = !verified ? (zh ? '未核验' : 'Unverified') : stale ? (zh ? '已过期' : 'Stale') :
+    origin === 'manual' ? (zh ? '管理员' : 'Admin') : (zh ? '已核验' : 'Verified');
+  return { warn: stale || !verified, text: [source, fmtAgo(observed), label].join(' · '),
+    time: observed ? new Date(observed).toLocaleString() : '' };
+}
 function mqHealthCls(pct) {
   if (pct === null || pct === undefined) return '';
   const n = Number(pct);
@@ -498,8 +515,8 @@ function applyI18n() {
   const mqDesc = document.getElementById('masterCliGuideDesc');
   if (mqDesc) {
     mqDesc.textContent = lang === 'zh'
-      ? '已加入家庭组的成员（桌面 IDE 与 CLI 通用）会在每次自动同步时随用量一并上传 5h / 每周订阅余量，并按「配额与规则」中的同步间隔自动刷新。如需立刻强制刷新并上传，在任意已加入电脑运行：'
-      : 'Enrolled members (Desktop IDE & CLI) automatically upload 5h / weekly subscription quota on each sync at the board sync interval. To force an immediate refresh right now, run on any enrolled machine:';
+      ? '主号设备下次同步时领取刷新请求，10 分钟内有效。也可以在已绑定的主号或成员电脑上运行下方命令。'
+      : 'The linked manager device picks up the request on its next sync. Requests expire in 10 minutes. To refresh immediately, run the command on a linked manager or member computer.';
   }
   const arSel = document.getElementById('autoRefreshSelect');
   if (arSel) {

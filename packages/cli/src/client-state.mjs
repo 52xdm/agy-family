@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   bucketFingerprint, bucketKey, decodeInviteInput, fetchMemberIdentity, getOrCreateSharedDeviceId,
-  hasLocalHostedConversationDbs, normalizeSha256Hex, pushSyncPayload, readMasterConfig, sameBoardUrl, toHourBucketMs,
+  hasLocalHostedConversationDbs, normalizeSha256Hex, pushSyncPayload, readMasterConfig, removeQuotaProfile, sameBoardUrl, toHourBucketMs,
 } from '../../core/src/index.mjs';
 
 import { captureUnconfirmed, pruneReplayRecords, reconcileReplayTotals } from './replay-totals.mjs';
@@ -374,6 +374,9 @@ function pruneDepartedQuotaAuth(home, departedHashes = [], remainingMemberships 
     if (masterHash) keep.add(masterHash);
   } catch {
     // Ignore unreadable master config.
+  }
+  for (const emailHash of cleanDeparted) {
+    if (!keep.has(emailHash)) removeQuotaProfile({ home, emailHash });
   }
   const authPath = join(clientConfigDir(home), 'family-quota-auth.json');
   const saved = readJsonSafe(authPath);

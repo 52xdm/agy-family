@@ -118,7 +118,9 @@ export async function buildSyncPayload({
   readKeyring = undefined,
   freshSystemCredential = false,
 } = {}) {
-  if (refreshPersonalQuota !== false) {
+  // Normal scans consume verified snapshots only. Legacy embedders can supply
+  // their own transport explicitly; never initiate an OAuth exchange from a hook.
+  if (refreshPersonalQuota !== false && typeof personalQuotaFetch === 'function') {
     try {
       const mCfg = !expectedEmailHash ? readMasterConfig({ home }) : null;
       const quotaExpectedHash = normalizeSha256Hex(expectedEmailHash || mCfg?.emailHash || '');
@@ -251,7 +253,9 @@ export async function buildSyncPayload({
 
   const rawPlat = typeof process !== 'undefined' ? process.platform : '';
   const platformLabel = rawPlat === 'darwin' ? 'macOS' : rawPlat === 'win32' ? 'Windows' : rawPlat === 'linux' ? 'Linux' : '';
-  const subscriptionQuota = extractLocalSubscriptionQuota({
+  // An unbound seat may be on another board. Never attach the last active
+  // account's quota or a machine-wide master binding to that seat.
+  const subscriptionQuota = cleanExpected && extractLocalSubscriptionQuota({
     home,
     expectedEmailHash: cleanExpected,
     now,

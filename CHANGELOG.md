@@ -2,6 +2,10 @@
 
 All notable changes to **agy-family** are documented in this file.
 
+## [0.7.14] - 2026-12-15
+
+- Fixed `agy-family master status` exiting with `quotaRefreshHint is not defined` when the official `agy` is missing or signed out. The command now explains the next step and still shows the bound account, hook status and cached quota. This fixes a diagnostic failure in 0.7.13 affecting [#33](https://github.com/xy-tuoren/agy-family/issues/33).
+
 ## [0.7.13] - 2026-12-15
 
 - Fixed the Windows account mix-up reported in [#33](https://github.com/xy-tuoren/agy-family/issues/33). Direct CLI account observations take precedence over stale login records. Usage attribution and quota ownership are checked independently.

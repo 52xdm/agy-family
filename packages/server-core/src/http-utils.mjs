@@ -534,3 +534,20 @@ export const REBASELINE_ODOMETER_SQL = `INSERT INTO device_odometers
    last_nonzero_at = COALESCE(excluded.last_nonzero_at, device_odometers.last_nonzero_at),
    session_watermarks_json = COALESCE(excluded.session_watermarks_json, device_odometers.session_watermarks_json),
    updated_at = excluded.updated_at`;
+
+// Used once when a bound device upgrades from <= 0.7.11 to >= 0.7.12 and skips Orca by default,
+// resetting max_db_files as well so future benign single-chat cleanups do not trip the old Orca-inclusive peak.
+export const REBASELINE_ODOMETER_FULL_SQL = `INSERT INTO device_odometers
+  (member_id, device_id, max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, last_nonzero_at, session_watermarks_json, updated_at)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ ON CONFLICT (member_id, device_id)
+ DO UPDATE SET
+   max_db_files = excluded.max_db_files,
+   max_all_time_steps = excluded.max_all_time_steps,
+   max_all_time_tokens = excluded.max_all_time_tokens,
+   last_db_files = excluded.last_db_files,
+   last_all_time_steps = excluded.last_all_time_steps,
+   last_all_time_tokens = excluded.last_all_time_tokens,
+   last_nonzero_at = COALESCE(excluded.last_nonzero_at, device_odometers.last_nonzero_at),
+   session_watermarks_json = COALESCE(excluded.session_watermarks_json, device_odometers.session_watermarks_json),
+   updated_at = excluded.updated_at`;

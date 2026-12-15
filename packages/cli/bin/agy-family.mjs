@@ -202,7 +202,7 @@ Join a Family Group (Member — supports multiple bound family groups on one dev
   agy-family sync [--group <name|index>] [--dry-run] [--watch] [--full] [--refresh-quota] [--no-probe] [--trust-hosted] [--quiet]
                                                 Sync local usage across all joined groups and upload personal 5h/weekly quota
   agy-family trust-hosted [on|off|status] [--group <name|index>]
-                                                Trust unverified T3 Code/ACP stores for bound accounts. Orca history stays excluded.
+                                                Opt in/out of unverified hosted stores (Orca/T3/ACP) under bound-account mode (enable only if Orca uses your family account exclusively)
   agy-family status [--period today|7d|cycle|30d] [--group <name|index>] [--url <url>] [--view-key <key>]
                                                 View your quota progress and family leaderboard
   agy-family audit [group]                      Inspect the exact last transmitted JSON payload
@@ -351,9 +351,16 @@ async function runMasterQuotaSync({
 
 function hostedSkipNotice(stats) {
   const sources = stats.skippedHostedSources;
-  const advice = sources.includes('orca')
-    ? 'Orca history lacks account attribution. Trust settings cannot verify it.'
-    : 'If you use your family account there, run "agy-family trust-hosted on".';
+  const hasOrca = sources.includes('orca');
+  const hasOther = sources.some((s) => s !== 'orca');
+  let advice;
+  if (hasOrca && hasOther) {
+    advice = 'Orca lacks per-step account attribution and is skipped by default; if these hosted apps only use your family account on this device, run "agy-family trust-hosted on".';
+  } else if (hasOrca) {
+    advice = 'Orca lacks per-step account attribution and is skipped by default; if this device uses Orca only with your family account, run "agy-family trust-hosted on".';
+  } else {
+    advice = 'If you use your family account there, run "agy-family trust-hosted on".';
+  }
   return `ℹ Skipped ${stats.skippedHostedDbs} unverified hosted DB(s) (${sources.join(', ') || 'hosted'}) under bound-account mode. ${advice}`;
 }
 
@@ -435,6 +442,7 @@ async function uploadUsage({
   const prevHashes = dryRun ? null : readJsonSafe(syncedHashesPath(home, cfg));
   const prevLedger = readJsonSafe(accountLedgerPath(home, cfg));
 
+  const effectiveTrustHosted = Boolean(trustHosted || cfg.trustHostedSources);
   const { payload, scan, nextSyncedHashes, attributedHashes, nextAccountLedger, stats } = await buildSyncPayload({
     deviceId,
     clientKind: 'cli',
@@ -444,7 +452,7 @@ async function uploadUsage({
     syncedHashes: prevHashes,
     expectedEmailHash: cfg.expectedEmailHash || '',
     accountLedger: prevLedger,
-    trustHostedSources: Boolean(trustHosted || cfg.trustHostedSources),
+    trustHostedSources: effectiveTrustHosted,
     fullSync: dryRun || fullSync,
     lookbackDays,
     usageSince: cfg.usageSince ?? null,
@@ -480,7 +488,16 @@ async function uploadUsage({
   }
   let res;
   try {
-    res = await pushClientSync({ cfg, payload, nextSyncedHashes, attributedHashes, scan, home, assertCurrent: checkSession });
+    res = await pushClientSync({
+      cfg,
+      payload,
+      nextSyncedHashes,
+      attributedHashes,
+      scan,
+      home,
+      trustHostedSources: effectiveTrustHosted,
+      assertCurrent: checkSession,
+    });
   } catch (err) {
     if (isVersionBlockedError(err)) {
       recordVersionBlockResult({ home, stateDir, err });
@@ -963,8 +980,8 @@ async function main() {
       });
       console.log(
         enabled
-          ? '✓ Enabled trustHostedSources: T3/ACP stores follow your active account ledger. Bound accounts still skip Orca history.'
-          : '✓ Disabled trustHostedSources: bound accounts include only token-verified T3/ACP stores and skip Orca history.',
+          ? '✓ Enabled trustHostedSources: unverified Orca/T3/ACP stores will be included under bound-account mode.\n  ⚠ Note: Orca does not record per-step account ownership — keep this enabled only if Orca on this device is used exclusively with your family account.'
+          : '✓ Disabled trustHostedSources: Orca is excluded by default (any queued Orca retries are cleared on next sync) and only token-verified T3/ACP stores are included under bound-account mode.',
       );
       return;
     }

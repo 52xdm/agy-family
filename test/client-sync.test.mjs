@@ -356,18 +356,22 @@ test('CLI and hook confirm binding before first hosted sync, preserve native cov
     assert.equal(typeof usage[0].body.usageThroughAt, 'number');
     if (!hook) {
       assert.match(out.stdout, /Skipped 1 unverified hosted DB\(s\) \(orca\)/);
-      assert.doesNotMatch(out.stdout, /trust-hosted on/);
+      assert.match(out.stdout, /trust-hosted on/);
     }
 
     // Subsequent syncs on an already-bound client do not waste an extra /api/auth/me round-trip.
+    // Turning trust-hosted on explicitly opts Orca in; turning it off excludes Orca again; --trust-hosted works one-shot.
     available = false;
     requests.length = 0;
     await runCli(home, origin, ['trust-hosted', 'on']);
     await runCli(home, origin, ['sync', '--no-probe', '--full']);
     await runCli(home, origin, ['trust-hosted', 'off']);
+    await runCli(home, origin, ['sync', '--no-probe', '--full']);
     await runCli(home, origin, ['sync', '--no-probe', '--full', '--trust-hosted']);
-    assert.deepEqual(requests.map((r) => r.path), ['/api/sync', '/api/sync']);
-    for (const { body } of requests) assert.deepEqual(body.buckets.map(b => b.source), ['desktop']);
+    assert.deepEqual(requests.map((r) => r.path), ['/api/sync', '/api/sync', '/api/sync']);
+    assert.deepEqual(requests[0].body.buckets.map((b) => b.source).sort(), ['desktop', 'orca']);
+    assert.deepEqual(requests[1].body.buckets.map((b) => b.source), ['desktop']);
+    assert.deepEqual(requests[2].body.buckets.map((b) => b.source).sort(), ['desktop', 'orca']);
     available = true;
   }
   for (const hook of [false, true]) {
@@ -556,6 +560,28 @@ test('bound upgrade excludes old Orca retries and replay floors while preserving
     const replay = JSON.parse(readFileSync(join(dir, 'replay-totals.json'), 'utf8'));
     assert.deepEqual(Object.keys(replay.buckets).sort(), [`${hourMs}|cli|fixture`, `${hourMs}|desktop|fixture`]);
   }
+
+  // With trustHostedSources explicitly enabled, Orca retries ARE preserved for single-account opt-in devices.
+  const optInHome = profile(t);
+  const optInDir = clientConfigDir(optInHome);
+  const hash = hashEmailSha256('fixture@family.test');
+  const hourMs = Date.now();
+  const optInCfg = { url: 'https://board.test', token: 'fixture', syncScope: 'scope', memberId: 'one', joinedAt: 1, expectedEmailHash: hash, trustHostedSources: true };
+  const scope = JSON.stringify(['scope', 'one', 'device', hash]);
+  const orcaBucket = { hourMs, source: 'orca', model: 'fixture', inputTokens: 101, steps: 1 };
+  writeFileSync(join(optInDir, 'pending-buckets.json'), JSON.stringify({ scope, buckets: [orcaBucket] }));
+  let sentSources = [];
+  await pushClientSync({
+    home: optInHome,
+    cfg: optInCfg,
+    payload: { deviceId: 'device', account: { status: 'verified', emailHash: hash }, buckets: [] },
+    nextSyncedHashes: {},
+    fetchFn: async (_, opts) => {
+      sentSources = JSON.parse(opts.body).buckets.map((b) => b.source);
+      return Response.json({ ok: true, acceptedBuckets: 1, acceptedBucketIndexes: [0] });
+    },
+  });
+  assert.deepEqual(sentSources, ['orca'], 'explicit trustHostedSources=true preserves pending Orca retries');
 });
 
 test('legacy unbound hosted usage cannot replay after binding to the same active email', async t => {

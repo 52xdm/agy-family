@@ -122,9 +122,7 @@ agy-family join "agyfam://join?d=..."
 - `/family audit` — 查看最近一次上报的原始 JSON（验证无隐私）
 - `/family sync` · `agy-family update` · `agy-family uninstall` — 手动同步 / 一键升级 / 彻底卸载
 
-> **已绑定 Google 账号的成员**：目前 Orca 的会话库无法证明每条用量产生时使用的账号，因此会跳过 Orca 用量，包括旧版未发出的记录。当前登录账号、`trust-hosted on` 和 `sync --trust-hosted` 都不能解除此限制。其他来源和未绑定成员不受影响。请升级各设备的客户端，旧版仍可能上报混合用量。已入库的历史统计会保留。
->
-> 如果此前上报过 Orca 用量，升级后首次完整同步时，累计步数或会话数减少可能触发删库或会话消失告警。其他来源仍可正常同步。请结合设备上的实际会话变化核实告警。
+> **已绑定 Google 账号的成员（Orca 说明）**：由于 Orca 的会话库不记录逐条步骤的历史账号归属且不触发 CLI Stop 钩子，绑定模式下**默认跳过 Orca 用量**（即使目录里存在本地 OAuth 凭据文件，也不会自动放行），以防同会话切换个人号时混报。若你在这台设备上**仅用家庭账号**使用 Orca，可显式运行 `agy-family trust-hosted on`（或单次 `agy-family sync --trust-hosted`）计入；随时可运行 `agy-family trust-hosted off` 关闭，下次同步会自动清理遗留的未发送 Orca 重试/重放记录（已入库的历史统计保留，且 `v0.7.12+` 升级切换默认排除时服务端自动一次性平滑重设基线，不误报删库）。其他来源与未绑定成员不受影响。
 
 ### 4. 让 AI 帮你部署与管理（Agent Skill）
 

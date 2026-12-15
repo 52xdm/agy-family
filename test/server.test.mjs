@@ -7825,3 +7825,306 @@ test('v0.7.11 server & UI hardening: P0-3 resetAt-shift & early-reset anti-hijac
   });
   assert.equal(diag7.members[0].integrityFlags7d, 2, 'Audit #7: must retain active version.blocked flags for short and colliding device IDs');
 });
+
+test('v0.7.12 Orca default-exclusion upgrade: one-time odometer re-baseline avoids false DB-deletion alarms without opening tamper bypasses', async (t) => {
+  const { sha256Hex } = await import('../packages/server-core/src/crypto.mjs');
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  let clock = Date.UTC(2026, 11, 15, 10, 0, 0);
+  const hour = 3_600_000;
+  const curHour = Math.floor(clock / hour) * hour;
+  const adminKey = 'adm-orca-upgrade';
+  const app = createApp({ db, adminKey, publicBaseUrl: 'https://orca-upg.example.com', nowFn: () => clock });
+  const req = (path, { method = 'GET', headers = {}, body } = {}) =>
+    app(
+      new Request(`https://orca-upg.example.com${path}`, {
+        method,
+        headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers },
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+    );
+
+  const orcaUser = await (await req('/api/admin/members', {
+    method: 'POST', headers: { 'X-Admin-Key': adminKey },
+    body: { name: 'OrcaUser', email: 'orca@family.test' },
+  })).json();
+  const nativeOnly = await (await req('/api/admin/members', {
+    method: 'POST', headers: { 'X-Admin-Key': adminKey },
+    body: { name: 'NativeOnly', email: 'native@family.test' },
+  })).json();
+  const orcaHash = await sha256Hex('orca@family.test');
+  const nativeHash = await sha256Hex('native@family.test');
+
+  // 1. Both devices start on v0.7.11: OrcaUser synced CLI + Orca; NativeOnly synced CLI only.
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${orcaUser.token}` },
+    body: {
+      deviceId: 'dev_orca',
+      client: { kind: 'cli', version: '0.7.11', platform: 'macOS' },
+      account: { emailHash: orcaHash, status: 'verified' },
+      syncedAt: clock,
+      usageThroughAt: clock,
+      lookbackDays: 31,
+      odometer: { dbFiles: 6, allTimeSteps: 200, allTimeTokens: 5_000_000 },
+      sessionWatermarks: [
+        { id: 'sess_cli_1', steps: 80, tokens: 2_000_000, lastTsMs: clock },
+        { id: 'sess_orca_1', steps: 70, tokens: 1_800_000, lastTsMs: clock },
+        { id: 'sess_orca_2', steps: 50, tokens: 1_200_000, lastTsMs: clock },
+      ],
+      buckets: [
+        { hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 1_000_000, outputTokens: 50_000, cacheReadTokens: 0, steps: 80 },
+        { hourMs: curHour, source: 'orca', model: 'Gemini 4 Neon', inputTokens: 1_500_000, outputTokens: 80_000, cacheReadTokens: 0, steps: 120 },
+      ],
+    },
+  });
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${nativeOnly.token}` },
+    body: {
+      deviceId: 'dev_native',
+      client: { kind: 'cli', version: '0.7.11', platform: 'macOS' },
+      account: { emailHash: nativeHash, status: 'verified' },
+      syncedAt: clock,
+      usageThroughAt: clock,
+      lookbackDays: 31,
+      odometer: { dbFiles: 6, allTimeSteps: 200, allTimeTokens: 5_000_000 },
+      sessionWatermarks: [
+        { id: 'nat_1', steps: 100, tokens: 2_500_000, lastTsMs: clock },
+        { id: 'nat_2', steps: 100, tokens: 2_500_000, lastTsMs: clock },
+      ],
+      buckets: [
+        { hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 2_500_000, outputTokens: 130_000, cacheReadTokens: 0, steps: 200 },
+      ],
+    },
+  });
+
+  // 2. OrcaUser upgrades 0.7.11 -> 0.7.12 where Orca is excluded by default: DB count & steps drop cleanly with ZERO false alerts,
+  //    while previously stored Orca historical bucket stays preserved!
+  clock += 5 * 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${orcaUser.token}` },
+    body: {
+      deviceId: 'dev_orca',
+      client: { kind: 'cli', version: '0.7.12', platform: 'macOS' },
+      account: { emailHash: orcaHash, status: 'verified' },
+      syncedAt: clock,
+      usageThroughAt: clock,
+      lookbackDays: 31,
+      odometer: { dbFiles: 2, allTimeSteps: 80, allTimeTokens: 2_000_000 },
+      sessionWatermarks: [{ id: 'sess_cli_1', steps: 80, tokens: 2_000_000, lastTsMs: clock }],
+      buckets: [],
+    },
+  });
+  const orcaEventsAfterUpgrade = await db.all(
+    "SELECT kind, severity FROM integrity_events WHERE member_id = ? AND kind IN ('odometer.shrink', 'session.wipe')",
+    [orcaUser.member.id],
+  );
+  assert.equal(orcaEventsAfterUpgrade.length, 0, 'v0.7.11 -> v0.7.12 bound Orca exclusion must NOT fire false odometer.shrink or session.wipe');
+  const keptOrcaHistory = await db.get(
+    "SELECT steps FROM usage_buckets WHERE member_id = ? AND source = 'orca'",
+    [orcaUser.member.id],
+  );
+  assert.equal(keptOrcaHistory?.steps, 120, 'historical Orca usage must remain intact after upgrade');
+
+  // 2b. Audit #2: REBASELINE_ODOMETER_FULL_SQL must reset max_db_files to 2 (NOT leave it stuck at 6),
+  //     so later creating and deleting 1 small 10-step native chat does NOT falsely trip (dbDrop>=2 && stepDrop>=10).
+  const rebaselinedOdo = await db.get(
+    'SELECT max_db_files, max_all_time_steps FROM device_odometers WHERE member_id = ? AND device_id = ?',
+    [orcaUser.member.id, 'dev_orca'],
+  );
+  assert.equal(rebaselinedOdo.max_db_files, 2, 'max_db_files must reset to post-Orca native count');
+  clock += 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${orcaUser.token}` },
+    body: {
+      deviceId: 'dev_orca',
+      client: { kind: 'cli', version: '0.7.12', platform: 'macOS' },
+      account: { emailHash: orcaHash, status: 'verified' },
+      syncedAt: clock, usageThroughAt: clock, lookbackDays: 31,
+      odometer: { dbFiles: 3, allTimeSteps: 90, allTimeTokens: 2_100_000 },
+      sessionWatermarks: [{ id: 'sess_cli_1', steps: 80, tokens: 2_000_000, lastTsMs: clock }],
+      buckets: [],
+    },
+  });
+  clock += 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${orcaUser.token}` },
+    body: {
+      deviceId: 'dev_orca',
+      client: { kind: 'cli', version: '0.7.12', platform: 'macOS' },
+      account: { emailHash: orcaHash, status: 'verified' },
+      syncedAt: clock, usageThroughAt: clock, lookbackDays: 31,
+      odometer: { dbFiles: 2, allTimeSteps: 80, allTimeTokens: 2_000_000 },
+      sessionWatermarks: [{ id: 'sess_cli_1', steps: 80, tokens: 2_000_000, lastTsMs: clock }],
+      buckets: [],
+    },
+  });
+  const afterSmallCleanup = await db.all(
+    "SELECT kind FROM integrity_events WHERE member_id = ? AND kind = 'odometer.shrink'",
+    [orcaUser.member.id],
+  );
+  assert.equal(afterSmallCleanup.length, 0, 'benign 1-file 10-step cleanup after Orca re-baseline must NOT trip old max_db_files peak');
+
+  // 3. Audit #1: Flipping client.kind ('cli' -> 'extension') with version '0.7.11' MUST log version.downgrade,
+  //    MUST preserve monotonic member_devices.client_version ('0.7.12'), and EVEN after clearing integrity_events,
+  //    subsequent real DB deletion on v0.7.12 MUST still fire high-severity odometer.shrink!
+  clock += 5 * 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${orcaUser.token}` },
+    body: {
+      deviceId: 'dev_orca',
+      client: { kind: 'extension', version: '0.7.11', platform: 'macOS' },
+      account: { emailHash: orcaHash, status: 'verified' },
+      syncedAt: clock, lookbackDays: 31, buckets: [],
+    },
+  });
+  const flipDowngrade = await db.get(
+    "SELECT id FROM integrity_events WHERE member_id = ? AND kind = 'version.downgrade'",
+    [orcaUser.member.id],
+  );
+  assert.ok(flipDowngrade, 'Audit #1: semver downgrade across client.kind flip MUST log version.downgrade');
+  const devRowAfterFlip = await db.get(
+    'SELECT client_version FROM member_devices WHERE member_id = ? AND device_id = ?',
+    [orcaUser.member.id, 'dev_orca'],
+  );
+  assert.equal(devRowAfterFlip.client_version, '0.7.12', 'Audit #1: downgrade attempt must never roll client_version backward');
+  // Non-semver stepping-stone ('dev' -> '0.7.11') must ALSO never overwrite a stored semver!
+  clock += 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${orcaUser.token}` },
+    body: {
+      deviceId: 'dev_orca',
+      client: { kind: 'cli', version: 'dev', platform: 'macOS' },
+      account: { emailHash: orcaHash, status: 'verified' },
+      syncedAt: clock, lookbackDays: 31, buckets: [],
+    },
+  });
+  const devRowAfterNonSemver = await db.get(
+    'SELECT client_version FROM member_devices WHERE member_id = ? AND device_id = ?',
+    [orcaUser.member.id, 'dev_orca'],
+  );
+  assert.equal(devRowAfterNonSemver.client_version, '0.7.12', 'Audit #1b: non-semver client.version must never overwrite stored semver');
+  await db.run('DELETE FROM integrity_events WHERE member_id = ?', [orcaUser.member.id]);
+
+  clock += 5 * 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${orcaUser.token}` },
+    body: {
+      deviceId: 'dev_orca',
+      client: { kind: 'cli', version: '0.7.12', platform: 'macOS' },
+      account: { emailHash: orcaHash, status: 'verified' },
+      syncedAt: clock,
+      usageThroughAt: clock,
+      lookbackDays: 31,
+      odometer: { dbFiles: 1, allTimeSteps: 30, allTimeTokens: 800_000 },
+      sessionWatermarks: [{ id: 'sess_cli_1', steps: 30, tokens: 800_000, lastTsMs: clock }],
+      buckets: [],
+    },
+  });
+  const orcaRealDelete = await db.all(
+    "SELECT kind, severity FROM integrity_events WHERE member_id = ? AND kind = 'odometer.shrink'",
+    [orcaUser.member.id],
+  );
+  assert.equal(orcaRealDelete.length, 1, 'real native DB deletion after upgrade (even after kind-flip + event clear) must still trigger odometer.shrink');
+  assert.equal(orcaRealDelete[0].severity, 'high');
+
+  // 4. Audit #3: Mismatch first 0.7.12 sync + intermediate multi-batch (incompleteSync: true, no odometer) MUST defer
+  //    storing client_version until the final batch carrying odometer arrives, then re-baseline cleanly with 0 alerts!
+  const multiUser = await (await req('/api/admin/members', {
+    method: 'POST', headers: { 'X-Admin-Key': adminKey },
+    body: { name: 'MultiOrca', email: 'multi@family.test' },
+  })).json();
+  const multiHash = await sha256Hex('multi@family.test');
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${multiUser.token}` },
+    body: {
+      deviceId: 'dev_multi',
+      client: { kind: 'cli', version: '0.7.11', platform: 'macOS' },
+      account: { emailHash: multiHash, status: 'verified' },
+      syncedAt: clock, usageThroughAt: clock, lookbackDays: 31,
+      odometer: { dbFiles: 5, allTimeSteps: 180, allTimeTokens: 4_000_000 },
+      sessionWatermarks: [{ id: 'm_cli', steps: 60, tokens: 1_500_000, lastTsMs: clock }, { id: 'm_orca', steps: 120, tokens: 2_500_000, lastTsMs: clock }],
+      buckets: [{ hourMs: curHour, source: 'orca', model: 'Gemini 4 Neon', inputTokens: 1_200_000, outputTokens: 60_000, cacheReadTokens: 0, steps: 120 }],
+    },
+  });
+  clock += 60_000;
+  // First 0.7.12 sync while on personal account (mismatch, no odometer)
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${multiUser.token}` },
+    body: {
+      deviceId: 'dev_multi',
+      client: { kind: 'cli', version: '0.7.12', platform: 'macOS' },
+      account: { emailHash: 'f'.repeat(64), status: 'mismatch' },
+      syncedAt: clock, lookbackDays: 31, buckets: [],
+    },
+  });
+  // Next 0.7.12 sync batch 1 (incompleteSync: true, no odometer)
+  clock += 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${multiUser.token}` },
+    body: {
+      deviceId: 'dev_multi',
+      client: { kind: 'cli', version: '0.7.12', platform: 'macOS' },
+      account: { emailHash: multiHash, status: 'verified' },
+      incompleteSync: true,
+      syncedAt: clock, lookbackDays: 31,
+      buckets: [{ hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 600_000, outputTokens: 20_000, cacheReadTokens: 0, steps: 60 }],
+    },
+  });
+  // Final batch with shrunken non-Orca odometer
+  clock += 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${multiUser.token}` },
+    body: {
+      deviceId: 'dev_multi',
+      client: { kind: 'cli', version: '0.7.12', platform: 'macOS' },
+      account: { emailHash: multiHash, status: 'verified' },
+      incompleteSync: false,
+      syncedAt: clock, usageThroughAt: clock, lookbackDays: 31,
+      odometer: { dbFiles: 1, allTimeSteps: 60, allTimeTokens: 1_500_000 },
+      sessionWatermarks: [{ id: 'm_cli', steps: 60, tokens: 1_500_000, lastTsMs: clock }],
+      buckets: [],
+    },
+  });
+  const multiAlerts = await db.all(
+    "SELECT kind FROM integrity_events WHERE member_id = ? AND kind IN ('odometer.shrink', 'session.wipe')",
+    [multiUser.member.id],
+  );
+  assert.equal(multiAlerts.length, 0, 'Audit #3: mismatch + multi-batch first 0.7.12 sync must still cleanly re-baseline on final batch');
+  const multiDevVer = await db.get('SELECT client_version FROM member_devices WHERE member_id = ? AND device_id = ?', [multiUser.member.id, 'dev_multi']);
+  assert.equal(multiDevVer.client_version, '0.7.12');
+
+  // 5. NativeOnly (NO prior Orca buckets) upgrading 0.7.11 -> 0.7.12 while deleting DBs MUST still fire high-severity odometer.shrink!
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${nativeOnly.token}` },
+    body: {
+      deviceId: 'dev_native',
+      client: { kind: 'cli', version: '0.7.12', platform: 'macOS' },
+      account: { emailHash: nativeHash, status: 'verified' },
+      syncedAt: clock,
+      usageThroughAt: clock,
+      lookbackDays: 31,
+      odometer: { dbFiles: 2, allTimeSteps: 80, allTimeTokens: 2_000_000 },
+      sessionWatermarks: [{ id: 'nat_1', steps: 80, tokens: 2_000_000, lastTsMs: clock }],
+      buckets: [],
+    },
+  });
+  const nativeAlerts = await db.all(
+    "SELECT kind, severity FROM integrity_events WHERE member_id = ? AND kind = 'odometer.shrink'",
+    [nativeOnly.member.id],
+  );
+  assert.equal(nativeAlerts.length, 1, 'device without prior Orca history must NEVER bypass odometer.shrink on upgrade');
+  assert.equal(nativeAlerts[0].severity, 'high');
+});

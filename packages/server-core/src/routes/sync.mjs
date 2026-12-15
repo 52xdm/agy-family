@@ -22,6 +22,7 @@ import {
   normalizeClientPlatform,
   readJsonBody,
   REBASELINE_BUCKET_SQL,
+  REBASELINE_ODOMETER_FULL_SQL,
   REBASELINE_ODOMETER_SQL,
   resolveEffectiveMinClientVersion,
   runBatchedWrites,
@@ -471,15 +472,16 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     // firing false tamper alerts or trapping the device in coverage backoff.
     let observation;
     let versionDowngradeSummary = '';
+    let isClientVersionDowngrade = false;
     if (clientVersion) {
       const prevDev = (preReadByKey.prevDev || [])[0] || null;
       observation = prevDev;
       if (
         prevDev &&
-        prevDev.client_kind === clientKind &&
         prevDev.client_version &&
         compareSemverStr(clientVersion, prevDev.client_version) < 0
       ) {
+        isClientVersionDowngrade = true;
         const recentDown = await db.get(
           `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'version.downgrade' AND detected_at >= ? LIMIT 1`,
           [member.id, deviceId, now - 24 * 3_600_000],
@@ -514,6 +516,16 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     );
     let isHostedDedupUpgrade = false;
     let canRebaselineHostedBuckets = false;
+    let cachedPriorDowngrade = null;
+    const hasPriorDowngrade = async () => {
+      if (cachedPriorDowngrade !== null) return cachedPriorDowngrade;
+      const row = await db.get(
+        `SELECT 1 AS ok FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'version.downgrade' LIMIT 1`,
+        [member.id, deviceId],
+      );
+      cachedPriorDowngrade = Boolean(row);
+      return cachedPriorDowngrade;
+    };
     if (isPre078Upgrade) {
       let hasHostedForkHistory = normalizedBuckets.some((nb) => nb.source === 't3code' || nb.source === 'acp');
       if (!hasHostedForkHistory) {
@@ -523,21 +535,41 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         );
         hasHostedForkHistory = Boolean(priorHosted);
       }
-      if (hasHostedForkHistory) {
-        const priorDowngrade = await db.get(
-          `SELECT 1 AS ok FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'version.downgrade' LIMIT 1`,
-          [member.id, deviceId],
-        );
-        if (!priorDowngrade) {
-          isHostedDedupUpgrade = true;
-          if (needOdoRead) {
-            const incomingDbFiles = Math.max(0, Math.floor(Number(body.odometer.dbFiles) || 0));
-            const priorLastDb = Number(prefetchedOdo?.last_db_files ?? prefetchedOdo?.max_db_files ?? 0);
-            canRebaselineHostedBuckets = !prefetchedOdo || incomingDbFiles >= priorLastDb;
-          }
+      if (hasHostedForkHistory && !(await hasPriorDowngrade())) {
+        isHostedDedupUpgrade = true;
+        if (needOdoRead) {
+          const incomingDbFiles = Math.max(0, Math.floor(Number(body.odometer.dbFiles) || 0));
+          const priorLastDb = Number(prefetchedOdo?.last_db_files ?? prefetchedOdo?.max_db_files ?? 0);
+          canRebaselineHostedBuckets = !prefetchedOdo || incomingDbFiles >= priorLastDb;
         }
       }
     }
+    // One-time tamper-proof re-baseline when a bound device upgrades from <=0.7.11 to >=0.7.12,
+    // where Orca is skipped by default unless explicitly opted in via trustHostedSources. Prevents
+    // false high-severity odometer.shrink / session.wipe alerts without losing historical Orca rows.
+    const isPre0712Upgrade = Boolean(
+      observation?.client_version &&
+        clientVersion &&
+        /^v?\d+\.\d+\.\d+/i.test(observation.client_version) &&
+        /^v?\d+\.\d+\.\d+/i.test(clientVersion) &&
+        compareSemverStr(observation.client_version, '0.7.12') < 0 &&
+        compareSemverStr(clientVersion, '0.7.12') >= 0,
+    );
+    let isOrcaExclusionUpgradeCandidate = false;
+    if (
+      isPre0712Upgrade &&
+      member.expected_email_hash &&
+      !normalizedBuckets.some((nb) => nb.source === 'orca')
+    ) {
+      const priorOrca = await db.get(
+        "SELECT 1 AS ok FROM usage_buckets WHERE member_id = ? AND device_id = ? AND source = 'orca' LIMIT 1",
+        [member.id, deviceId],
+      );
+      if (priorOrca && !(await hasPriorDowngrade())) {
+        isOrcaExclusionUpgradeCandidate = true;
+      }
+    }
+    const isOrcaExclusionUpgrade = Boolean(isOrcaExclusionUpgradeCandidate && needOdoRead && accountStatus !== 'mismatch');
 
     // Check existing buckets for monotonic rollback attempts (prefetched in batchRead)
     if (normalizedBuckets.length > 0) {
@@ -652,7 +684,9 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       const maxSteps = Number(prevOdo?.max_all_time_steps || 0);
       const prevLastDb = Number(prevOdo?.last_db_files ?? maxDb);
       const prevLastSteps = Number(prevOdo?.last_all_time_steps ?? maxSteps);
-      const shouldRebaselineOdometer = Boolean(isHostedDedupUpgrade && prevOdo && dbFiles >= prevLastDb);
+      const shouldRebaselineOdometer = Boolean(
+        prevOdo && ((isHostedDedupUpgrade && dbFiles >= prevLastDb) || isOrcaExclusionUpgrade),
+      );
 
       if (prevOdo && !shouldRebaselineOdometer) {
         const dbDrop = maxDb - dbFiles;
@@ -717,7 +751,11 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       }
 
       writeStmts.push({
-        sql: shouldRebaselineOdometer ? REBASELINE_ODOMETER_SQL : UPSERT_ODOMETER_SQL,
+        sql: isOrcaExclusionUpgrade && prevOdo
+          ? REBASELINE_ODOMETER_FULL_SQL
+          : shouldRebaselineOdometer
+            ? REBASELINE_ODOMETER_SQL
+            : UPSERT_ODOMETER_SQL,
         params: [
           member.id,
           deviceId,
@@ -860,9 +898,22 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       }
     }
 
-    // Preserve pre-0.7.8 client_version on intermediate multi-batch upgrade requests so the final
-    // batch (which carries odometer & sessionWatermarks) still completes the dedup re-baseline.
-    const deviceVersionToStore = isHostedDedupUpgrade && body.incompleteSync === true ? '' : clientVersion;
+    // Preserve monotonic high-water client_version on downgrade or non-semver stepping-stone
+    // attempts (so a client.kind flip, non-semver string, or dismissed integrity event can never
+    // roll client_version backward to replay an upgrade re-baseline), and defer storing the new
+    // version on intermediate multi-batch / mismatch upgrade packets until the final batch arrives.
+    const isNonSemverOverwrite = Boolean(
+      observation?.client_version &&
+        /^v?\d+\.\d+\.\d+/i.test(observation.client_version) &&
+        clientVersion &&
+        !/^v?\d+\.\d+\.\d+/i.test(clientVersion),
+    );
+    const deferDeviceVersionStore =
+      isClientVersionDowngrade ||
+      isNonSemverOverwrite ||
+      (isHostedDedupUpgrade && body.incompleteSync === true) ||
+      (isOrcaExclusionUpgradeCandidate && (!needOdoRead || accountStatus === 'mismatch'));
+    const deviceVersionToStore = deferDeviceVersionStore ? '' : clientVersion;
 
     writeStmts.push({
       sql: 'UPDATE members SET last_seen_at = ?, last_client_kind = ?, last_client_version = ?, last_email_hash = COALESCE(?, last_email_hash), last_account_status = ? WHERE id = ?',

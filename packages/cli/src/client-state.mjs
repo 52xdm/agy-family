@@ -877,11 +877,13 @@ export function expiredUsageNotice(count, membership = null) {
   return count > 0 ? `有 ${count} 个小时桶超出服务端 400 天接收期限，未能补传。已保存在本机 ${rel}。` : '';
 }
 
-export async function pushClientSync({ cfg, payload, nextSyncedHashes, attributedHashes = nextSyncedHashes, scan, home, fetchFn, assertCurrent }) {
+export async function pushClientSync({ cfg, payload, nextSyncedHashes, attributedHashes = nextSyncedHashes, scan, home, fetchFn, assertCurrent, trustHostedSources }) {
   const dir = resolveMembershipStateDir(home, cfg);
   const path = join(dir, 'synced-hashes.json');
   const pendingPath = join(dir, 'pending-buckets.json');
   const binding = normalizeSha256Hex(cfg.expectedEmailHash);
+  const effectiveTrustHosted = trustHostedSources !== undefined ? Boolean(trustHostedSources) : Boolean(cfg?.trustHostedSources);
+  const excludeOrca = Boolean(binding && !effectiveTrustHosted);
   const scope = JSON.stringify([pendingScope(cfg), cfg.memberId || '', payload.deviceId, binding]);
   const saved = readJsonSafe(pendingPath);
   const payloadPath = join(dir, 'last-payload.json');
@@ -910,7 +912,7 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, attribute
   }
   // Only verified local scans may extend a prior device/account observation.
   const canReplay = !binding || (payload.account?.status === 'verified' && payload.account.emailHash === binding);
-  const fresh = payload.buckets.filter(bucket => !expired.has(bucketKey(bucket)) && !(binding && bucket.source === 'orca'));
+  const fresh = payload.buckets.filter(bucket => !expired.has(bucketKey(bucket)) && !(excludeOrca && bucket.source === 'orca'));
   for (const key of expired.keys()) pending.delete(key);
   const basisPath = join(dir, 'replay-totals.json');
   const savedBasis = readJsonSafe(basisPath);
@@ -921,9 +923,9 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, attribute
   };
   assertCurrent?.();
   let pruned = pruneReplayRecords(bases);
-  // Neither the 426 fallback nor an old pending/replay snapshot proves Orca ownership.
-  // A verified native login must not release those totals with the next batch.
-  if (binding) {
+  // When Orca is excluded (bound mode default or after turning trust-hosted off), purge any
+  // old pending/426/replay Orca entries so mixed totals never flush alongside native buckets.
+  if (excludeOrca) {
     for (const [key, bucket] of pending) if (bucket.source === 'orca') pending.delete(key);
     for (const key of Object.keys(bases)) {
       if (key.split('|', 2)[1] !== 'orca') continue;

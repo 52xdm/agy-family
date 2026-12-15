@@ -1940,7 +1940,7 @@ test('physical aliases count once and inaccessible hosted roots do not block bou
   assert.equal((await scanLocalUsage({ home, reader })).readFailed, true);
 });
 
-test('bound Orca excludes unknown history despite current OAuth or trust while T3 keeps per-root auth', async (t) => {
+test('bound Orca skips by default despite current OAuth token, honors explicit trustHostedSources opt-in, and T3 keeps per-root auth', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'agy-hosted-auth-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const now = Math.floor(Date.now() / 3_600_000) * 3_600_000 + 60_000;
@@ -2012,7 +2012,7 @@ test('bound Orca excludes unknown history despite current OAuth or trust while T
   assert.equal(defRes.scan.complete, true);
   assert.equal(typeof defRes.payload.usageThroughAt, 'number');
 
-  // An explicit trust override must not include either Orca slot.
+  // Explicit trustHostedSources opt-in with matching active login includes Orca slots (still excluding API-key & other-account).
   const trustedMatch = await buildSyncPayload({
     home,
     roots,
@@ -2024,11 +2024,11 @@ test('bound Orca excludes unknown history despite current OAuth or trust while T
   });
   assert.deepEqual(
     trustedMatch.payload.buckets.map((b) => [b.source, b.steps]),
-    [['t3code', 2]],
+    [['orca', 9], ['t3code', 2]],
   );
-  assert.equal(trustedMatch.stats.skippedHostedDbs, 2);
+  assert.equal(trustedMatch.stats.skippedHostedDbs, 0);
 
-  // A mismatched active login still permits verified T3.
+  // Even with trustHostedSources enabled, a mismatched active login pauses unverified Orca via ledger while keeping verified T3.
   const trustedMismatch = await buildSyncPayload({
     home,
     roots,
@@ -2043,7 +2043,8 @@ test('bound Orca excludes unknown history despite current OAuth or trust while T
     [['t3code', 2]],
   );
 
-  // Warm cache, aliases (including hard links), a native-only scan and a full rescan must agree.
+  // Default bound mode (trustHostedSources off): warm cache, aliases (including hard links),
+  // native-only filtered scans, and full rescans MUST all exclude Orca and scrub stale Orca ledger/hash keys.
   const nativeDir = join(home, 'native');
   mkdirSync(nativeDir);
   linkSync(join(orcaFileSlot, 'conversations', 'file-slot.db'), join(nativeDir, 'alias.db'));
@@ -2054,7 +2055,7 @@ test('bound Orca excludes unknown history despite current OAuth or trust while T
   for (const sourceFilter of ['all', 'cli']) {
     const result = await buildSyncPayload({
       home, roots, now, sourceFilter, expectedEmailHash: expectedHash, activeEmailHash: personalHash,
-      trustHostedSources: true, refreshPersonalQuota: false, fullSync: sourceFilter === 'cli',
+      trustHostedSources: false, refreshPersonalQuota: false, fullSync: sourceFilter === 'cli',
       fileCache: unbound.scan.nextCache, syncedHashes: { [key]: 'old' },
       accountLedger: { initialized: true, expectedEmailHash: expectedHash, lastRaw: { [key]: {} }, excluded: { [key]: {} } },
     });
@@ -2069,17 +2070,21 @@ test('bound Orca excludes unknown history despite current OAuth or trust while T
     if (sourceFilter === 'all') assert.deepEqual(result.payload.sessionWatermarks.map(w => w.steps), [2]);
   }
 
-  // A standalone file symlink can point outside the discovered slots.
+  // A standalone file symlink can point outside the discovered slots: excluded by default, labeled 'orca' when explicitly trusted.
   if (process.platform !== 'win32') {
     const aliasHome = join(home, 'alias-only');
     const aliasDir = join(aliasHome, '.gemini', 'antigravity-cli', 'conversations');
     mkdirSync(aliasDir, { recursive: true });
     symlinkSync(join(orcaFileSlot, 'conversations', 'file-slot.db'), join(aliasDir, 'alias.db'));
     assert.equal(hasLocalHostedConversationDbs(aliasHome, { env: {} }), true);
-    const alias = await scanLocalUsage({ home, roots: [{ source: 'cli', dir: aliasDir }],
+    const aliasDefault = await scanLocalUsage({ home, roots: [{ source: 'cli', dir: aliasDir }],
+      expectedEmailHash: expectedHash, trustHostedSources: false });
+    assert.equal(aliasDefault.odometer.dbFiles, 0);
+    assert.deepEqual(aliasDefault.entries, []);
+    const aliasTrusted = await scanLocalUsage({ home, roots: [{ source: 'cli', dir: aliasDir }],
       expectedEmailHash: expectedHash, trustHostedSources: true });
-    assert.equal(alias.odometer.dbFiles, 0);
-    assert.deepEqual(alias.entries, []);
+    assert.equal(aliasTrusted.odometer.dbFiles, 1);
+    assert.ok(aliasTrusted.entries.every((e) => e.source === 'orca'), 'opted-in standalone Orca symlink keeps source=orca');
   }
 
   // Only the Orca opt-in is removed. Both other unverified hosted sources still follow trust.
@@ -2119,10 +2124,89 @@ test('bound Orca excludes unknown history despite current OAuth or trust while T
   const orcaOnly = await scanLocalUsage({ home: migHome, roots: migRoots, sourceFilter: 'orca', fileCache: initial.nextCache });
   assert.ok(orcaOnly.entries.length > 0);
   assert.ok(orcaOnly.entries.every((e) => e.source === 'orca'));
+  // Audit #6A: Subsequent scan on migrated Orca DB (mixed 'cli' + 'orca' entries) MUST hit scan cache instead of thrashing!
+  const migSecond = await scanLocalUsage({ home: migHome, roots: migRoots, fileCache: initial.nextCache });
+  const migThird = await scanLocalUsage({ home: migHome, roots: migRoots, fileCache: migSecond.nextCache });
+  assert.equal(migThird.cachedDbs, 1, 'Audit #6A: migrated Orca DB must hit cache on subsequent scans');
+  assert.equal(migThird.scannedDbs, 0);
+
+  // Audit #4, #5A, #5B, #6B, #7:
+  const advHome = mkdtempSync(join(tmpdir(), 'agy-orca-adv-'));
+  t.after(() => rmSync(advHome, { recursive: true, force: true }));
+  const advCli = join(advHome, '.gemini', 'antigravity-cli', 'conversations');
+  const advApiT3 = join(advHome, '.t3', 'userdata', 'providers', 'antigravity', 'd'.repeat(64), 'antigravity-acp');
+  const advApiOrca = join(advHome, 'orca', 'agy-sessions', 'e'.repeat(32));
+  const advMatchOrca = join(advHome, 'orca', 'agy-sessions', '9'.repeat(32));
+  writeStepDb(advCli, 'own.db', 2);
+  writeStepDb(join(advApiT3, 'conversations'), 't3-api.db', 4);
+  writeFileSync(join(advApiT3, 'settings.json'), JSON.stringify({ auth: { type: 'gemini-api-key' } }));
+  writeStepDb(join(advApiOrca, 'conversations'), 'orca-api.db', 5);
+  writeFileSync(join(advApiOrca, 'conversations', 'orca-api.db.migrating'), '');
+  writeFileSync(join(advApiOrca, 'settings.json'), JSON.stringify({ auth: { type: 'gemini-api-key' } }));
+  writeStepDb(join(advMatchOrca, 'conversations'), 'orca-ok.db', 3);
+  // Hardlink API-key T3 and migrating API-key Orca into native CLI
+  linkSync(join(advApiT3, 'conversations', 't3-api.db'), join(advCli, 'hard-t3.db'));
+  linkSync(join(advApiOrca, 'conversations', 'orca-api.db'), join(advCli, 'hard-orca.db'));
+  const advRoots = [
+    { source: 'cli', dir: advCli },
+    { source: 't3code', rootId: 'd'.repeat(64), dir: join(advApiT3, 'conversations') },
+    { source: 'orca', rootId: 'e'.repeat(32), dir: join(advApiOrca, 'conversations') },
+    { source: 'orca', rootId: '9'.repeat(32), dir: join(advMatchOrca, 'conversations') },
+  ];
+  // #4 + #5B: sourceFilter='cli' (with trustHostedSources=true AND false) excludes hard-linked API-key T3 and migrating API-key Orca,
+  //           and does NOT inflate skippedHostedDbs for non-matching 'orca' roots!
+  const filtUntrusted = await scanLocalUsage({ home: advHome, roots: advRoots, sourceFilter: 'cli', expectedEmailHash: expectedHash, trustHostedSources: false });
+  assert.equal(filtUntrusted.entries.length, 2, 'Audit #4: filtered cli scan excludes hard-linked API-key T3 & Orca');
+  assert.equal(filtUntrusted.skippedHostedDbs, 0, 'Audit #4: filtered cli scan must not count skipped non-matching Orca DBs');
+  const filtTrusted = await scanLocalUsage({ home: advHome, roots: advRoots, sourceFilter: 'cli', expectedEmailHash: expectedHash, trustHostedSources: true });
+  assert.equal(filtTrusted.entries.length, 2, 'Audit #5B: migrating hard-link inside API-key Orca must stay excluded even with trustHostedSources=true');
+
+  if (process.platform !== 'win32') {
+    // #5A: Same-priority hosted dir symlink (acp/conversations -> api-key t3code/conversations) must check target auth, NOT symlink parent token!
+    const advAcpParent = join(advHome, '.gemini', 'antigravity-acp');
+    mkdirSync(advAcpParent, { recursive: true });
+    writeFileSync(join(advAcpParent, 'antigravity-oauth-token'), JSON.stringify({ id_token: makeJwt(familyEmail) }));
+    symlinkSync(join(advApiT3, 'conversations'), join(advAcpParent, 'conversations'));
+    const acpSpoof = await scanLocalUsage({
+      home: advHome,
+      roots: [{ source: 'acp', dir: join(advAcpParent, 'conversations') }],
+      expectedEmailHash: expectedHash,
+      trustHostedSources: true,
+    });
+    assert.equal(acpSpoof.entries.length, 0, 'Audit #5A: hosted dir symlink must inspect real target settings.json, not symlink parent token');
+
+    // #6B + #7: Standalone Orca symlink cached while unbound stays source='orca' after binding + trustHostedSources=true,
+    //           AND is excluded from odometer/verifiedHostedSources under sourceFilter='cli'!
+    const symCli = join(advHome, 'sym-cli', 'conversations');
+    mkdirSync(symCli, { recursive: true });
+    symlinkSync(join(advMatchOrca, 'conversations', 'orca-ok.db'), join(symCli, 'sym-orca.db'));
+    const unboundSym = await scanLocalUsage({ home: advHome, roots: [{ source: 'cli', dir: symCli }] });
+    assert.ok(unboundSym.entries.every((e) => e.source === 'orca'), 'Audit #6B: standalone Orca symlink classified as orca even when unbound');
+    const boundSymWarm = await scanLocalUsage({
+      home: advHome,
+      roots: [{ source: 'cli', dir: symCli }],
+      expectedEmailHash: expectedHash,
+      trustHostedSources: true,
+      fileCache: unboundSym.nextCache,
+    });
+    assert.equal(boundSymWarm.entries.length, 3);
+    assert.ok(boundSymWarm.entries.every((e) => e.source === 'orca'), 'Audit #6B: warm cache must keep standalone Orca symlink as source=orca');
+    const boundSymCliOnly = await scanLocalUsage({
+      home: advHome,
+      roots: [{ source: 'cli', dir: symCli }],
+      sourceFilter: 'cli',
+      expectedEmailHash: expectedHash,
+      trustHostedSources: true,
+    });
+    assert.equal(boundSymCliOnly.entries.length, 0);
+    assert.equal(boundSymCliOnly.odometer.dbFiles, 0, 'Audit #7: non-matching standalone hosted symlink must not inflate odometer.dbFiles');
+    assert.equal(boundSymCliOnly.scannedDbs, 0);
+    assert.deepEqual(boundSymCliOnly.verifiedHostedSources, []);
+  }
 });
 
 for (const alias of ['migrating hard link', 'cross-volume symlink']) {
-  test('bound Orca excludes ' + alias + ' without excluding a separate CLI database', async t => {
+  test('bound Orca default mode excludes ' + alias + ' without excluding a separate CLI database', async t => {
     const migrating = alias === 'migrating hard link';
     if (!migrating && process.platform === 'win32') return t.skip('File symlinks require Windows privileges');
     const home = mkdtempSync(join(tmpdir(), 'agy-orca-alias-'));
@@ -2148,11 +2232,21 @@ for (const alias of ['migrating hard link', 'cross-volume symlink']) {
     (migrating ? linkSync : symlinkSync)(file, join(cli, 'alias.db'));
     const env = { ORCA_USER_DATA_PATH: join(home, 'orca') };
     const roots = defaultConversationRoots(home, { env });
+    // Default bound mode (trustHostedSources off): excludes Orca alias cleanly while keeping separate CLI DB
     const { payload } = await buildSyncPayload({ home, roots, now, expectedEmailHash: hash,
-      activeEmailHash: hash, trustHostedSources: true, refreshPersonalQuota: false });
+      activeEmailHash: hash, trustHostedSources: false, refreshPersonalQuota: false });
     assert.deepEqual(payload.buckets.map(b => [b.source, b.steps]), [['cli', 2]]);
     assert.equal(payload.odometer.dbFiles, 1);
     assert.equal(hasLocalHostedConversationDbs(home, { env }), true);
+    // Cross-volume symlink under explicit trustHostedSources=true keeps source='orca' instead of mislabeling as 'cli'
+    if (!migrating) {
+      const trusted = await buildSyncPayload({ home, roots, now, expectedEmailHash: hash,
+        activeEmailHash: hash, trustHostedSources: true, refreshPersonalQuota: false });
+      assert.deepEqual(
+        trusted.payload.buckets.map((b) => [b.source, b.steps]).sort((a, b) => a[0].localeCompare(b[0])),
+        [['cli', 2], ['orca', 8]],
+      );
+    }
   });
 }
 

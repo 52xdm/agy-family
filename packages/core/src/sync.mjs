@@ -224,8 +224,9 @@ export async function buildSyncPayload({
       ? { ...syncedHashes, ...diff.nextSyncedHashes }
       : diff.nextSyncedHashes;
 
-  // Old bound scans could carry Orca totals into later mismatch and delta syncs.
-  if (cleanExpected) {
+  // When bound mode excludes Orca (default, trustHostedSources off), drop prior Orca entries
+  // so old mixed totals cannot carry into later mismatch and delta syncs.
+  if (cleanExpected && !trustHostedSources) {
     for (const map of [nextSyncedHashes, attr.nextLedger.lastRaw, attr.nextLedger.excluded]) {
       for (const key of Object.keys(map)) if (key.split('|', 2)[1] === 'orca') delete map[key];
     }

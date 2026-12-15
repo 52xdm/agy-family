@@ -2,6 +2,17 @@
 
 All notable changes to **agy-family** are documented in this file.
 
+## [0.7.13] - 2026-12-15
+
+- Fixed the Windows account mix-up reported in [#33](https://github.com/xy-tuoren/agy-family/issues/33). Direct CLI account observations take precedence over stale login records. Usage attribution and quota ownership are checked independently.
+- Added IDE-managed `agy` discovery, optional `agy-family login` for both members and managers, after-turn statusLine capture and identity-checked on-demand quota refresh. Ordinary sync no longer initiates an OAuth exchange against Cloud Code.
+- Added separate local Google sign-ins for quota checks across account switches. Run `agy-family login` once with the bound account, inspect with `agy-family login --status`, and remove with `agy-family logout`. The official `agy` manages credentials in a private directory on the device.
+- Added a single-use admin refresh request and per-window age, source and verification details for Gemini and Claude. Empty, unverified or stale readings cannot trigger a new automatic quota lock.
+- Added migration `0019_quota_windows.sql`. Upgrade the server alongside the client to retain the original observation time when only part of a quota report changes.
+- Restored the upgrade notice for outdated clients on Node.js 22.13 by using portable SQLite placeholders in the sync route.
+
+For live checks, use an official `agy` 1.5.28+ executable supplied by the IDE or installed separately. The optional separate sign-in requires isolated file storage. A desktop installation without a usable `agy` can still sync usage. If Google returns `#3501`, the client preserves previous quota readings and their timestamps.
+
 ## [0.7.8] - 2026-12-13
 
 ### Fixed

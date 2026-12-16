@@ -439,6 +439,7 @@ async function uploadUsage({
     accountLedger: prevLedger,
     trustHostedSources: effectiveTrustHosted,
     fullSync: dryRun || fullSync,
+    resendNativeForks: !dryRun && readJsonSafe(lastResultPath(home, cfg))?.resendNativeForks === true,
     lookbackDays,
     usageSince: cfg.usageSince ?? null,
     stateDir,

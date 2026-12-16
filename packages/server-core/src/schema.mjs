@@ -18,7 +18,8 @@ export const MAX_FAMILY_MEMBERS = 6;
 // .1 = v0.7.7 upstream columns (members.quota_pct_gemini / members.quota_pct_3p).
 // 2026-12-14.1 = v0.7.10 pool full-coverage watermark (quota_pool_changes.covered_pct/at/usd).
 // 2026-12-15.1 = individual quota window timestamps, provenance and identity verification.
-export const SCHEMA_VERSION = '2026-12-15.1';
+// 2026-12-16.1 = one-time correction of duplicated native forks, including interrupted batches.
+export const SCHEMA_VERSION = '2026-12-16.1';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
 export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
 export const INTERNAL_SETTING_KEYS = new Set([SCHEMA_VERSION_SETTING_KEY, QUOTA_REFRESH_KEY]);
@@ -69,6 +70,7 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     thinking_tokens INTEGER NOT NULL DEFAULT 0,
     steps INTEGER NOT NULL DEFAULT 0,
     est_usd REAL NOT NULL DEFAULT 0,
+    native_forks_fixed INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (member_id, device_id, bucket_hour_ms, source, model)
   )`,
@@ -98,6 +100,7 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     last_all_time_tokens INTEGER NOT NULL DEFAULT 0,
     last_nonzero_at INTEGER,
     session_watermarks_json TEXT,
+    native_forks_fixed INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (member_id, device_id)
   )`,
@@ -256,6 +259,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
 });
 
 const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
+  ['usage_buckets', [['native_forks_fixed', 'ALTER TABLE usage_buckets ADD COLUMN native_forks_fixed INTEGER NOT NULL DEFAULT 0']]],
   ['subscription_quotas', quotaMetadataColumns.map(([name, type]) =>
     [name, `ALTER TABLE subscription_quotas ADD COLUMN ${name} ${type}`])],
   [
@@ -279,7 +283,10 @@ const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
   ],
   [
     'device_odometers',
-    [['session_watermarks_json', 'ALTER TABLE device_odometers ADD COLUMN session_watermarks_json TEXT']],
+    [
+      ['session_watermarks_json', 'ALTER TABLE device_odometers ADD COLUMN session_watermarks_json TEXT'],
+      ['native_forks_fixed', 'ALTER TABLE device_odometers ADD COLUMN native_forks_fixed INTEGER NOT NULL DEFAULT 0'],
+    ],
   ],
   [
     'quota_pool_changes',

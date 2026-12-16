@@ -22,6 +22,8 @@ import {
   normalizeClientPlatform,
   readJsonBody,
   REBASELINE_BUCKET_SQL,
+  REBASELINE_NATIVE_BUCKET_SQL,
+  REBASELINE_NATIVE_ODOMETER_SQL,
   REBASELINE_ODOMETER_FULL_SQL,
   REBASELINE_ODOMETER_SQL,
   resolveEffectiveMinClientVersion,
@@ -61,6 +63,7 @@ import {
 } from '../stats.mjs';
 import { acceptedCoverage, recordCoveredWatermarks, recordPoolChanges } from '../usage-coverage.mjs';
 import { sendDedupedAlert } from '../webhooks.mjs';
+import { matchesNativeFork, nativeForkUpgrade } from '../native-fork-upgrade.mjs';
 
 export async function handleSyncRoute({ request, path, now, ctx }) {
   const { db, publicBaseUrl, envDefaults, fetchFn, auth } = ctx;
@@ -363,6 +366,8 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     const syncGeo = extractClientGeo(request);
     const normSubQuota = normalizeSubscriptionQuotaPayload(body.subscriptionQuota, now);
     const needOdoRead = Boolean(!unverifiedHostedTotals && accountStatus !== 'mismatch' && body.odometer && typeof body.odometer === 'object');
+    const nativeChunk = Boolean(!unverifiedHostedTotals && accountStatus !== 'mismatch' && !body.odometer &&
+      body.incompleteSync === true && buckets.length === MAX_BUCKETS_PER_SYNC && body.nativeForks?.scan);
 
     // Batch all pre-write sync reads (device ceiling, previous version state, existing buckets,
     // odometer, and previous master quota) into a single D1 round-trip.
@@ -392,14 +397,14 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     if (normalizedBuckets.length > 0) {
       preReadSpecs.push({
         key: 'existingBuckets',
-        sql: 'SELECT bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd FROM usage_buckets WHERE member_id = ? AND device_id = ? AND bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
+        sql: 'SELECT bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, native_forks_fixed FROM usage_buckets WHERE member_id = ? AND device_id = ? AND bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
         params: [member.id, deviceId, minHour, maxHour],
       });
     }
-    if (needOdoRead) {
+    if (needOdoRead || nativeChunk) {
       preReadSpecs.push({
         key: 'prevOdo',
-        sql: 'SELECT max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, session_watermarks_json FROM device_odometers WHERE member_id = ? AND device_id = ?',
+        sql: 'SELECT max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, session_watermarks_json, native_forks_fixed FROM device_odometers WHERE member_id = ? AND device_id = ?',
         params: [member.id, deviceId],
         optional: true,
       });
@@ -506,7 +511,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       }
     }
 
-    let prefetchedOdo = needOdoRead ? ((preReadByKey.prevOdo || [])[0] || null) : undefined;
+    const prevOdo = preReadByKey.prevOdo?.[0] || null;
     const isPre078Upgrade = Boolean(
       observation?.client_version &&
         clientVersion &&
@@ -540,8 +545,8 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         isHostedDedupUpgrade = true;
         if (needOdoRead) {
           const incomingDbFiles = Math.max(0, Math.floor(Number(body.odometer.dbFiles) || 0));
-          const priorLastDb = Number(prefetchedOdo?.last_db_files ?? prefetchedOdo?.max_db_files ?? 0);
-          canRebaselineHostedBuckets = !prefetchedOdo || incomingDbFiles >= priorLastDb;
+          const priorLastDb = Number(prevOdo?.last_db_files ?? prevOdo?.max_db_files ?? 0);
+          canRebaselineHostedBuckets = !prevOdo || incomingDbFiles >= priorLastDb;
         }
       }
     }
@@ -571,7 +576,19 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       }
     }
     const isOrcaExclusionUpgrade = Boolean(isOrcaExclusionUpgradeCandidate && needOdoRead && accountStatus !== 'mismatch');
+    const nativeUpgrade = (needOdoRead || nativeChunk) && nativeForkUpgrade({
+      body, previous: prevOdo, accountStatus, chunk: nativeChunk,
+      // A client may have reached 0.7.15 before its board was upgraded.
+      eligibleVersion: safeVersion(observation?.client_version) && safeVersion(clientVersion) &&
+        compareSemverStr(clientVersion, '0.7.15') >= 0 && !isClientVersionDowngrade,
+    });
+    if (nativeUpgrade?.correct && await hasPriorDowngrade()) {
+      nativeUpgrade.correct = false;
+      nativeUpgrade.resend = false;
+      nativeUpgrade.finish = true;
+    }
 
+    let correctedNativeBuckets = 0;
     // Check existing buckets for monotonic rollback attempts (prefetched in batchRead)
     if (normalizedBuckets.length > 0) {
       const existingRows = preReadByKey.existingBuckets || [];
@@ -605,7 +622,9 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
           if (pk) increasedPools.add(pk);
         }
         const skipDedupUpgradeRollback = isHostedDedupUpgrade && (nb.source === 't3code' || nb.source === 'acp');
-        if (ex && !skipDedupUpgradeRollback) {
+        const correctNative = matchesNativeFork(nativeUpgrade, nb, ex, buckets[nb.index]?.forkCopies);
+        if (correctNative) correctedNativeBuckets++;
+        if (ex && !skipDedupUpgradeRollback && !correctNative) {
           const stepDrop = nb.steps < Number(ex.steps || 0);
           const inDrop = nb.inputTokens < Number(ex.input_tokens || 0);
           const outDrop = nb.outputTokens < Number(ex.output_tokens || 0);
@@ -637,7 +656,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
 
         const rebaselineThisBucket = canRebaselineHostedBuckets && (nb.source === 't3code' || nb.source === 'acp');
         writeStmts.push({
-          sql: rebaselineThisBucket ? REBASELINE_BUCKET_SQL : UPSERT_BUCKET_SQL,
+          sql: correctNative ? REBASELINE_NATIVE_BUCKET_SQL : rebaselineThisBucket ? REBASELINE_BUCKET_SQL : UPSERT_BUCKET_SQL,
           params: [
             member.id,
             deviceId,
@@ -651,6 +670,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
             nb.steps,
             nb.estUsd,
             now,
+            ...(correctNative ? [ex.steps, ex.input_tokens, ex.output_tokens, ex.cache_read_tokens, ex.thinking_tokens] : []),
           ],
         });
       }
@@ -662,31 +682,24 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     let sessionWipeSummary = null;
     let sessionWipeSeverity = 'warn';
     let hasOdometerDbDrop = false;
-    if (!unverifiedHostedTotals && accountStatus !== 'mismatch' && body.odometer && typeof body.odometer === 'object') {
+    // Keep the old odometer while waiting for the client to send missing fork
+    // hours. Without those rows a lower total alone cannot prove a correction.
+    if (needOdoRead && !nativeUpgrade?.resend) {
       const dbFiles = Math.max(0, Math.floor(Number(body.odometer.dbFiles) || 0));
       const allTimeSteps = Math.max(0, Math.floor(Number(body.odometer.allTimeSteps) || 0));
       const allTimeTokens = Math.max(0, Math.floor(Number(body.odometer.allTimeTokens) || 0));
-      let prevOdo = prefetchedOdo;
-      if (prevOdo === undefined) {
-        try {
-          prevOdo = await db.get(
-            'SELECT max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, session_watermarks_json FROM device_odometers WHERE member_id = ? AND device_id = ?',
-            [member.id, deviceId],
-          );
-        } catch {
-          prevOdo = await db.get(
-            'SELECT max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens FROM device_odometers WHERE member_id = ? AND device_id = ?',
-            [member.id, deviceId],
-          );
-        }
-      }
-
       const maxDb = Number(prevOdo?.max_db_files || 0);
       const maxSteps = Number(prevOdo?.max_all_time_steps || 0);
       const prevLastDb = Number(prevOdo?.last_db_files ?? maxDb);
       const prevLastSteps = Number(prevOdo?.last_all_time_steps ?? maxSteps);
+      // A prior batch may have committed its correction just before a disconnect.
+      const resetNativeOdometer = nativeUpgrade?.correct && nativeUpgrade.finish && !rollbackFindings.length &&
+        (correctedNativeBuckets > 0 || await db.get(
+          'SELECT 1 FROM usage_buckets WHERE member_id = ? AND device_id = ? AND native_forks_fixed = 1 LIMIT 1',
+          [member.id, deviceId],
+        ));
       const shouldRebaselineOdometer = Boolean(
-        prevOdo && ((isHostedDedupUpgrade && dbFiles >= prevLastDb) || isOrcaExclusionUpgrade),
+        prevOdo && ((isHostedDedupUpgrade && dbFiles >= prevLastDb) || isOrcaExclusionUpgrade || resetNativeOdometer),
       );
 
       if (prevOdo && !shouldRebaselineOdometer) {
@@ -752,7 +765,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       }
 
       writeStmts.push({
-        sql: isOrcaExclusionUpgrade && prevOdo
+        sql: resetNativeOdometer ? REBASELINE_NATIVE_ODOMETER_SQL : isOrcaExclusionUpgrade && prevOdo
           ? REBASELINE_ODOMETER_FULL_SQL
           : shouldRebaselineOdometer
             ? REBASELINE_ODOMETER_SQL
@@ -769,8 +782,15 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
           normalizedBuckets.length > 0 ? now : null,
           sessEval.nextJson,
           now,
+          ...(resetNativeOdometer ? [maxDb, maxSteps, prevOdo.max_all_time_tokens] : []),
         ],
       });
+      if (nativeUpgrade?.finish && !resetNativeOdometer) {
+        writeStmts.push({
+          sql: 'UPDATE device_odometers SET native_forks_fixed = 1 WHERE member_id = ? AND device_id = ? AND native_forks_fixed = 0',
+          params: [member.id, deviceId],
+        });
+      }
     }
 
     // Log integrity events (stored server-side, never overwritable by client).
@@ -945,7 +965,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       rollbackFindings.length > 0 && isMaterialRollback && !allRollbacksPastHour ? rollbackFindings.length : 0;
 
     const accepted = normalizedBuckets.length + skippedBeforeUsageSinceIndexes.length;
-    const usageThroughAt = unverifiedHostedTotals
+    const usageThroughAt = unverifiedHostedTotals || nativeUpgrade?.resend
       ? null
       : acceptedCoverage(body, { accountStatus, count: accepted, blocked: blockingRollbackCount, now });
     if (usageThroughAt !== null) {
@@ -1387,6 +1407,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     return jsonRes({
       ok: true,
       acceptedBuckets: accepted,
+      ...(nativeUpgrade?.resend ? { resendNativeForks: true } : {}),
       ...(accepted > 0 && accepted < buckets.length ? { acceptedBucketIndexes: acceptedIndexes } : {}),
       ...(skippedBeforeUsageSinceIndexes.length > 0 ? { truncatedBeforeUsageSince: skippedBeforeUsageSinceIndexes.length } : {}),
       pausedByAccountMismatch: accountStatus === 'mismatch',

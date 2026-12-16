@@ -89,6 +89,44 @@ export function diffSyncBuckets(buckets, syncedHashes = null, { fullSync = false
   };
 }
 
+// Supply numeric counters only for fully attributable hours. A desktop hour
+// may combine two independently filtered surfaces. Never expose local digests.
+function describeNativeForks(scan, attr, raw, buckets, { sinceMs, now, memberUsageSinceMs }) {
+  if (!scan.complete || attr.hasMismatchSource || !['verified', 'unbound'].includes(attr.accountStatus)) return;
+  const report = { removedSteps: 0, removedTokens: 0, affected: 0 };
+  const copies = scan.nativeCopies || [];
+  if (!copies.length) return report;
+
+  const counters = b => [b.inputTokens, b.outputTokens, b.cacheReadTokens, b.thinkingTokens, b.steps];
+  const excess = new Map(aggregateHourlyBuckets(copies, { sinceMs, now }).map(b => [bucketKey(b), b]));
+  const combined = new Map();
+  for (const b of raw) {
+    const key = bucketKey(b);
+    if (!excess.has(key)) continue;
+    const total = combined.get(key) || [0, 0, 0, 0, 0];
+    counters(b).forEach((value, i) => { total[i] += value; });
+    combined.set(key, total);
+  }
+  for (const b of buckets) {
+    const key = bucketKey(b);
+    const extra = excess.get(key);
+    const total = combined.get(key);
+    if (!extra || !total || counters(b).some((value, i) => value !== total[i])) continue;
+    b.forkCopies = counters(extra);
+    report.affected++;
+    report.removedSteps += extra.steps;
+    report.removedTokens += extra.inputTokens + extra.outputTokens + extra.cacheReadTokens;
+  }
+  if (!report.affected) return;
+  // The odometer spans all history. Include older copies in its aggregate
+  // only when no account exclusion or membership start limits this scan.
+  if (!memberUsageSinceMs && !Object.keys(attr.nextLedger?.excluded || {}).length) {
+    report.removedSteps = copies.length;
+    report.removedTokens = copies.reduce((sum, e) => sum + e.input + e.output + e.cacheRead, 0);
+  }
+  return report;
+}
+
 export async function buildSyncPayload({
   deviceId,
   clientKind = 'cli',
@@ -107,6 +145,7 @@ export async function buildSyncPayload({
   accountLedger = null,
   trustHostedSources = false,
   fullSync = false,
+  resendNativeForks = false,
   lookbackDays = DEFAULT_LOOKBACK_DAYS,
   usageSince = null,
   stateDir = '',
@@ -220,7 +259,14 @@ export async function buildSyncPayload({
       : attr.buckets;
 
   const useDelta = !fullSync && syncedHashes && typeof syncedHashes === 'object';
-  const diff = diffSyncBuckets(attributedBuckets, useDelta ? syncedHashes : null, { fullSync: !useDelta });
+  const nativeForks = describeNativeForks(scan, attr, allBuckets, attributedBuckets, { sinceMs, now, memberUsageSinceMs });
+  let previous = useDelta ? syncedHashes : null;
+  if (resendNativeForks && previous && nativeForks?.affected) {
+    previous = { ...previous };
+    for (const b of attributedBuckets) if (b.forkCopies) delete previous[bucketKey(b)];
+  }
+  const diff = diffSyncBuckets(attributedBuckets, previous, { fullSync: !useDelta });
+  if (nativeForks) nativeForks.complete = diff.buckets.filter(b => b.forkCopies).length === nativeForks.affected;
   const nextSyncedHashes =
     attr.hasMismatchSource && syncedHashes && typeof syncedHashes === 'object'
       ? { ...syncedHashes, ...diff.nextSyncedHashes }
@@ -300,6 +346,7 @@ export async function buildSyncPayload({
       ? { usageThroughAt: now } : {}),
     lookbackDays: Math.max(1, Number(lookbackDays) || DEFAULT_LOOKBACK_DAYS),
     odometer: canSendOdometer ? scan.odometer || { dbFiles: 0, allTimeSteps: 0, allTimeTokens: 0 } : null,
+    ...(nativeForks ? { nativeForks } : {}),
     ...(sessionWatermarks ? { sessionWatermarks } : {}),
     ...(subscriptionQuota ? { subscriptionQuota } : {}),
     buckets: diff.buckets,
@@ -384,6 +431,11 @@ export async function pushSyncPayload({ url, token, payload, fetchFn = globalThi
     const completeBatch = last && acceptedBuckets === offset && !blockingIntegrityBlocked;
     const covered = completeBatch && usageThroughAt;
     const body = { ...common, incompleteSync: Boolean(common.incompleteSync || !completeBatch), ...(last ? { odometer, ...(sessionWatermarks ? { sessionWatermarks } : {}), subscriptionQuota } : {}), ...(covered ? { usageThroughAt } : {}), buckets: batch };
+    // Only the final batch advances the odometer. Earlier chunks may contain
+    // a forked hour, so include the full scan counts for validation only.
+    if (!last && !common.incompleteSync && odometer && common.nativeForks?.affected && batch.some(b => b.forkCopies)) {
+      body.nativeForks = { ...common.nativeForks, scan: odometer };
+    }
     const { acceptedBucketIndexes, integrityBlockedBucketIndexes, ...result } = await postSyncBatch(endpoint, token, body, fetchFn, timeoutMs);
     acceptedBuckets += result.acceptedBuckets;
     integrityBlocked += result.integrityBlocked || 0;

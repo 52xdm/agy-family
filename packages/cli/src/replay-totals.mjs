@@ -19,6 +19,13 @@ function lowerBound(a, b) {
   return bucket;
 }
 
+function addStep(grouped, key, entry, digest) {
+  if (!grouped.has(key)) grouped.set(key, Object.create(null));
+  const rows = grouped.get(key);
+  const row = rows[digest] ??= [0, entry.input || 0, entry.output || 0, entry.cacheRead || 0, entry.thinking || 0];
+  row[0]++;
+}
+
 // Read the scanner's stable metadata digests only for outstanding or previously divergent buckets.
 // Require all counters to match the attributed scan: a partially excluded raw scan proves no overlap.
 function scanEvidence(scan, keys, hashes) {
@@ -31,10 +38,7 @@ function scanEvidence(scan, keys, hashes) {
       grouped.set(key, null);
       return;
     }
-    if (!grouped.has(key)) grouped.set(key, Object.create(null));
-    const rows = grouped.get(key);
-    const row = rows[digest] ??= [0, entry.input || 0, entry.output || 0, entry.cacheRead || 0, entry.thinking || 0];
-    row[0]++;
+    addStep(grouped, key, entry, digest);
   });
   for (const [key, rows] of grouped) {
     const hash = hashes[key]?.split(':').map(Number);
@@ -46,6 +50,27 @@ function scanEvidence(scan, keys, hashes) {
     if (!fields.every((f, i) => total[f] === hash[i])) grouped.set(key, null);
   }
   return grouped;
+}
+
+// Old pending snapshots may include both a parent and all its physical copies.
+// Keep unrelated missing turns. Without a digest journal, require an exact
+// match on every old counter before replacing a queued high-water value.
+function reconcileNativeCopies(previous, current, observed, copies) {
+  if (!observed || !copies || previous.bucket.forkCopies) return previous;
+  if (!previous.rows) {
+    // Unchanged hours are omitted from a delta, so derive the counters from
+    // the local scan even when no new bucket was going to be uploaded.
+    const extra = totalSteps(copies);
+    const exact = fields.every(f => previous.bucket[f] === current[f] + extra[f]);
+    return exact ? { bucket: current, rows: observed } : previous;
+  }
+  const rows = { ...previous.rows };
+  for (const [digest, [n]] of Object.entries(copies)) {
+    const prior = rows[digest];
+    const live = observed[digest];
+    if (prior && live && prior[0] > live[0] && prior[0] <= live[0] + n) rows[digest] = live;
+  }
+  return { ...previous, rows };
 }
 
 export function pruneReplayRecords(records, now = Date.now()) {
@@ -79,6 +104,14 @@ export function reconcileReplayTotals(fresh, pending, records, scan, hashes, can
   const cutoff = Date.now() - MAX_BUCKET_AGE_MS;
   const keys = new Set([...pending.keys(), ...Object.keys(records)].filter(k => Number(k.split('|', 1)[0]) >= cutoff));
   const proof = scanEvidence(canReplay ? scan : null, keys, hashes);
+  const copies = new Map();
+  if (proof.size && scan?.complete) {
+    for (const entry of scan.nativeCopies || []) {
+      const key = bucketKey({ hourMs: toHourBucketMs(entry.ts), model: entry.model, source: entry.source });
+      if (!proof.get(key)) continue;
+      addStep(copies, key, entry, entry.digest);
+    }
+  }
   let changed = false;
   for (const key of keys) {
     const queued = pending.get(key);
@@ -107,9 +140,11 @@ export function reconcileReplayTotals(fresh, pending, records, scan, hashes, can
     }
 
     const observed = proof.get(key);
+    const matchesQueue = !queued || sameTotals(queued, previous.bucket);
+    if (matchesQueue) previous = reconcileNativeCopies(previous, current, observed, copies.get(key));
     let rows = null;
     let bucket;
-    if (previous.rows && observed && (!queued || sameTotals(queued, previous.bucket))) {
+    if (previous.rows && observed && matchesQueue) {
       // Union by digest and multiplicity. Removing, restoring or renaming a file never adds its steps twice.
       rows = { ...previous.rows };
       for (const [id, row] of Object.entries(observed)) {

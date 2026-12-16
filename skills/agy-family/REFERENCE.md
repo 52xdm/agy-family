@@ -70,7 +70,7 @@ HOST=127.0.0.1 npm run serve
 
 - **Shared Weekly Pool Attribution**: Google One AI Pro / AI Ultra family members share the same weekly Gemini and Claude (`3p`) reset windows. The server reconciles master and verified member quota observations monotonically (`reconcileFamilySubscriptionQuota`), computes total pool consumed (`100% - weeklyRemainingPct`), and splits it across members in proportion to each member's reported reference USD in that pool since `weeklyResetAt - 7d`.
 - **Same-Denominator Member Progress**: Board and alerts express progress as `已用 X% / 限额 Y%` (both percentages of the shared family pool), showing multiples (`超出 4.0×`) when over limit instead of ambiguous `>100%` percentages.
-- **Step Scanning & Compaction Safety**: Clients read `steps WHERE step_type = 15 AND status IN (3, 5, 6, 7) AND metadata IS NOT NULL` strictly read-only. Including `status = 5` retains turns archived by Antigravity automatic context compaction so long sessions stay strictly monotonic without undercounting or false rollback alarms.
+- **Step scanning** reads `steps WHERE step_type IN (15, 23) AND status IN (3, 5, 6, 7) AND metadata IS NOT NULL` in read-only mode. Including `status = 5` retains turns archived by Antigravity automatic context compaction so long sessions stay strictly monotonic without undercounting or false rollback alarms.
 - **Account Isolation (SHA-256 Email Binding)**: When a member has a bound family Gmail, the client hashes the active local Antigravity email (Desktop `app_storage.json` / `state.vscdb` and CLI `~/.gemini/jetski-standalone-oauth-token`) locally with SHA-256. While logged into a non-family account, usage deltas accumulate in `~/.config/agy-family/account-ledger.json` (`excluded`) and upload pauses (`mismatch`), resuming cleanly when switching back.
 - **Sync Interval Policy**: Board managers configure one shared interval (`15`–`3600` seconds, default `180s`). Clients automatically adopt the board's interval from each `POST /api/sync` response.
 - **Device Identity Telemetry**: Each machine persists an anonymous ID in `~/.config/agy-family/device-id`. Public board endpoints (`/api/board` and `/api/board/member/:id`) expose only a privacy-safe 4-char suffix (`#xxxx`), platform, IP/geo (masked by default unless manager enables full display), registered device count, and a 24h `新设备` badge when a member switches to a 2nd+ device (full `deviceId` is admin-only).
@@ -79,6 +79,16 @@ HOST=127.0.0.1 npm run serve
   - Failed auth attempts are rate-limited across admin, `/api/auth/me`, `/api/auth/ticket`, `/auth/enter`, and `/api/sync`.
   - Webhooks reject non-HTTPS, embedded credentials, non-443 ports, redirects, and numeric IPv4/IPv6 private/link-local/CGNAT/NAT64/IPv4-mapped/metadata targets, with an 8 KB response cap.
   - Client `requestWebLoginTicket` validates ticket format & same-origin `http(s)://` URLs; Windows hooks/browser launchers avoid `cmd /c start` and bare `node` CWD hijacking; `master.json` never leaks across unrelated boards or exposes plaintext emails; mismatched accounts transmit an opaque non-PII sentinel hash rather than the user's personal email hash; Cloud Code URL overrides are restricted to `https://*.googleapis.com`.
+
+### Native fork recovery
+
+Desktop App, standalone IDE and CLI reconcile shared steps separately before account filtering. The client matches metadata digests across databases and retains repeated occurrences inside one database. Only numeric copy counts enter the correction report.
+
+1. Update the board first. Apply `0020_native_fork_dedup.sql` for D1. Node.js upgrades its SQLite schema automatically.
+2. Keep the device identity, membership, original conversations and local sync state. Update the affected client and run `agy-family sync --full --no-probe` with the family account active. By default this covers 31 days. For a longer history, set `--days N` on the first corrected sync.
+3. Verify step counts and reference costs on the board. If an older board already acknowledged a corrected scan, the upgraded board can request the affected hours again on the next sync. Historical audit events are retained.
+
+The board accepts one correction per device with sufficient copy counts, a complete scan, no decrease in the conversation file count and no recorded client downgrade. Unrelated hours and later syncs retain the ordinary high-water protection.
 
 ## 4. Troubleshooting Decision Tree
 

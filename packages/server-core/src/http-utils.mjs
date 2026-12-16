@@ -501,8 +501,7 @@ export const UPSERT_BUCKET_SQL = `INSERT INTO usage_buckets
    excluded.thinking_tokens > usage_buckets.thinking_tokens OR
    excluded.steps > usage_buckets.steps`;
 
-// One-time controlled overwrite used strictly for t3code/acp buckets during a verified
-// <=0.7.7 -> >=0.7.8 fork-deduplication upgrade with no DB files deleted and no prior downgrade.
+// One-time controlled overwrite for a verified scanner migration.
 export const REBASELINE_BUCKET_SQL = `INSERT INTO usage_buckets
   (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -515,6 +514,17 @@ export const REBASELINE_BUCKET_SQL = `INSERT INTO usage_buckets
    steps = excluded.steps,
    est_usd = excluded.est_usd,
    updated_at = excluded.updated_at`;
+
+// The row guard survives interrupted uploads. Recheck the device and original
+// counters at write time so a stale request cannot replace a concurrent sync.
+export const REBASELINE_NATIVE_BUCKET_SQL = REBASELINE_BUCKET_SQL + `,
+   native_forks_fixed = 1
+ WHERE usage_buckets.native_forks_fixed = 0
+   AND usage_buckets.source IN ('desktop','cli')
+   AND usage_buckets.steps = ? AND usage_buckets.input_tokens = ? AND usage_buckets.output_tokens = ?
+   AND usage_buckets.cache_read_tokens = ? AND usage_buckets.thinking_tokens = ?
+   AND EXISTS (SELECT 1 FROM device_odometers d WHERE d.member_id = excluded.member_id
+     AND d.device_id = excluded.device_id AND d.native_forks_fixed = 0)`;
 
 export const UPSERT_ODOMETER_SQL = `INSERT INTO device_odometers
   (member_id, device_id, max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, last_nonzero_at, session_watermarks_json, updated_at)
@@ -547,6 +557,14 @@ export const REBASELINE_ODOMETER_SQL = `INSERT INTO device_odometers
    last_nonzero_at = COALESCE(excluded.last_nonzero_at, device_odometers.last_nonzero_at),
    session_watermarks_json = COALESCE(excluded.session_watermarks_json, device_odometers.session_watermarks_json),
    updated_at = excluded.updated_at`;
+
+// Complete the native migration only if no newer sync has raised the high-water marks.
+export const REBASELINE_NATIVE_ODOMETER_SQL = REBASELINE_ODOMETER_SQL + `,
+   native_forks_fixed = 1
+ WHERE device_odometers.native_forks_fixed = 0
+   AND device_odometers.max_db_files = ?
+   AND device_odometers.max_all_time_steps = ?
+   AND device_odometers.max_all_time_tokens = ?`;
 
 // Used once when a bound device upgrades from <= 0.7.11 to >= 0.7.12 and skips Orca by default,
 // resetting max_db_files as well so future benign single-chat cleanups do not trip the old Orca-inclusive peak.

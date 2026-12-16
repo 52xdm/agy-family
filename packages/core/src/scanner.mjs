@@ -12,8 +12,8 @@ import { loadSqliteAsync } from './quiet-sqlite-warning.mjs';
 import { isHostedUsageSource } from './usage-sources.mjs';
 import { readSqliteFileWithWal } from './wal.mjs';
 
-// Version 7 adds step fingerprints and fork reconciliation for all hosted sources (`orca`, `t3code`, `acp`).
-export const SCAN_CACHE_VERSION = 7;
+// Version 8 also tracks the original session of each inherited native step.
+export const SCAN_CACHE_VERSION = 8;
 
 // Include main model turns (`step_type = 15`) and context compaction/summarization LLM calls (`step_type = 23`)
 // across completed (3), context-compacted/cleared (5), cancelled (6), and error-with-usage (7) statuses.
@@ -142,17 +142,26 @@ function sessionKey(source, file, rootId = '') {
   return source + (rootId ? ':' + rootId : '') + ':' + file;
 }
 
-// Keep billing sources and session watermarks stable across hosted moves and forks.
-function reconcileHostedSource(hostedSource, allowedSources, files, previous, roots) {
-  const hostedFiles = files.filter((file) => file.source === hostedSource);
-  if (!hostedFiles.length) return;
+// Desktop App and IDE share a billing source, but can have different signed-in accounts.
+function forkScope(source, rootId) {
+  return source === 'desktop' && rootId === 'ide' ? 'ide' : source;
+}
+
+// Keep billing sources and session watermarks stable across moves and forks.
+function reconcileSource(scope, files, previous, rootByDir, nativeCopies) {
+  const targets = files.filter(file => forkScope(file.source, file.rootId) === scope);
+  if (!targets.length) return;
+  const source = targets[0].source;
+  const native = !isHostedUsageSource(source);
+  // Only Orca supports migrating existing native conversations into a hosted store.
+  const allowed = scope === 'orca' ? new Set(['desktop', 'cli', 'orca']) : new Set([source]);
   const origin = new Map();
   const live = new Set();
   const legacy = new Map();
   const activeSessions = new Set(
-    files.filter((file) => allowedSources.has(file.source)).map(({ record }) => record.watermark || record.session),
+    (scope === 'orca' ? files.filter(file => allowed.has(file.source)) : targets)
+      .map(({ record }) => record.watermark || record.session),
   );
-  const rootByDir = new Map(roots.map((root) => [root.dir, root]));
   const previousSessions = new Set();
 
   // v3/v4 (and pre-v7 t3code/acp) have no metadata digest. Match the complete numeric tuple and its
@@ -175,9 +184,21 @@ function reconcileHostedSource(hostedSource, allowedSources, files, previous, ro
   for (const [path, record] of Object.entries(previous)) {
     if (!Array.isArray(record?.entries)) continue;
     const root = rootByDir.get(dirname(path));
+    const physicalSource = record.source || root?.source || record.entries[0]?.source;
+    if (!allowed.has(physicalSource)) continue;
+    if (native) {
+      const rootId = root?.rootId || (record.session?.startsWith('desktop:ide:') ? 'ide' : '');
+      if (forkScope(physicalSource, rootId) !== scope) continue;
+      // Before v8 every native copy claimed all its inherited rows. Rebuild
+      // ownership in stable parent order, independent of cache insertion order.
+      if (record.v !== SCAN_CACHE_VERSION) {
+        if (record.session) previousSessions.add(record.session);
+        continue;
+      }
+    }
     const numeric = !record.fingerprints?.length;
     visit(record, (entry, key, index) => {
-      if (!allowedSources.has(entry.source)) return;
+      if (!allowed.has(entry.source)) return;
       const session = record.stepSessions?.[index] || record.watermark || record.session ||
         sessionKey(root?.source || entry.source, basename(path), root?.rootId);
       previousSessions.add(session);
@@ -186,15 +207,16 @@ function reconcileHostedSource(hostedSource, allowedSources, files, previous, ro
         if (activeSessions.has(session)) return; // The live DB supplies exact fingerprints below.
         const earlier = legacy.get(key);
         legacy.set(key, earlier === undefined || earlier?.session === session ? owner : null);
-      } else if (!origin.has(key) || entry.source !== hostedSource) {
+      } else if (!origin.has(key) || entry.source !== source) {
         origin.set(key, owner);
       }
     }, numeric);
   }
   for (const file of files) {
-    if (file.source === hostedSource || !allowedSources.has(file.source)) continue;
-    visit(file.record, (entry, key) => {
-      origin.set(key, { source: entry.source, session: file.record.session });
+    if (file.source === source || !allowed.has(file.source)) continue;
+    visit(file.record, (entry, key, index) => {
+      const session = file.record.stepSessions?.[index] || file.record.watermark || file.record.session;
+      origin.set(key, { source: entry.source, session });
       live.add(key);
     });
   }
@@ -210,7 +232,7 @@ function reconcileHostedSource(hostedSource, allowedSources, files, previous, ro
   // Process previously tracked or older/smaller parent DBs before newly forked copies so cold
   // rescans attribute shared steps to the parent session deterministically (including on Linux
   // filesystems where birthtimeMs is 0).
-  const orderedHosted = [...hostedFiles].sort((a, b) => {
+  const ordered = targets.sort((a, b) => {
     const aKnown = previousSessions.has(a.record.watermark || a.record.session) ? 0 : 1;
     const bKnown = previousSessions.has(b.record.watermark || b.record.session) ? 0 : 1;
     if (aKnown !== bKnown) return aKnown - bKnown;
@@ -229,13 +251,13 @@ function reconcileHostedSource(hostedSource, allowedSources, files, previous, ro
     return String(a.record.session || '').localeCompare(String(b.record.session || ''));
   });
 
-  for (const file of orderedHosted) {
+  for (const file of ordered) {
     const { record } = file;
     const legacyOwners = [];
     if (legacy.size) visit(record, (_, key, i) => { legacyOwners[i] = legacy.get(key); }, true);
-    // If the parent no longer exists, its surviving DB continues its watermark.
-    // A fork alongside a live parent owns only the new steps added to the fork.
-    if (!record.watermark) {
+    // A renamed database can take over a missing session. An existing native
+    // branch keeps its own new turns even after its parent disappears.
+    if (!record.watermark && (!native || !previousSessions.has(record.session))) {
       const missingParents = new Set();
       visit(record, (_, key, i) => {
         const parent = origin.get(key) || legacyOwners[i];
@@ -255,8 +277,9 @@ function reconcileHostedSource(hostedSource, allowedSources, files, previous, ro
       origin.set(key, owner);
       if (owner.session !== watermark) stepSessions[index] = owner.session;
       const attributed = owner.source === entry.source ? entry : { ...entry, source: owner.source };
-      record.entries[index] = attributed;
+      if (attributed !== entry) record.entries[index] = attributed;
       if (!live.has(key)) counted.push({ entry: attributed, session: owner.session, fingerprint: record.fingerprints[index] });
+      else if (native) nativeCopies.push({ ...attributed, digest: record.fingerprints[index] });
       live.add(key);
     });
     if (Object.keys(stepSessions).length) record.stepSessions = stepSessions;
@@ -265,10 +288,13 @@ function reconcileHostedSource(hostedSource, allowedSources, files, previous, ro
   }
 }
 
-function reconcileHostedSteps(files, previous, roots) {
-  reconcileHostedSource('orca', new Set(['desktop', 'cli', 'orca']), files, previous, roots);
-  reconcileHostedSource('t3code', new Set(['t3code']), files, previous, roots);
-  reconcileHostedSource('acp', new Set(['acp']), files, previous, roots);
+function reconcileForkedSteps(files, previous, roots) {
+  const rootByDir = new Map(roots.map(root => [root.dir, root]));
+  const nativeCopies = [];
+  for (const scope of ['desktop', 'ide', 'cli', 'orca', 't3code', 'acp']) {
+    reconcileSource(scope, files, previous, rootByDir, nativeCopies);
+  }
+  return nativeCopies;
 }
 
 function inferHostedSourceFromRealPath(realDir, includeCrossVolume = true) {
@@ -631,8 +657,8 @@ export async function scanLocalUsage({
     }
   }
 
-  reconcileHostedSteps(filesRead, prevCache, targetRoots);
-  // Replay can revisit precisely the steps counted for billing, including hosted fork deduplication.
+  const nativeCopies = reconcileForkedSteps(filesRead, prevCache, targetRoots);
+  // Replay revisits precisely the steps counted for billing, including fork deduplication.
   // Digests are already in the scanner cache; no additional per-step index is persisted here.
   function visitCountedSteps(visit) {
     const counted = (entry, session, file, fingerprint) => {
@@ -668,6 +694,7 @@ export async function scanLocalUsage({
     entries,
     scannedDbs,
     cachedDbs,
+    nativeCopies,
     visitCountedSteps,
     odometer: {
       dbFiles: totalDbFiles,

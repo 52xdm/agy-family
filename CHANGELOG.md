@@ -2,6 +2,10 @@
 
 All notable changes to **agy-family** are documented in this file.
 
+## [0.7.16] - 2026-12-16
+
+- Improved the Upgrade modal Deploy Hook shortcut ("去配置 Hook →" / "Edit"): deterministically opens the Rules tab, expands Advanced Settings, scrolls to the Deploy Hook URL field, focuses and selects the input (including immediately after unlocking Admin), and adds a direct Edit shortcut when a Deploy Hook is already configured.
+
 ## [0.7.15] - 2026-12-16
 
 - Fixed [#34](https://github.com/xy-tuoren/agy-family/issues/34). Desktop, standalone IDE and CLI now count inherited steps once per surface and keep new turns in each branch. Local metadata fingerprints stay on the device.

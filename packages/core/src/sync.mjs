@@ -17,7 +17,7 @@ import { extractLocalSubscriptionQuota, readMasterConfig } from './quota.mjs';
 import { scanLocalUsage } from './scanner.mjs';
 import { isHostedUsageSource, USAGE_SOURCES } from './usage-sources.mjs';
 
-const DEFAULT_CLIENT_VERSION = '0.7.15';
+const DEFAULT_CLIENT_VERSION = '0.7.16';
 
 export function deriveAnonymousDeviceId(seed) {
   const input = String(seed || '').trim() || randomBytes(16).toString('hex');

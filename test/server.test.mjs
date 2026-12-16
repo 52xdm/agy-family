@@ -5639,6 +5639,8 @@ test('board update notifier & one-click Deploy Hook upgrade: caches release chec
   // 7. Rendered HTML includes upgrade modal, Deploy Hook settings & valid inline JS
   const html = renderDashboardHtml({ boardTitle: 'Upgrade Test' });
   assert.ok(html.includes('id="upgradeOverlay"'));
+  assert.ok(html.includes('function focusAdminTargetField(target)'), 'Upgrade modal jump must deterministically open & select Deploy Hook input after loadAdmin');
+  assert.ok(html.includes("pendingAdminFocus = 'deployHook'"), 'Must preserve Deploy Hook focus target across unlock/loadAdmin');
   assert.ok(html.includes('id="setDeployHookUrl"'));
   assert.ok(html.includes('id="setDeployHookToken"'));
   assert.ok(html.includes('triggerServerUpgradeBtn'));

@@ -1227,19 +1227,20 @@ document.getElementById('upgradeBody')?.addEventListener('click', async (e) => {
   }
   if (e.target.closest('#jumpDeployHookBtn')) {
     closeUpgradeModal();
-    pendingAdminTab = 'rules';
-    document.getElementById('adminBtn')?.click();
-    setTimeout(() => {
-      if (hasAdminAuth()) {
-        const adv = document.getElementById('advancedRulesDetails');
-        if (adv) adv.open = true;
-        const inp = document.getElementById('setDeployHookUrl');
-        if (inp) {
-          inp.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          inp.focus();
-        }
-      }
-    }, 320);
+    const adminOverlayEl = document.getElementById('adminOverlay');
+    const adminContentEl = document.getElementById('adminContent');
+    const adminAlreadyReady =
+      hasAdminAuth() &&
+      Boolean(adminOverlayEl?.classList.contains('open')) &&
+      adminContentEl?.style.display !== 'none';
+    if (adminAlreadyReady) {
+      activateAdminTab('rules');
+      focusAdminTargetField('deployHook');
+    } else {
+      pendingAdminTab = 'rules';
+      pendingAdminFocus = 'deployHook';
+      document.getElementById('adminBtn')?.click();
+    }
   }
 });
 document.getElementById('clearDeployHookTokenBtn')?.addEventListener('click', () => {
@@ -1292,18 +1293,24 @@ document.getElementById('adminBtn').addEventListener('click', () => {
   }
 });
 document.getElementById('closeAdmin').addEventListener('click', () => {
+  pendingAdminTab = '';
+  pendingAdminFocus = '';
   closeMinClientVerMenu(false);
   document.getElementById('adminOverlay').classList.remove('open');
   syncModalScrollLock();
 });
 document.getElementById('adminOverlay').addEventListener('click', (e) => {
   if (e.target === e.currentTarget) {
+    pendingAdminTab = '';
+    pendingAdminFocus = '';
     closeMinClientVerMenu(false);
     document.getElementById('adminOverlay').classList.remove('open');
     syncModalScrollLock();
   }
 });
 document.getElementById('adminLockBtn').addEventListener('click', async () => {
+  pendingAdminTab = '';
+  pendingAdminFocus = '';
   adminKey = '';
   const wasCookieAdmin = isAdminSession;
   isAdminSession = false;

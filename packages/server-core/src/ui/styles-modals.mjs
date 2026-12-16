@@ -2488,11 +2488,19 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
   .mq-window-info.warn, .mq-slot .mq-warn, #quotaRefreshState.warn { color:var(--warn); }
   #quotaRefreshState.done { color:var(--good); }
   #masterCliCmd { min-width:0; overflow-wrap:anywhere; white-space:pre-wrap; }
+  @keyframes agf-field-flash {
+    0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--primary) 42%, transparent); border-color: var(--primary); }
+    45% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--primary) 26%, transparent); border-color: var(--primary); }
+    100% { box-shadow: 0 0 0 0 transparent; }
+  }
+  .field-flash {
+    animation: agf-field-flash 1.15s ease-out;
+  }
   @media (prefers-reduced-motion: reduce) {
     .top-progress-bar, .panel-load-line::after, .skel, .inline-spin,
     .btn.btn-loading::before, .seg-group button.is-tab-loading::after,
     .range-trigger.is-tab-loading::after, .range-picker.open .range-popover,
-    .icon-refresh.spinning svg, .tab-pane.active, .agf-reveal, .svg-chart.chart-pop {
+    .icon-refresh.spinning svg, .tab-pane.active, .agf-reveal, .svg-chart.chart-pop, .field-flash {
       animation: none !important;
     }
     .agf-switch-track, .agf-switch-thumb, .adv-details > summary::after, .rules-note-toggle::after {

@@ -322,6 +322,7 @@ function renderMemberLockTag(lockInfo, opts) {
 }
 let lastBoardMembers = {};
 let pendingAdminTab = '';
+let pendingAdminFocus = '';
 let currentAdminTab = 'members';
 // Cursor DESIGN.md signature AI-timeline pastel palette for in-product visualizations
 const CURSOR_TIMELINE_COLORS = ['#dfa88f', '#9fc9a2', '#9fbbe0', '#c0a8dd', '#c08532', '#a09c92'];
@@ -753,9 +754,12 @@ function renderUpgradeModal() {
           '<div style="font-size:12px;font-weight:600;color:var(--ink)">' + esc(lang === 'zh' ? '已接入一键云端部署 Hook' : 'Cloud Deploy Hook connected') + '</div>' +
           '<div class="mono" style="font-size:11px;color:var(--muted);margin-top:2px">' + esc(hookHost || 'HTTPS Webhook') + '</div>' +
         '</div>' +
-        '<button type="button" class="btn btn-sm btn-primary" id="triggerServerUpgradeBtn"' + (upgradePollState?.phase === 'running' ? ' disabled' : '') + '>' +
-          esc(lang === 'zh' ? (hasUpdate ? '一键更新部署 v' + latest : '立即触发重新部署') : (hasUpdate ? 'Deploy v' + latest : 'Trigger redeploy')) +
-        '</button>' +
+        '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+          '<button type="button" class="btn btn-sm" id="jumpDeployHookBtn">' + esc(lang === 'zh' ? '修改配置' : 'Edit') + '</button>' +
+          '<button type="button" class="btn btn-sm btn-primary" id="triggerServerUpgradeBtn"' + (upgradePollState?.phase === 'running' ? ' disabled' : '') + '>' +
+            esc(lang === 'zh' ? (hasUpdate ? '一键更新部署 v' + latest : '立即触发重新部署') : (hasUpdate ? 'Deploy v' + latest : 'Trigger redeploy')) +
+          '</button>' +
+        '</div>' +
       '</div>' +
       pollHtml +
       '<div class="upg-cmd-row">' +

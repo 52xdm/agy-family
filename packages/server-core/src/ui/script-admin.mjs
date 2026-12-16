@@ -560,9 +560,31 @@ async function loadAdmin() {
       '<div class="log-row"><div><div style="font-weight:500">' + esc(a.summary) + '</div><div style="font-size:11px;color:var(--muted);margin-top:2px" class="mono">' + esc(a.kind) + ' · ' + esc(new Date(a.sent_at).toLocaleString()) + '</div></div></div>'
     ).join('');
   }
+  if (pendingAdminFocus) {
+    const focusTarget = pendingAdminFocus;
+    pendingAdminFocus = '';
+    focusAdminTargetField(focusTarget);
+  }
 }
 
-// Color preset dots for new member
+function focusAdminTargetField(target) {
+  if (target !== 'deployHook') return;
+  const adv = document.getElementById('advancedRulesDetails');
+  if (adv) adv.open = true;
+  const inp = document.getElementById('setDeployHookUrl');
+  if (!inp) return;
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      inp.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      inp.focus({ preventScroll: true });
+      if (typeof inp.select === 'function') inp.select();
+      inp.classList.remove('field-flash');
+      void inp.offsetWidth;
+      inp.classList.add('field-flash');
+      setTimeout(() => inp.classList.remove('field-flash'), 1200);
+    });
+  });
+}
 function syncColorPresetRing(hex) {
   const norm = String(hex || '').toLowerCase();
   document.querySelectorAll('#colorPresets button[data-pick-color]').forEach((b) => {
@@ -599,6 +621,7 @@ document.getElementById('adminTabs').addEventListener('click', (e) => {
 
 document.getElementById('masterQuotaBtn')?.addEventListener('click', () => {
   pendingAdminTab = 'master';
+  pendingAdminFocus = '';
   document.getElementById('adminBtn').click();
   if (hasAdminAuth()) activateAdminTab('master');
 });

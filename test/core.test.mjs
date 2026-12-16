@@ -841,7 +841,7 @@ test('zero-token background quota probe respects SHA-256 account isolation, fres
           home: winHome,
           expectedEmailHash: familyHash,
           force: true,
-          timeoutMs: 12_000,
+          timeoutMs: 25_000,
           platform: 'win32',
           env: process.env,
         });

@@ -1356,12 +1356,15 @@ export async function probeLiveQuotaViaAgyCli({
             stdio: ['ignore', 'ignore', 'ignore'],
           });
         }
+        // On Windows, PowerShell startup + C# Add-Type compilation (under Defender / CI contention)
+        // runs before RunProbe()'s own internal timeout begins, so reserve extra headroom for hardKill.
+        const hardKillMs = platform === 'win32' ? timeoutMs + 10_000 : timeoutMs + 4_000;
         const hardKill = setTimeout(() => {
           try {
             child.kill('SIGKILL');
           } catch {}
           resolveDone();
-        }, timeoutMs + 4_000);
+        }, hardKillMs);
         hardKill.unref?.();
         child.on('error', () => {
           clearTimeout(hardKill);

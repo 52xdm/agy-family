@@ -2,6 +2,11 @@
 
 All notable changes to **agy-family** are documented in this file.
 
+## [0.7.15] - 2026-12-16
+
+- Fixed [#34](https://github.com/xy-tuoren/agy-family/issues/34). Desktop, standalone IDE and CLI now count inherited steps once per surface and keep new turns in each branch. Local metadata fingerprints stay on the device.
+- Added a one-time correction for inflated native hours, reference costs and device totals. Upgrade the board first, including D1 migration `0020_native_fork_dedup.sql`, then upgrade members and sync with the original conversation files in place. Normal high-water checks still apply to unverified reductions and subsequent syncs.
+
 ## [0.7.14] - 2026-12-15
 
 - Fixed `agy-family master status` exiting with `quotaRefreshHint is not defined` when the official `agy` is missing or signed out. The command now explains the next step and still shows the bound account, hook status and cached quota. This fixes a diagnostic failure in 0.7.13 affecting [#33](https://github.com/xy-tuoren/agy-family/issues/33).

@@ -4,8 +4,9 @@
 import { QUOTA_SOURCES, QUOTA_WINDOWS } from '../../core/src/quota-windows.mjs';
 import { sha256Hex } from './crypto.mjs';
 
-export const SERVER_VERSION = '0.7.14';
+export const SERVER_VERSION = '0.7.15';
 export const RECENT_CLIENT_VERSIONS = [
+  '0.7.15',
   '0.7.14',
   '0.7.13',
   '0.7.12',

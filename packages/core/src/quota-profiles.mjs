@@ -32,6 +32,14 @@ function rootFor(home, create = false) {
 
 // Serialize only the short index changes across CLI processes. No browser,
 // network or child process runs while holding the lock.
+export function withQuotaProfileLock(home = homedir(), action, opts = { busyTimeoutMs: 5000, busyRetries: 0 }) {
+  const parent = join(home, '.config', 'agy-family');
+  if (lstatSync(parent, { throwIfNoEntry: false })?.isSymbolicLink()) throw Error('Unsafe quota profile path.');
+  const file = join(parent, 'quota-profiles.lock.db');
+  if (lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw Error('Unsafe quota profile lock.');
+  return withSqliteFileLock(file, action, opts);
+}
+
 function mutateIndex(root, action) {
   const file = root + '.lock.db';
   if (lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw Error('Unsafe quota profile lock.');

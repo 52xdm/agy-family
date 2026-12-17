@@ -51,7 +51,7 @@ export function sleepSyncMs(ms) {
 }
 
 const lockContext = new AsyncLocalStorage();
-const heldLocks = new Map(); // key -> Promise that settles when holder releases
+const heldLocks = new Map(); // key -> { promise, token }
 
 function isMissingSqliteModuleError(err) {
   const code = String(err?.code || '');
@@ -68,11 +68,11 @@ function isSqliteBusyError(err) {
 // Only falls back to unlocked execution when `node:sqlite` is unavailable; retries SQLITE_BUSY briefly and throws instead of failing open.
 export function withSqliteFileLock(lockPath, run, { busyTimeoutMs = 5000, busyRetries = 1, retryDelayMs = 300 } = {}) {
   const key = String(lockPath || '');
-  const activeSet = lockContext.getStore();
-  if (activeSet?.has(key)) return run();
-  if (heldLocks.has(key)) {
-    const prev = heldLocks.get(key);
-    return prev.then(() => withSqliteFileLock(key, run, { busyTimeoutMs, busyRetries, retryDelayMs }));
+  const activeMap = lockContext.getStore();
+  const held = heldLocks.get(key);
+  if (held && activeMap?.get(key) === held.token) return run();
+  if (held) {
+    return held.promise.then(() => withSqliteFileLock(key, run, { busyTimeoutMs, busyRetries, retryDelayMs }));
   }
   let DatabaseSync;
   try {
@@ -106,13 +106,14 @@ export function withSqliteFileLock(lockPath, run, { busyTimeoutMs = 5000, busyRe
       throw err;
     }
   }
+  const token = Symbol(key);
   let resolveHeld;
   const heldPromise = new Promise((r) => { resolveHeld = r; });
-  heldLocks.set(key, heldPromise);
-  const nextSet = new Set(activeSet || []);
-  nextSet.add(key);
+  heldLocks.set(key, { promise: heldPromise, token });
+  const nextMap = new Map(activeMap || []);
+  nextMap.set(key, token);
   const release = (commit) => {
-    if (heldLocks.get(key) === heldPromise) heldLocks.delete(key);
+    if (heldLocks.get(key)?.token === token) heldLocks.delete(key);
     try {
       db.exec(commit ? 'COMMIT' : 'ROLLBACK');
     } catch {
@@ -122,7 +123,7 @@ export function withSqliteFileLock(lockPath, run, { busyTimeoutMs = 5000, busyRe
     resolveHeld();
   };
   try {
-    const result = lockContext.run(nextSet, run);
+    const result = lockContext.run(nextMap, run);
     if (result && typeof result.then === 'function') {
       return result.then(
         (val) => {

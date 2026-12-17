@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -26,6 +26,7 @@ import {
   resolveEffectiveMasterBindings,
   resolveMasterConfigForBoard,
   upsertMasterConfig,
+  withQuotaProfileLock,
   withSqliteFileLock,
 } from '../packages/core/src/index.mjs';
 
@@ -349,4 +350,78 @@ test('multi-master portable: CLI rejects invalid URLs, respects host unlink --gr
   release();
   await Promise.all([p, q]);
   assert.deepEqual(events, ['first', 'done', 'second']);
+});
+
+test('portable: parsed flags, no-host unlink guard, silentBg validation, late-context lock, and symlink check', async (t) => {
+  // 1) no-arg master unlink protects unconfirmed preview v2 no-host entry when a host exists
+  const home = makeTempHome(t, 'agf-port-r10-');
+  upsertHostEntry({ id: 'board-x', url: 'https://board-x.example', adminKey: 'k-x' }, { home });
+  upsertHostEntry({ id: 'board-y', url: 'https://board-y.example', adminKey: 'k-y' }, { home });
+  writeFileSync(masterConfigPath(home), JSON.stringify({ version: 2, bindings: [{ emailHash: HASH_Y, unscopedOrigin: 'no-host' }] }));
+  const noArgSingle = await runCli(home, ['master', 'unlink']);
+  assert.equal(noArgSingle.ok, false);
+  assert.equal(readMasterRegistry({ home }).bindings.length, 1);
+
+  const homeOne = makeTempHome(t, 'agf-port-r10-one-');
+  upsertHostEntry({ id: 'board-x', url: 'https://board-x.example', adminKey: 'k-x' }, { home: homeOne });
+  writeFileSync(masterConfigPath(homeOne), JSON.stringify({ version: 2, bindings: [{ emailHash: HASH_Y, unscopedOrigin: 'no-host' }] }));
+  const noArgOne = await runCli(homeOne, ['master', 'unlink']);
+  assert.equal(noArgOne.ok, false);
+  assert.equal(readMasterRegistry({ home: homeOne }).bindings.length, 1);
+  const explicitLeg = await runCli(homeOne, ['master', 'unlink', '--legacy']);
+  assert.equal(explicitLeg.ok, true);
+  assert.equal(existsSync(masterConfigPath(homeOne)), false);
+
+  // 2) master sync --quiet --no-probe does not swallow flag typos or invalid URLs
+  for (const args of [
+    ['master', 'sync', '--quiet', '--no-probe', '--groupp', 'board-x'],
+    ['master', 'sync', '--quiet', '--after-turn', '--url', 'https://board-x.example/?tab=1'],
+  ]) {
+    const r = await runCli(home, args);
+    assert.equal(r.ok, false, `expected failure for ${JSON.stringify(args)}`);
+  }
+
+  // 3) host link consumes option values once and rejects ambiguous short-flag values, duplicate --name, and stray positionals
+  for (const extra of [
+    ['--title', '-f'],
+    ['--title=-f'],
+    ['--title', '--force'],
+    ['--name', 'board-x', '--force'],
+    ['stray-positional'],
+  ]) {
+    const r = await runCli(home, ['host', 'link', '--name', 'board-y', '--url', 'https://board-z.example', '--admin-key', 'k-z', ...extra]);
+    assert.equal(r.ok, false, `expected failure for host link ${JSON.stringify(extra)}`);
+    const by = readHostsRegistry({ home }).hosts.find((h) => h.id === 'board-y');
+    assert.equal(by?.url, 'https://board-y.example');
+  }
+  const okForce = await runCli(home, ['host', 'link', '--name', 'board-y', '--url', 'https://board-z.example', '--admin-key', 'k-z', '--title=-f', '--force']);
+  assert.equal(okForce.ok, true);
+  const byAfter = readHostsRegistry({ home }).hosts.find((h) => h.id === 'board-y');
+  assert.equal(byAfter?.url, 'https://board-z.example');
+  assert.equal(byAfter?.boardTitle, '-f');
+
+  // 4) late async continuation inherited from a released lock context cannot bypass a live external lock
+  const lockFile = join(home, 'late.db');
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let later;
+  let ran = false;
+  withSqliteFileLock(lockFile, () => {
+    later = gate.then(() => withSqliteFileLock(lockFile, () => { ran = true; }, { busyTimeoutMs: 100, busyRetries: 0 }));
+  });
+  const ext = new DatabaseSync(lockFile);
+  ext.exec('BEGIN IMMEDIATE;');
+  release();
+  await assert.rejects(later, /database is locked/i);
+  ext.close();
+  assert.equal(ran, false);
+
+  // 5) withQuotaProfileLock preserves symlink guard (POSIX)
+  if (process.platform !== 'win32') {
+    const symHome = makeTempHome(t, 'agf-port-r10-sym-');
+    const cfgDir = clientConfigDir(symHome);
+    mkdirSync(cfgDir, { recursive: true });
+    symlinkSync(join(symHome, 'target.db'), join(cfgDir, 'quota-profiles.lock.db'));
+    assert.throws(() => withQuotaProfileLock(symHome, () => {}), /Unsafe quota profile lock/i);
+  }
 });

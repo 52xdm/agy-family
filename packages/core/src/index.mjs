@@ -12,4 +12,4 @@ export * from './sync-interval.mjs';
 export * from './usage-sources.mjs';
 export * from './wal.mjs';
 export * from './official-quota.mjs';
-export { listQuotaProfiles, removeQuotaProfile, removeAllQuotaProfiles } from './quota-profiles.mjs';
+export { listQuotaProfiles, removeQuotaProfile, removeAllQuotaProfiles, withQuotaProfileLock } from './quota-profiles.mjs';

@@ -5,7 +5,7 @@
 
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -154,8 +154,11 @@ export function renameFileAtomic(
   }
 }
 
-export function withQuotaCacheLock(home = homedir(), run) {
-  return withSqliteFileLock(join(home, '.config', 'agy-family', 'quota-cache.lock.db'), run);
+export function withQuotaCacheLock(home = homedir(), run, opts) {
+  const parent = join(home, '.config', 'agy-family');
+  const file = join(parent, 'quota-cache.lock.db');
+  if (lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw Error('Unsafe quota cache lock.');
+  return withSqliteFileLock(file, run, opts);
 }
 
 function readSavedHostCount(home = homedir()) {

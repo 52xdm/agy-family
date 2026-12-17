@@ -1505,3 +1505,135 @@ test('multi-master: review-6386732949 regressions (statusline isolation, primary
   assert.deepEqual(listQuotaProfiles({ home: d7.home }).map((p) => p.emailHash), [HASH_X]);
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(localQuotaCachePath(d7.home), 'utf8')).accounts || {}), [HASH_X]);
 });
+
+test('round-10 regression: unified upfront lock commit across cache contention, master unlink, host unlink, and host link --force', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const readState = (home) => {
+    const raw = existsSync(masterConfigPath(home)) ? JSON.parse(readFileSync(masterConfigPath(home), 'utf8')) : null;
+    const label = (h) => (h === HASH_X ? 'X' : h === HASH_Y ? 'Y' : h);
+    const bindings = (raw?.bindings || []).map((b) => [b.hostId || b.url, label(b.emailHash)]).sort((a, b) => a[0].localeCompare(b[0]));
+    const auth = listQuotaProfiles({ home }).map((p) => label(p.emailHash)).sort();
+    const cache = existsSync(localQuotaCachePath(home))
+      ? Object.keys(JSON.parse(readFileSync(localQuotaCachePath(home), 'utf8')).accounts || {}).map(label).sort()
+      : [];
+    return { bindings, auth, cache };
+  };
+  const setupPair = async (name) => {
+    const d = makeDevice(t, name);
+    const bx = await startBoard(t, 'X', `fixture-x-${name}`);
+    const by = await startBoard(t, 'Y', `fixture-y-${name}`);
+    await d.cli(['host', 'link', '--name', 'board-x', '--url', bx.url, '--admin-key', bx.adminKey]);
+    await d.cli(['host', 'link', '--name', 'board-y', '--url', by.url, '--admin-key', by.adminKey]);
+    for (const [id, email, frac] of [['board-x', EMAIL_X, 0.71], ['board-y', EMAIL_Y, 0.24]]) {
+      await d.cli(['master', 'bind', '--group', id, '--email', email, '--no-hook']);
+      d.setChosenLogin(email);
+      await d.cli(['login']);
+      ingestStatusLineQuotaPayload({ email, quota: { 'gemini-weekly': { remaining_fraction: frac } } }, { home: d.home });
+    }
+    return { d, bx, by };
+  };
+
+  // 1) master bind --force with quota-cache.lock.db held right before POST response
+  {
+    const { d, by } = await setupPair('r10-cache');
+    let release;
+    let hit;
+    const block = new Promise((r) => { release = r; });
+    const seen = new Promise((r) => { hit = r; });
+    let arm = false;
+    const proxy = createServer(async (req, res) => {
+      const op = req.url.split('/').at(-1);
+      if (arm && op === 'master-quota') {
+        hit();
+        await block;
+      }
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const upstream = await fetch(by.url + req.url, {
+        method: req.method,
+        headers: { 'content-type': 'application/json', authorization: req.headers.authorization || '', 'x-admin-key': by.adminKey },
+        body: req.method === 'GET' ? undefined : Buffer.concat(chunks),
+      });
+      res.writeHead(upstream.status, { 'Content-Type': 'application/json' });
+      res.end(await upstream.text());
+    });
+    await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+    t.after(() => { release(); proxy.close(); });
+    const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
+    await d.cli(['host', 'link', '--name', 'board-y', '--url', proxyUrl, '--admin-key', by.adminKey, '--force']);
+    await d.cli(['master', 'bind', '--group', 'board-y', '--email', EMAIL_Y, '--no-hook']);
+    d.setChosenLogin(EMAIL_Y);
+    await d.cli(['login']);
+    ingestStatusLineQuotaPayload({ email: EMAIL_Y, quota: { 'gemini-weekly': { remaining_fraction: 0.24 } } }, { home: d.home });
+
+    const before = readState(d.home);
+    d.setActive(EMAIL_X);
+    arm = true;
+    const moveArgs = ['master', 'bind', '--group', 'board-y', '--email', EMAIL_X, '--force', '--no-hook'];
+    const pending = d.cli(moveArgs, { allowFail: true });
+    await Promise.race([seen, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 5000).unref())]);
+    const cacheLock = new DatabaseSync(join(clientConfigDir(d.home), 'quota-cache.lock.db'));
+    cacheLock.exec('BEGIN IMMEDIATE;');
+    release();
+    const first = await pending;
+    cacheLock.close();
+    assert.equal(first.ok, false);
+    assert.match(first.stderr, /Remote target board accepted.*Local bindings were left unchanged/i);
+    assert.deepEqual(readState(d.home), before);
+    assert.equal((await by.overview()).masterSubscriptionQuota?.gemini?.weeklyPct, 71);
+    const retry = await d.cli(moveArgs, { allowFail: true });
+    assert.equal(retry.ok, true);
+    assert.deepEqual(readState(d.home), { bindings: [['board-y', 'X']], auth: ['X'], cache: ['X'] });
+  }
+
+  // 2) master unlink with quota-profiles.lock.db held
+  {
+    const { d } = await setupPair('r10-munlink');
+    const before = readState(d.home);
+    const lock = new DatabaseSync(join(clientConfigDir(d.home), 'quota-profiles.lock.db'));
+    lock.exec('BEGIN IMMEDIATE;');
+    const first = await d.cli(['master', 'unlink', '--group', 'board-y'], { allowFail: true });
+    lock.close();
+    assert.equal(first.ok, false);
+    assert.deepEqual(readState(d.home), before);
+    const retry = await d.cli(['master', 'unlink', '--group', 'board-y'], { allowFail: true });
+    assert.equal(retry.ok, true);
+    assert.deepEqual(readState(d.home), { bindings: [['board-x', 'X']], auth: ['X'], cache: ['X'] });
+  }
+
+  // 3) host unlink with quota-cache.lock.db held
+  {
+    const { d } = await setupPair('r10-hunlink');
+    const before = readState(d.home);
+    const lock = new DatabaseSync(join(clientConfigDir(d.home), 'quota-cache.lock.db'));
+    lock.exec('BEGIN IMMEDIATE;');
+    const first = await d.cli(['host', 'unlink', '--group', 'board-y'], { allowFail: true });
+    lock.close();
+    assert.equal(first.ok, false);
+    assert.equal(readHostsRegistry({ home: d.home }).hosts.length, 2);
+    assert.deepEqual(readState(d.home), before);
+    const retry = await d.cli(['host', 'unlink', '--group', 'board-y'], { allowFail: true });
+    assert.equal(retry.ok, true);
+    assert.deepEqual(readHostsRegistry({ home: d.home }).hosts.map((h) => h.id), ['board-x']);
+    assert.deepEqual(readState(d.home), { bindings: [['board-x', 'X']], auth: ['X'], cache: ['X'] });
+  }
+
+  // 4) host link --force alias repoint with quota-profiles.lock.db held
+  {
+    const { d, by } = await setupPair('r10-hlink');
+    const bz = await startBoard(t, 'Z', 'fixture-z-r10');
+    const before = readState(d.home);
+    const lock = new DatabaseSync(join(clientConfigDir(d.home), 'quota-profiles.lock.db'));
+    lock.exec('BEGIN IMMEDIATE;');
+    const linkArgs = ['host', 'link', '--name', 'board-y', '--url', bz.url, '--admin-key', bz.adminKey, '--force'];
+    const first = await d.cli(linkArgs, { allowFail: true });
+    lock.close();
+    assert.equal(first.ok, false);
+    assert.equal(readHostsRegistry({ home: d.home }).hosts.find((h) => h.id === 'board-y')?.url, by.url);
+    assert.deepEqual(readState(d.home), before);
+    const retry = await d.cli(linkArgs, { allowFail: true });
+    assert.equal(retry.ok, true);
+    assert.equal(readHostsRegistry({ home: d.home }).hosts.find((h) => h.id === 'board-y')?.url, bz.url);
+    assert.deepEqual(readState(d.home), { bindings: [['board-x', 'X']], auth: ['X'], cache: ['X'] });
+  }
+});

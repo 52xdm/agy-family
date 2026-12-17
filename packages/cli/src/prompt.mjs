@@ -13,7 +13,7 @@ import {
   readEmailFromCliTokenFile,
   readEmailFromIdeStateDb,
 } from '../../core/src/account.mjs';
-import { readMasterConfig } from '../../core/src/quota.mjs';
+import { listMasterConfigs } from '../../core/src/quota.mjs';
 import { listQuotaProfiles } from '../../core/src/quota-profiles.mjs';
 import { readQuotaProfileLogin } from '../../core/src/official-quota.mjs';
 
@@ -90,8 +90,9 @@ export async function discoverLocalAccountCandidates({
   }
 
   try {
-    const master = readMasterConfig({ home });
-    if (master?.emailAddress) add(master.emailAddress, '已绑定主号', false);
+    for (const master of listMasterConfigs({ home })) {
+      if (master?.emailAddress) add(master.emailAddress, '已绑定主号', false);
+    }
   } catch {
     // Ignore missing master config.
   }

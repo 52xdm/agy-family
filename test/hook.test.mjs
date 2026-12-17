@@ -1789,7 +1789,7 @@ test('a manager who only bound quota gets a throttled IDE Stop sync without join
   handleStop(options);
   handleStop(options);
   assert.equal(workers.length, 1);
-  assert.deepEqual(workers[0].args, [options.cliPath, 'master', 'sync', '--quiet', '--after-turn']);
+  assert.deepEqual(workers[0].args, [options.cliPath, 'master', 'sync', '--url', 'https://board.example', '--quiet', '--after-turn']);
   assert.equal(workers[0].opts.detached, true);
   uninstallAntigravityIntegration({ home });
   handleStop(options);

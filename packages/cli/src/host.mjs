@@ -3,7 +3,7 @@
 // from a single global `npm i -g agy-family` installation — zero `git clone` required.
 
 import { spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
   cpSync,
@@ -18,6 +18,12 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { normalizeBaseUrl, sameBoardUrl } from '../../core/src/invite.mjs';
+import {
+  reconcileMasterBeforeHostAdd,
+  reconcileMasterBeforeHostRemove,
+  syncMasterActiveMirror,
+} from '../../core/src/quota.mjs';
+import { withClientConfigLock } from './pending-sync.mjs';
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const WORKERS_DEV_URL_RE = /https:\/\/[a-z0-9][a-z0-9.-]*\.workers\.dev\b/i;
@@ -28,6 +34,21 @@ export function hostConfigPath(home = homedir()) {
 
 export function hostsRegistryPath(home = homedir()) {
   return join(home, '.config', 'agy-family', 'hosts.json');
+}
+
+export function resolveHostStateDir(home = homedir(), host = null) {
+  const base = join(home, '.config', 'agy-family', 'hosts');
+  if (!host || typeof host !== 'object') return base;
+  const rawUrl = normalizeHostUrl(host.url || '');
+  let normUrl = rawUrl;
+  try {
+    if (rawUrl) normUrl = normalizeBaseUrl(rawUrl);
+  } catch {
+    normUrl = rawUrl;
+  }
+  const slug = sanitizeWorkerName(host.id || host.name || host.workerName || 'host', 'host').slice(0, 40);
+  const suffix = createHash('sha256').update(normUrl || slug).digest('hex').slice(0, 8);
+  return join(base, `${slug}_${suffix}`);
 }
 
 function normalizeHostUrl(rawUrl) {
@@ -48,6 +69,22 @@ export function deriveHostEntryId(entry = {}) {
     }
   }
   return 'agy-family';
+}
+
+export function deriveUniqueHostEntryId(entry = {}, existingHosts = []) {
+  const base = deriveHostEntryId(entry);
+  const list = Array.isArray(existingHosts) ? existingHosts : [];
+  const url = normalizeHostUrl(entry.url || '');
+  const collides = (candidate) =>
+    list.some((h) => h && h.id === candidate && !(url && h.url && sameBoardUrl(h.url, url)));
+  if (!collides(base)) return { id: base, collided: false, base };
+  const digest = createHash('sha256').update(url || base).digest('hex').slice(0, 8);
+  let candidate = `${base.slice(0, 40)}-${digest}`;
+  let salt = 1;
+  while (collides(candidate)) {
+    candidate = `${base.slice(0, 36)}-${digest}-${salt++}`;
+  }
+  return { id: candidate, collided: true, base };
 }
 
 function normalizeHostEntry(raw) {
@@ -124,6 +161,7 @@ export function readHostsRegistry({ home = homedir() } = {}) {
   const regPath = hostsRegistryPath(home);
   let active = '';
   let list = [];
+  let hasRegistryFile = false;
   try {
     if (existsSync(regPath)) {
       const parsed = JSON.parse(readFileSync(regPath, 'utf8').replace(/^\uFEFF/, ''));
@@ -131,6 +169,7 @@ export function readHostsRegistry({ home = homedir() } = {}) {
         active = String(parsed.active || '').trim();
         if (Array.isArray(parsed.hosts)) {
           list = parsed.hosts.map(normalizeHostEntry).filter(Boolean);
+          hasRegistryFile = true;
         }
       }
     }
@@ -138,19 +177,22 @@ export function readHostsRegistry({ home = homedir() } = {}) {
     list = [];
   }
 
-  // Seamlessly migrate/include legacy single-car `host.json` if not yet present in `hosts.json`.
-  const legacy = readHostConfig({ home });
-  if (legacy && (legacy.url || legacy.workerName)) {
-    const normLegacy = normalizeHostEntry(legacy);
-    if (normLegacy) {
-      const idx = list.findIndex(
-        (h) => (normLegacy.url && h.url === normLegacy.url) || h.id === normLegacy.id,
-      );
-      if (idx < 0) {
-        list.unshift(normLegacy);
-        if (!active) active = normLegacy.id;
-      } else if (!active) {
-        active = list[idx].id;
+  // Seamlessly migrate legacy single-car `host.json` ONLY when `hosts.json` does not exist yet.
+  // Once `hosts.json` exists, it is authoritative so a stale `host.json` after an interrupted unlink never resurrects a deleted host.
+  if (!hasRegistryFile) {
+    const legacy = readHostConfig({ home });
+    if (legacy && (legacy.url || legacy.workerName)) {
+      const normLegacy = normalizeHostEntry(legacy);
+      if (normLegacy) {
+        const idx = list.findIndex(
+          (h) => (normLegacy.url && h.url === normLegacy.url) || h.id === normLegacy.id,
+        );
+        if (idx < 0) {
+          list.unshift(normLegacy);
+          if (!active) active = normLegacy.id;
+        } else if (!active) {
+          active = list[idx].id;
+        }
       }
     }
   }
@@ -170,45 +212,79 @@ function writeHostsRegistry(registry, { home = homedir() } = {}) {
   });
 }
 
-export function upsertHostEntry(entry, { home = homedir(), setActive = true } = {}) {
+export function upsertHostEntry(entry, { home = homedir(), setActive = true, syncMaster = true } = {}) {
   const norm = normalizeHostEntry(entry);
   if (!norm) throw new Error('Invalid host entry.');
+  return withClientConfigLock(home, () => {
+    const reg = readHostsRegistry({ home });
+    const now = Date.now();
+    const idx = reg.hosts.findIndex(
+      (h) =>
+        (norm.url && h.url && sameBoardUrl(h.url, norm.url)) ||
+        (norm.id && h.id === norm.id) ||
+        (norm.workerName && h.workerName && h.workerName === norm.workerName),
+    );
+    const prevEntry = idx >= 0 ? reg.hosts[idx] : null;
+    const replacedUrl = prevEntry?.url && norm.url && !sameBoardUrl(prevEntry.url, norm.url) ? prevEntry.url : '';
+
+    // Update master.json FIRST so a crash before writing hosts.json fails closed / stays pinned.
+    const masterSync = syncMaster
+      ? reconcileMasterBeforeHostAdd({ home, existingHosts: reg.hosts, newUrl: norm.url, replacedUrl })
+      : { changed: false };
+
+    let merged;
+    if (idx >= 0) {
+      const prev = reg.hosts[idx];
+      merged = normalizeHostEntry({
+        ...prev,
+        ...(sameBoardUrl(prev.url, norm.url) ? {} : { adminKey: '' }),
+        ...norm,
+        id: norm.id || prev.id,
+        deployedAt: norm.deployedAt || prev.deployedAt,
+        linkedAt: norm.linkedAt || prev.linkedAt,
+        updatedAt: now,
+      });
+      reg.hosts[idx] = merged;
+    } else {
+      merged = { ...norm, updatedAt: now };
+      reg.hosts.push(merged);
+    }
+
+    if (setActive || !reg.active) {
+      reg.active = merged.id;
+    }
+    const registryPath = writeHostsRegistry(reg, { home });
+    let activeHostPath = hostConfigPath(home);
+    const activeEntry = reg.hosts.find((h) => h.id === reg.active) || merged;
+    if (reg.active === merged.id) {
+      activeHostPath = writeHostConfig(merged, { home });
+    }
+    if (syncMaster) {
+      syncMasterActiveMirror({ home, url: activeEntry?.url || '', hostCount: reg.hosts.length });
+    }
+    if (replacedUrl && prevEntry) {
+      try {
+        rmSync(resolveHostStateDir(home, prevEntry), { recursive: true, force: true });
+      } catch {}
+    }
+    return { entry: merged, registry: reg, hostConfigPath: activeHostPath, hostsRegistryPath: registryPath, replacedUrl, masterSync };
+  });
+}
+
+export function findMatchingHostEntries(selector = '', { home = homedir() } = {}) {
   const reg = readHostsRegistry({ home });
-  const now = Date.now();
-  const idx = reg.hosts.findIndex(
-    (h) =>
-      (norm.url && h.url && h.url === norm.url) ||
-      (norm.id && h.id === norm.id) ||
-      (norm.workerName && h.workerName && h.workerName === norm.workerName),
-  );
-
-  let merged;
-  if (idx >= 0) {
-    const prev = reg.hosts[idx];
-    merged = normalizeHostEntry({
-      ...prev,
-      ...(sameBoardUrl(prev.url, norm.url) ? {} : { adminKey: '' }),
-      ...norm,
-      id: norm.id || prev.id,
-      deployedAt: norm.deployedAt || prev.deployedAt,
-      linkedAt: norm.linkedAt || prev.linkedAt,
-      updatedAt: now,
-    });
-    reg.hosts[idx] = merged;
-  } else {
-    merged = { ...norm, updatedAt: now };
-    reg.hosts.push(merged);
-  }
-
-  if (setActive || !reg.active) {
-    reg.active = merged.id;
-  }
-  const registryPath = writeHostsRegistry(reg, { home });
-  let activeHostPath = hostConfigPath(home);
-  if (reg.active === merged.id) {
-    activeHostPath = writeHostConfig(merged, { home });
-  }
-  return { entry: merged, registry: reg, hostConfigPath: activeHostPath, hostsRegistryPath: registryPath };
+  const q = String(selector || '').trim();
+  if (!q || reg.hosts.length === 0) return [];
+  const low = q.toLowerCase().replace(/\/+$/, '');
+  return reg.hosts
+    .map((h, idx) => ({ entry: h, index: idx + 1 }))
+    .filter(
+      ({ entry: h }) =>
+        h.id.toLowerCase().includes(low) ||
+        String(h.name || '').toLowerCase().includes(low) ||
+        String(h.boardTitle || '').toLowerCase().includes(low) ||
+        String(h.url || '').toLowerCase().includes(low),
+    );
 }
 
 export function resolveHostEntry(selector = '', { home = homedir() } = {}) {
@@ -265,37 +341,62 @@ export function savedBoardCredentials(url, { host, client, clients, home = homed
   return { adminKey: linked?.adminKey || '', token: joined?.token || '', viewKey: joined?.viewKey || '' };
 }
 
-export function setActiveHost(selector, { home = homedir() } = {}) {
-  const target = resolveHostEntry(selector, { home });
-  if (!target) return null;
-  const reg = readHostsRegistry({ home });
-  reg.active = target.id;
-  writeHostsRegistry(reg, { home });
-  writeHostConfig(target, { home });
-  return { entry: target, registry: reg };
+export function setActiveHost(selector, { home = homedir(), syncMaster = true } = {}) {
+  return withClientConfigLock(home, () => {
+    const target = resolveHostEntry(selector, { home });
+    if (!target) return null;
+    const reg = readHostsRegistry({ home });
+    reg.active = target.id;
+    writeHostsRegistry(reg, { home });
+    writeHostConfig(target, { home });
+    if (syncMaster) {
+      syncMasterActiveMirror({ home, url: target.url || '', hostCount: reg.hosts.length });
+    }
+    return { entry: target, registry: reg };
+  });
 }
 
-export function removeHostEntry(selector = '', { home = homedir() } = {}) {
-  const reg = readHostsRegistry({ home });
-  if (reg.hosts.length === 0) {
-    const hadLegacy = removeHostConfig({ home });
-    return { removed: hadLegacy ? { id: 'default' } : null, nextActive: null, remaining: 0 };
-  }
-  const target = resolveHostEntry(selector, { home });
-  if (!target) return { removed: null, nextActive: resolveHostEntry('', { home }), remaining: reg.hosts.length };
+export function removeHostEntry(selector = '', { home = homedir(), syncMaster = true } = {}) {
+  return withClientConfigLock(home, () => {
+    const reg = readHostsRegistry({ home });
+    if (reg.hosts.length === 0) {
+      const hadLegacy = removeHostConfig({ home });
+      return { removed: hadLegacy ? { id: 'default' } : null, nextActive: null, remaining: 0, masterSync: { changed: false, removed: null, markedAmbiguous: null } };
+    }
+    const target = resolveHostEntry(selector, { home });
+    if (!target) {
+      return { removed: null, nextActive: resolveHostEntry('', { home }), remaining: reg.hosts.length, masterSync: { changed: false, removed: null, markedAmbiguous: null } };
+    }
 
-  reg.hosts = reg.hosts.filter((h) => h.id !== target.id);
-  const nextActive = reg.hosts.length > 0 ? (reg.hosts.find((h) => h.id === reg.active) || reg.hosts[0]) : null;
-  reg.active = nextActive ? nextActive.id : '';
+    const remaining = reg.hosts.filter((h) => h.id !== target.id);
+    const nextActive = remaining.length > 0 ? (remaining.find((h) => h.id === reg.active) || remaining[0]) : null;
+    // Update master.json FIRST (marks legacy v1 ambiguous when 2->1, removes binding for target URL)
+    // before mutating hosts.json/host.json so any mid-write interruption fails closed.
+    const masterSync = syncMaster
+      ? reconcileMasterBeforeHostRemove({
+          home,
+          existingHosts: reg.hosts,
+          removedUrl: target.url || '',
+          nextActiveUrl: nextActive?.url || '',
+        })
+      : { changed: false, removed: null, markedAmbiguous: null };
 
-  if (reg.hosts.length > 0) {
-    writeHostsRegistry(reg, { home });
-    writeHostConfig(nextActive, { home });
-  } else {
-    rmSync(hostsRegistryPath(home), { force: true });
-    removeHostConfig({ home });
-  }
-  return { removed: target, nextActive, remaining: reg.hosts.length };
+    reg.hosts = remaining;
+    reg.active = nextActive ? nextActive.id : '';
+
+    if (reg.hosts.length > 0) {
+      writeHostsRegistry(reg, { home });
+      writeHostConfig(nextActive, { home });
+    } else {
+      // Remove mirror host.json FIRST so a crash before removing hosts.json cannot resurrect it.
+      removeHostConfig({ home });
+      rmSync(hostsRegistryPath(home), { force: true });
+    }
+    try {
+      rmSync(resolveHostStateDir(home, target), { recursive: true, force: true });
+    } catch {}
+    return { removed: target, nextActive, remaining: reg.hosts.length, masterSync };
+  });
 }
 
 export function generateAdminKey() {

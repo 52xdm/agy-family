@@ -138,7 +138,7 @@ Join with an invite bound to your family email. Managers can bind during deploym
 | --- | --- |
 | IDE only | Use the IDE normally. At the end of a turn the client syncs usage and, when needed, reads the official [statusLine](https://antigravity.google/docs/cli/statusline/) without sending a model prompt. |
 | You switch accounts or `agy` is signed out | Optionally run `agy-family login` once and select the bound family account in the official [Google sign-in flow](https://antigravity.google/docs/install/?tab=cli). Members and managers can both use it. |
-| Check balances now | Run `agy-family sync --refresh-quota` or `agy-family master sync` for the manager alone. Use `agy` 1.5.28+ so the client can verify the signed-in account before and after [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/). |
+| Check balances now | Run `agy-family sync --refresh-quota` (all joined groups and bound masters) or `agy-family master sync` (defaults to the active explicitly bound board; pass `--group <name>` or `--all` for others). Use `agy` 1.5.28+ so the client can verify the signed-in account before and after [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/). |
 | Missing quota | Run `agy-family master status` for sign-in status, timestamps, sources and the last refresh result. For a mismatch or `#3501`, check the account and plan in the official app. |
 
 **Keep checking the manager quota after switching accounts** by running `agy-family login` once with the manager account on the bound device. Refreshes prefer the saved sign-in matching the bound email. The IDE and regular CLI can keep using a personal account. Personal usage remains excluded under the usual attribution rules. Sign in separately for this feature even if you signed in through your IDE, `agy` or an earlier preview. Existing credentials are never copied into the new profile.
@@ -206,12 +206,16 @@ Then simply ask your AI to deploy `agy-family` or invite a new member.
 agy-family deploy --self --member "Owner" --email "master@gmail.com" # Non-interactive deploy
 agy-family ls                           # List all hosted & joined family groups
 agy-family host show [--reveal-key]     # Show active hosted group info
-agy-family host use <group-name|index>  # Switch active hosted group
+agy-family host use <group-name|index>  # Switch active hosted group (keeps per-board master bindings intact)
 agy-family open <group-name|index>      # Passwordless browser login
 agy-family open --link                  # Print 5-minute single-use mobile link
-agy-family master bind                  # Re-pick master quota account
+agy-family master bind --group <name>   # Bind master quota account per hosted board (--force to move across boards)
+agy-family master sync [--group <name>|--all] # Sync master quota (defaults to active explicitly bound board)
+agy-family master unlink [--group <name>|legacy|--all] # Remove one board's master binding (keeps shared quota auth)
 agy-family update --server              # Upgrade both local CLI & cloud board
 ```
+
+> **Multiple masters & independent boards**: A single admin can manage separate family boards on one machine. `master.json` stores bindings per normalized board URL without merging data across families. Legacy single-board v1 bindings upgrade automatically; if multiple hosted boards exist, an unscoped legacy binding is frozen as ambiguous and will never auto-retarget even after unlinking down to one board (run `agy-family master bind --group <name>` or `agy-family master unlink legacy`). `host unlink` removes only that board's master binding and throttle directory while preserving `quota-profiles/` still referenced elsewhere.
 
 </details>
 

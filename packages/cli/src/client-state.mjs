@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   bucketFingerprint, bucketKey, decodeInviteInput, fetchMemberIdentity, getOrCreateSharedDeviceId,
-  hasLocalHostedConversationDbs, normalizeSha256Hex, pushSyncPayload, readMasterConfig, removeQuotaProfile, sameBoardUrl, toHourBucketMs,
+  hasLocalHostedConversationDbs, listMasterConfigs, normalizeSha256Hex, pushSyncPayload, removeQuotaProfile, sameBoardUrl, toHourBucketMs,
 } from '../../core/src/index.mjs';
 
 import { captureUnconfirmed, pruneReplayRecords, reconcileReplayTotals } from './replay-totals.mjs';
@@ -370,8 +370,10 @@ function pruneDepartedQuotaAuth(home, departedHashes = [], remainingMemberships 
   if (cleanDeparted.size === 0) return;
   const keep = new Set(remainingMemberships.map((m) => normalizeSha256Hex(m?.expectedEmailHash)).filter(Boolean));
   try {
-    const masterHash = normalizeSha256Hex(readMasterConfig({ home })?.emailHash || '');
-    if (masterHash) keep.add(masterHash);
+    for (const m of listMasterConfigs({ home })) {
+      const masterHash = normalizeSha256Hex(m?.emailHash || '');
+      if (masterHash) keep.add(masterHash);
+    }
   } catch {
     // Ignore unreadable master config.
   }

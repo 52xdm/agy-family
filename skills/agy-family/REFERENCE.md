@@ -26,8 +26,9 @@ Detailed command reference, deployment alternatives, multi-group management, quo
 - `agy-family deploy [--name agy-family] [--title "..."] [--admin-key <key>] [--rotate-key] [--self|--no-self] [--member <name>] [--email <gmail>] [--wizard|--no-wizard] [--no-master] [--open|--no-open]` — Interactive first-time `↑/↓` wizard or one-command idempotent upgrade on Cloudflare Workers + D1 (stages worker bundle internally in `0700` temp dir, runs D1 migrations, sets secrets, syncs live pricing).
 - `agy-family host [show|ls|use <group>|link|unlink [group]] [--reveal-key]` — Manage multiple hosted family boards on one machine (`adminKey` is redacted by default in `show`, `ls --json`, and routine deploy upgrades; `--reveal-key` explicitly prints it — never run `--reveal-key` inside AI chats).
   - Link an existing browser-deployed or Docker board:
-    `agy-family host link --url https://<your-board> --admin-key <adm_key> [--name <alias>]`
-- `agy-family master [bind|sync|set|status|unlink] [--group <group>] [--email <gmail>] [--no-hook] [--no-probe]` — Bind the manager, chain a passive `statusLine` tap, inspect status or sync Gemini and Claude quota. `master sync` requests a fresh reading by default.
+    `agy-family host link --url https://<your-board> --admin-key <adm_key> [--name <alias>] [--force]` (omitting `--name` auto-disambiguates colliding hostname prefixes; reusing `--name` for a different URL requires `--force`).
+  - `agy-family host unlink [group]` removes that board's master binding and per-host runtime throttle directory while preserving `quota-profiles/` still referenced by other bindings or memberships.
+- `agy-family master [bind|sync|set|status|unlink] [--group <group>|--all] [--email <gmail>] [--force] [--no-hook] [--no-probe]` — Bind the manager per hosted board, chain a passive `statusLine` tap, inspect status or sync Gemini and Claude quota. Manual `master sync` defaults to the active explicitly bound board only (pass `--group` or `--all` for others). `master unlink` requires `--group`, `legacy`, or `--all` when multiple bindings exist.
 - `agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--quota-gemini <pct>] [--quota-claude <pct>] [--role member|manager]` — Create a member slot (max 6 active members: 1 manager + up to 5 members) and print a ready-to-paste join command. `--quota-gemini` / `--quota-claude` optionally override the share for one subscription weekly pool (omitted = inherit `--quota`, `0` = no share in that pool).
 - `agy-family serve [--port 8787] [--db path] [--admin-key <key>] [--title "..."]` — Run the zero-dependency Node.js built-in SQLite server locally or on a VPS.
 
@@ -121,7 +122,8 @@ The board accepts one correction per device with sufficient copy counts, a compl
 All local state lives in `~/.config/agy-family/`:
 - `client.json` (**SECRET** — contains member bearer token; never print raw file)
 - `host.json` / `hosts.json` (**SECRET** — contains `adminKey`; never print raw file)
-- `master.json` — bound master email hash & display label
+- `master.json` — per-board master email hash bindings (v2 `bindings[]` with active-host top-level mirror; never stores OAuth tokens)
+- `hosts/<id_hash>/` — per-host non-secret auto-sync and `statusLine` throttle state (`sync-schedule.json`, `last-master-push.json`); cleaned by `host unlink` and `uninstall`
 - `quota-profiles/` — private OAuth sessions managed by the official agy. Never print, copy or upload this directory. Use `agy-family login --status` for diagnostics.
 - `device-id` — anonymous per-machine ID
 - `last-payload.json` — last uploaded privacy-safe JSON payload (safe to inspect via `agy-family audit`)

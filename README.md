@@ -138,7 +138,7 @@ agy-family join "agyfam://join?d=..."
 | --- | --- |
 | 只用 IDE | 正常对话。对话结束触发同步，客户端按需读取官方 [statusLine](https://antigravity.google/docs/cli/statusline/)，不会发送模型提示词。 |
 | 经常切换账号，或本机 `agy` 尚未登录 | 可选运行一次 `agy-family login`，按官方 [Google 登录流程](https://antigravity.google/docs/install/?tab=cli) 选择已绑定的家庭账号。管理员和成员都可以用。 |
-| 想立刻核对余额 | 运行 `agy-family sync --refresh-quota`。仅刷新主号用 `agy-family master sync`。建议使用 `agy` 1.5.28+，以便在 [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/) 前后核对登录账号。 |
+| 想立刻核对余额 | 运行 `agy-family sync --refresh-quota`（同步全部已加入组与已绑定主号）。仅刷新主号用 `agy-family master sync`（默认仅当前活跃且已明确绑定的看板；多看板需加 `--group <组名>` 或 `--all`）。建议使用 `agy` 1.5.28+，以便在 [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/) 前后核对登录账号。 |
 | 找不到额度 | 运行 `agy-family master status` 检查登录状态、各窗口采集时间、来源和上次刷新结果。账号不一致或出现 `#3501` 时，先在官方客户端核对账号和套餐。 |
 
 **切到个人号后继续查主号额度**。在绑定主号的电脑上运行 `agy-family login`，用主号授权一次。此后刷新优先使用与绑定邮箱匹配的独立授权。IDE 和日常 CLI 可以继续使用个人号，个人号用量仍按原规则排除。只在 IDE、`agy` 或旧预览版登录过的用户，如需这项能力，也要单独授权一次。此前的登录信息不会自动复制。
@@ -206,12 +206,16 @@ npx skills add xy-tuoren/agy-family
 agy-family deploy --self --member "组长" --email "master@gmail.com" # 非交互部署
 agy-family ls                           # 查看全部托管/加入的家庭组
 agy-family host show [--reveal-key]     # 查看当前托管看板信息
-agy-family host use <组名或序号>         # 切换当前托管的家庭组
+agy-family host use <组名或序号>         # 切换当前默认托管的家庭组（不改变各板主号绑定）
 agy-family open <组名或序号>             # 免密打开指定看板
 agy-family open --link                  # 生成 5 分钟单次手机临时链接
-agy-family master bind                  # 重新选择主号额度来源
+agy-family master bind --group <组名>   # 按托管看板绑定主号额度来源（同邮箱跨板需 --force）
+agy-family master sync [--group <组名>|--all] # 手动同步主号（默认仅当前活跃已绑定板）
+agy-family master unlink [--group <组名>|legacy|--all] # 移除指定板主号绑定（保留他处引用的授权）
 agy-family update --server              # 管理员同时升级本地 CLI 与云端看板
 ```
+
+> **双主号与双独立看板**：同一管理员可在同一台设备上管理两套独立家庭看板，`master.json` 按看板 URL 分别保存主号绑定，不合并任何两个家庭的数据。旧版未定锚绑定在单看板下自动兼容；若升级时存在多个看板，旧绑定会冻结为待确认状态（即使后续 `host unlink` 删剩 1 组也不会自动改投），需运行 `agy-family master bind --group <组名>` 或 `agy-family master unlink legacy`。`host unlink` 会同步移除该板的主号关联与节流状态，但保留仍被其他绑定或成员席位使用的 `quota-profiles/` 授权。
 
 </details>
 

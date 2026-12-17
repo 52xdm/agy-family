@@ -23,7 +23,7 @@ import {
   readRecentCliSession,
   writeActiveAccountCache,
 } from './account.mjs';
-import { normalizeBaseUrl } from './invite.mjs';
+import { normalizeBaseUrl, sameBoardUrl } from './invite.mjs';
 import { normalizeQuotaSource, QUOTA_WINDOWS } from './quota-windows.mjs';
 import { isCurrentQuotaProfile, quotaProfileEnv } from './quota-profiles.mjs';
 import { readAntigravitySystemCredentialSecret, resolvePowerShellBinary } from './system-credential.mjs';
@@ -156,9 +156,416 @@ function writeJsonAtomic(filePath, data, mode = 0o600) {
   }
 }
 
-export function readMasterConfig({ home = homedir() } = {}) {
+function safeNormalizeBoardUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  try {
+    return normalizeBaseUrl(rawUrl);
+  } catch {
+    return '';
+  }
+}
+
+function normalizeMasterBinding(raw, { defaultUnscopedOrigin = undefined } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const emailHash = normalizeSha256Hex(raw.emailHash || '');
+  const emailAddress = raw.emailAddress ? String(raw.emailAddress).trim().toLowerCase() : '';
+  const maskedEmail = String(raw.maskedEmail || (emailAddress ? maskEmailHint(emailAddress) : '') || '').trim();
+  const agyBarKey = raw.agyBarKey ? String(raw.agyBarKey).trim().toLowerCase() : '';
+  const planTier = raw.planTier ? String(raw.planTier).trim() : '';
+  const url = safeNormalizeBoardUrl(raw.url || '');
+  const hostId = String(raw.hostId || '').trim();
+  if (!emailHash && !url && !emailAddress && !agyBarKey && raw.maskedEmail === undefined && raw.emailHash === undefined) {
+    return null;
+  }
+  const boundAtNum = Number(raw.boundAt);
+  const ambiguous = !url && Boolean(raw.ambiguous);
+  const rawOrigin = raw.unscopedOrigin || defaultUnscopedOrigin;
+  const unscopedOrigin = !url && !ambiguous && (rawOrigin === 'no-host' || rawOrigin === 'legacy') ? rawOrigin : undefined;
+  return {
+    ...(url ? { url } : {}),
+    ...(hostId ? { hostId } : {}),
+    emailHash,
+    ...(emailAddress ? { emailAddress } : {}),
+    maskedEmail,
+    ...(agyBarKey ? { agyBarKey } : {}),
+    ...(planTier ? { planTier } : {}),
+    ...(ambiguous ? { ambiguous: true } : {}),
+    ...(unscopedOrigin ? { unscopedOrigin } : {}),
+    ...(Number.isFinite(boundAtNum) && boundAtNum > 0 ? { boundAt: Math.floor(boundAtNum) } : {}),
+  };
+}
+
+export function readMasterRegistry({ home = homedir() } = {}) {
   const raw = readJsonSafe(masterConfigPath(home));
-  return raw && typeof raw === 'object' ? raw : null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { version: 2, activeKey: '', installedStop: false, bindings: [], isLegacyV1: false, exists: false };
+  }
+  if (Array.isArray(raw.bindings)) {
+    const bindings = [];
+    const seenUrls = new Set();
+    const seenUnscopedHashes = new Set();
+    for (const item of raw.bindings) {
+      const norm = normalizeMasterBinding(item);
+      if (!norm) continue;
+      if (norm.url) {
+        if (seenUrls.has(norm.url)) continue;
+        seenUrls.add(norm.url);
+      } else {
+        const key = `${norm.ambiguous ? 'a' : 'u'}:${norm.emailHash}`;
+        if (seenUnscopedHashes.has(key)) continue;
+        seenUnscopedHashes.add(key);
+      }
+      bindings.push(norm);
+    }
+    return {
+      version: 2,
+      activeKey: safeNormalizeBoardUrl(raw.activeKey || ''),
+      installedStop: Boolean(raw.installedStop),
+      bindings,
+      isLegacyV1: false,
+      exists: true,
+    };
+  }
+  const single = normalizeMasterBinding(raw, { defaultUnscopedOrigin: raw.url ? undefined : 'legacy' });
+  return {
+    version: 2,
+    activeKey: single?.url || '',
+    installedStop: Boolean(raw.installedStop),
+    bindings: single ? [single] : [],
+    isLegacyV1: true,
+    exists: true,
+  };
+}
+
+export function writeMasterRegistry(registry, { home = homedir() } = {}) {
+  const fp = masterConfigPath(home);
+  const list = Array.isArray(registry?.bindings)
+    ? registry.bindings.map((b) => normalizeMasterBinding(b)).filter(Boolean)
+    : [];
+  if (list.length === 0) {
+    if (existsSync(fp)) rmSync(fp, { force: true });
+    return null;
+  }
+  const activeKey = safeNormalizeBoardUrl(registry?.activeKey || '');
+  let mirror = null;
+  if (activeKey) {
+    mirror = list.find((b) => b.url && sameBoardUrl(b.url, activeKey) && !b.ambiguous) || null;
+  } else if (list.length === 1 && !list[0].ambiguous) {
+    mirror = list[0];
+  }
+  const out = {
+    ...(mirror ? { ...mirror } : {}),
+    version: 2,
+    ...(activeKey ? { activeKey } : {}),
+    ...(registry?.installedStop ? { installedStop: true } : {}),
+    bindings: list,
+  };
+  writeJsonAtomic(fp, out, 0o600);
+  return out;
+}
+
+export function listMasterConfigs({ home = homedir() } = {}) {
+  return readMasterRegistry({ home }).bindings;
+}
+
+export function readMasterConfig({ home = homedir(), url = '' } = {}) {
+  const reg = readMasterRegistry({ home });
+  if (reg.bindings.length === 0) return null;
+  if (url) {
+    const norm = safeNormalizeBoardUrl(url);
+    if (!norm) return null;
+    return reg.bindings.find((b) => b.url && sameBoardUrl(b.url, norm)) || null;
+  }
+  if (reg.activeKey) {
+    return reg.bindings.find((b) => b.url && sameBoardUrl(b.url, reg.activeKey) && !b.ambiguous) || null;
+  }
+  if (reg.bindings.length === 1 && !reg.bindings[0].ambiguous) {
+    return reg.bindings[0];
+  }
+  return null;
+}
+
+export function resolveMasterConfigForBoard({ home = homedir(), url = '', hostCount = 0 } = {}) {
+  const reg = readMasterRegistry({ home });
+  if (reg.bindings.length === 0) return { binding: null, status: 'unbound' };
+  const norm = url ? safeNormalizeBoardUrl(url) : '';
+  if (norm) {
+    const exact = reg.bindings.find((b) => b.url && sameBoardUrl(b.url, norm));
+    if (exact) return { binding: exact, status: 'pinned' };
+  }
+  const unscoped = reg.bindings.filter((b) => !b.url);
+  const amb = unscoped.find((b) => b.ambiguous);
+  if (amb) return { binding: null, status: 'ambiguous-legacy', ambiguousBinding: amb };
+  const pending = unscoped.find((b) => !b.ambiguous);
+  if (pending) {
+    const otherPinned = reg.bindings.some((b) => b.url && (!norm || !sameBoardUrl(b.url, norm)));
+    if (hostCount <= 1 && !otherPinned) {
+      return { binding: pending, status: 'implicit-single', needsPin: Boolean(norm) };
+    }
+    return { binding: null, status: 'ambiguous-legacy', ambiguousBinding: pending };
+  }
+  return { binding: null, status: 'unbound' };
+}
+
+export function freezeLegacyMasterIfAmbiguous({ home = homedir(), hostCount = 0 } = {}) {
+  if (hostCount < 2) return false;
+  const reg = readMasterRegistry({ home });
+  if (!reg.exists || reg.bindings.length === 0) return false;
+  let changed = false;
+  const nextBindings = reg.bindings.map((b) => {
+    if (!b.url && !b.ambiguous) {
+      changed = true;
+      const frozen = { ...b, ambiguous: true };
+      delete frozen.unscopedOrigin;
+      return frozen;
+    }
+    return b;
+  });
+  if (!changed) return false;
+  writeMasterRegistry({ ...reg, bindings: nextBindings }, { home });
+  return true;
+}
+
+export function syncMasterActiveMirror({ home = homedir(), url = '', hostCount = 0 } = {}) {
+  const reg = readMasterRegistry({ home });
+  if (!reg.exists || reg.bindings.length === 0) return false;
+  const nextActiveKey = safeNormalizeBoardUrl(url || '');
+  let changed = false;
+  const nextBindings = reg.bindings.map((b) => {
+    if (hostCount >= 2 && !b.url && !b.ambiguous) {
+      changed = true;
+      const frozen = { ...b, ambiguous: true };
+      delete frozen.unscopedOrigin;
+      return frozen;
+    }
+    return b;
+  });
+  if (!changed && (reg.isLegacyV1 || reg.activeKey === nextActiveKey)) return false;
+  writeMasterRegistry({ ...reg, activeKey: nextActiveKey, bindings: nextBindings }, { home });
+  return true;
+}
+
+export function reconcileMasterBeforeHostAdd({
+  home = homedir(),
+  existingHosts = [],
+  newUrl = '',
+  replacedUrl = '',
+} = {}) {
+  const reg = readMasterRegistry({ home });
+  if (!reg.exists || reg.bindings.length === 0) return { changed: false };
+  const normNew = safeNormalizeBoardUrl(newUrl || '');
+  const normReplaced = safeNormalizeBoardUrl(replacedUrl || '');
+  const prevCount = Array.isArray(existingHosts) ? existingHosts.length : 0;
+
+  let removed = null;
+  let pinned = null;
+  let pinnedHost = null;
+  let markedAmbiguous = null;
+  let changed = false;
+
+  const isExistingSameUrl = Boolean(normNew && existingHosts.some((h) => sameBoardUrl(h?.url, normNew)));
+  const isReplacingUrl = Boolean(normReplaced && normNew && !sameBoardUrl(normReplaced, normNew));
+  const nextBindings = [];
+
+  for (const b of reg.bindings) {
+    if (isReplacingUrl && b.url && sameBoardUrl(b.url, normReplaced)) {
+      removed = b;
+      changed = true;
+      continue;
+    }
+    if (!b.url && !b.ambiguous) {
+      if (isReplacingUrl) {
+        if (prevCount <= 1) {
+          removed = b;
+          changed = true;
+          continue;
+        }
+        const frozen = { ...b, ambiguous: true };
+        delete frozen.unscopedOrigin;
+        nextBindings.push(frozen);
+        markedAmbiguous = frozen;
+        changed = true;
+        continue;
+      }
+      if (!isExistingSameUrl && prevCount === 1) {
+        const sole = existingHosts[0];
+        const soleUrl = safeNormalizeBoardUrl(sole?.url || '');
+        if ((reg.isLegacyV1 || b.unscopedOrigin === 'legacy') && soleUrl) {
+          const updated = { ...b, url: soleUrl, ...(sole?.id ? { hostId: sole.id } : {}) };
+          delete updated.unscopedOrigin;
+          nextBindings.push(updated);
+          pinned = updated;
+          pinnedHost = sole;
+          changed = true;
+          continue;
+        }
+        const frozen = { ...b, ambiguous: true };
+        delete frozen.unscopedOrigin;
+        nextBindings.push(frozen);
+        markedAmbiguous = frozen;
+        changed = true;
+        continue;
+      }
+      if (prevCount >= 2) {
+        const frozen = { ...b, ambiguous: true };
+        delete frozen.unscopedOrigin;
+        nextBindings.push(frozen);
+        markedAmbiguous = frozen;
+        changed = true;
+        continue;
+      }
+    }
+    nextBindings.push(b);
+  }
+
+  if (changed) {
+    const nextActiveKey = normNew || reg.activeKey;
+    writeMasterRegistry({ ...reg, activeKey: nextActiveKey, bindings: nextBindings }, { home });
+  }
+  return { changed, removed, pinned, pinnedHost, markedAmbiguous, remainingBindings: nextBindings, hadInstalledStop: reg.installedStop };
+}
+
+export function reconcileMasterBeforeHostRemove({
+  home = homedir(),
+  existingHosts = [],
+  removedUrl = '',
+  nextActiveUrl = '',
+} = {}) {
+  const reg = readMasterRegistry({ home });
+  if (!reg.exists || reg.bindings.length === 0) {
+    return { changed: false, removed: null, markedAmbiguous: null, remainingBindings: [], hadInstalledStop: false };
+  }
+  const normRemoved = safeNormalizeBoardUrl(removedUrl || '');
+  const prevCount = Array.isArray(existingHosts) ? existingHosts.length : 0;
+  let removed = null;
+  let markedAmbiguous = null;
+  let changed = false;
+  const nextBindings = [];
+
+  for (const b of reg.bindings) {
+    if (b.url && normRemoved && sameBoardUrl(b.url, normRemoved)) {
+      removed = b;
+      changed = true;
+      continue;
+    }
+    if (!b.url && !b.ambiguous) {
+      if (prevCount >= 2) {
+        const frozen = { ...b, ambiguous: true };
+        delete frozen.unscopedOrigin;
+        nextBindings.push(frozen);
+        markedAmbiguous = frozen;
+        changed = true;
+        continue;
+      }
+      removed = b;
+      changed = true;
+      continue;
+    }
+    nextBindings.push(b);
+  }
+
+  const nextActiveKey = safeNormalizeBoardUrl(nextActiveUrl || '');
+  if (changed || (!reg.isLegacyV1 && reg.activeKey !== nextActiveKey)) {
+    writeMasterRegistry({ ...reg, activeKey: nextActiveKey, bindings: nextBindings }, { home });
+    changed = true;
+  }
+  return { changed, removed, markedAmbiguous, remainingBindings: nextBindings, hadInstalledStop: reg.installedStop };
+}
+
+export function upsertMasterConfig(
+  entry,
+  { home = homedir(), force = false, setActive = true, installedStop = undefined, hostCount = 0 } = {},
+) {
+  const reg = readMasterRegistry({ home });
+  const norm = normalizeMasterBinding(entry, { defaultUnscopedOrigin: entry?.url ? undefined : 'no-host' });
+  if (!norm?.emailHash) throw new Error('Specify a valid master email or sign in with "agy-family login".');
+
+  let movedFrom = null;
+  const baseBindings = reg.bindings.map((b) => {
+    if (hostCount >= 2 && !b.url && !b.ambiguous && normalizeSha256Hex(b.emailHash) !== norm.emailHash) {
+      const frozen = { ...b, ambiguous: true };
+      delete frozen.unscopedOrigin;
+      return frozen;
+    }
+    return b;
+  });
+
+  let nextBindings;
+  if (norm.url) {
+    const conflict = baseBindings.find(
+      (b) => b.url && !sameBoardUrl(b.url, norm.url) && normalizeSha256Hex(b.emailHash) === norm.emailHash,
+    );
+    if (conflict && !force) {
+      const err = new Error(
+        `Master account ${norm.maskedEmail || `#${norm.emailHash.slice(0, 6)}`} is already bound to "${conflict.hostId || conflict.url}" (${conflict.url}). Pass --force to move it.`,
+      );
+      err.code = 'MASTER_BINDING_CONFLICT';
+      err.conflict = conflict;
+      throw err;
+    }
+    movedFrom = conflict || null;
+    nextBindings = baseBindings.filter((b) => {
+      if (b.url && sameBoardUrl(b.url, norm.url)) return false;
+      if (conflict && b.url && sameBoardUrl(b.url, conflict.url)) return false;
+      if (!b.url && normalizeSha256Hex(b.emailHash) === norm.emailHash) return false;
+      if (!b.url && !b.ambiguous && hostCount <= 1) return false;
+      return true;
+    });
+    nextBindings.push(norm);
+  } else {
+    nextBindings = baseBindings.filter((b) => {
+      if (!b.url && !b.ambiguous) return false;
+      if (!b.url && normalizeSha256Hex(b.emailHash) === norm.emailHash) return false;
+      return true;
+    });
+    nextBindings.push(norm);
+  }
+
+  const nextActiveKey = setActive ? (norm.url || '') : reg.activeKey;
+  const nextInstalledStop = installedStop !== undefined ? Boolean(installedStop) : reg.installedStop;
+  const saved = writeMasterRegistry(
+    { ...reg, activeKey: nextActiveKey, installedStop: nextInstalledStop, bindings: nextBindings },
+    { home },
+  );
+  return { saved, binding: norm, movedFrom, filePath: masterConfigPath(home) };
+}
+
+export function formatMasterBindingLabel(binding, allBindings = []) {
+  if (!binding) return '';
+  const hash = normalizeSha256Hex(binding.emailHash || '');
+  const base = binding.maskedEmail || (binding.emailAddress ? maskEmailHint(binding.emailAddress) : '') || (hash ? `#${hash.slice(0, 6)}` : 'hash only');
+  if (hash && binding.maskedEmail && Array.isArray(allBindings)) {
+    const dup = allBindings.some(
+      (b) => b && b.maskedEmail === binding.maskedEmail && normalizeSha256Hex(b.emailHash || '') !== hash,
+    );
+    if (dup) return `${base} (#${hash.slice(0, 6)})`;
+  }
+  return base;
+}
+
+export function pruneQuotaCacheAccounts({ home = homedir(), emailHashes = [] } = {}) {
+  const drop = new Set(emailHashes.map((h) => normalizeSha256Hex(h)).filter(Boolean));
+  if (drop.size === 0) return false;
+  const qFp = localQuotaCachePath(home);
+  const raw = readJsonSafe(qFp);
+  if (!raw || typeof raw !== 'object' || !raw.accounts || typeof raw.accounts !== 'object') return false;
+  let changed = false;
+  const nextAccounts = { ...raw.accounts };
+  for (const h of drop) {
+    if (Object.prototype.hasOwnProperty.call(nextAccounts, h)) {
+      delete nextAccounts[h];
+      changed = true;
+    }
+  }
+  if (!changed) return false;
+  const remainingKeys = Object.keys(nextAccounts);
+  if (remainingKeys.length === 0) {
+    rmSync(qFp, { force: true });
+    return true;
+  }
+  const nextLast = drop.has(normalizeSha256Hex(raw.lastAccountKey || '')) ? remainingKeys[0] : raw.lastAccountKey;
+  writeLocalQuotaCache({ ...raw, lastAccountKey: nextLast, accounts: nextAccounts }, { home });
+  return true;
 }
 
 export function writeMasterConfig(data, { home = homedir() } = {}) {
@@ -167,13 +574,26 @@ export function writeMasterConfig(data, { home = homedir() } = {}) {
   return fp;
 }
 
-export function removeMasterConfig({ home = homedir() } = {}) {
+export function removeMasterConfig({ home = homedir(), url = '', legacy = false, all = false, keepQuotaCache = false } = {}) {
   const fp = masterConfigPath(home);
-  const hadCfg = existsSync(fp);
-  if (hadCfg) rmSync(fp, { force: true });
-  const qFp = localQuotaCachePath(home);
-  if (existsSync(qFp)) rmSync(qFp, { force: true });
-  return hadCfg;
+  if (all || (!url && !legacy)) {
+    const hadCfg = existsSync(fp);
+    if (hadCfg) rmSync(fp, { force: true });
+    if (!keepQuotaCache) {
+      const qFp = localQuotaCachePath(home);
+      if (existsSync(qFp)) rmSync(qFp, { force: true });
+    }
+    return hadCfg;
+  }
+  const reg = readMasterRegistry({ home });
+  if (!reg.exists || reg.bindings.length === 0) return false;
+  const norm = safeNormalizeBoardUrl(url || '');
+  const kept = reg.bindings.filter((b) => (legacy ? Boolean(b.url) : !(b.url && norm && sameBoardUrl(b.url, norm))));
+  if (kept.length === reg.bindings.length) return false;
+  const nextActiveKey =
+    kept.length === 0 ? '' : norm && reg.activeKey && sameBoardUrl(reg.activeKey, norm) ? '' : reg.activeKey;
+  writeMasterRegistry({ ...reg, activeKey: nextActiveKey, bindings: kept }, { home });
+  return true;
 }
 
 export function readLocalQuotaCache({ home = homedir() } = {}) {
@@ -424,9 +844,9 @@ export function ingestStatusLineQuotaPayload(payload, { home = homedir(), now = 
     { home },
   );
 
-  const mCfg = readMasterConfig({ home });
-  const mHash = normalizeSha256Hex(mCfg?.emailHash || '');
-  const matchedMaster = Boolean(mHash && emailHash === mHash);
+  const allMasters = listMasterConfigs({ home }).filter((b) => !b.ambiguous);
+  const mCfg = allMasters.find((b) => normalizeSha256Hex(b.emailHash || '') === emailHash) || null;
+  const matchedMaster = Boolean(mCfg);
 
   const quotaOut = {
     emailHash: nextSlot.emailHash || '',
@@ -447,7 +867,20 @@ export function extractLocalSubscriptionQuota({
   expectedEmailHash = '',
   now = Date.now(),
 } = {}) {
-  const mCfg = masterConfig !== undefined ? masterConfig : readMasterConfig({ home });
+  const cleanExpectedPre = normalizeSha256Hex(expectedEmailHash);
+  let mCfg;
+  if (masterConfig !== undefined) {
+    mCfg = masterConfig;
+  } else {
+    const allMasters = listMasterConfigs({ home }).filter((b) => !b.ambiguous);
+    if (cleanExpectedPre) {
+      mCfg = allMasters.find((b) => normalizeSha256Hex(b.emailHash || '') === cleanExpectedPre) || null;
+    } else if (allMasters.length === 1) {
+      mCfg = allMasters[0];
+    } else {
+      mCfg = null;
+    }
+  }
   const rawCache = readLocalQuotaCache({ home });
   const cache = rawCache && typeof rawCache === 'object' ? rawCache : null;
 

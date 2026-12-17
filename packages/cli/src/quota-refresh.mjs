@@ -6,7 +6,7 @@ import {
 } from '../../core/src/official-quota.mjs';
 import { hashEmailSha256, maskEmailHint, normalizeSha256Hex } from '../../core/src/account.mjs';
 import { listQuotaProfiles, removeAllQuotaProfiles, removeQuotaProfile } from '../../core/src/quota-profiles.mjs';
-import { readMasterConfig } from '../../core/src/quota.mjs';
+import { listMasterConfigs } from '../../core/src/quota.mjs';
 import { readClientMemberships } from './client-state.mjs';
 
 export function quotaRefreshHint(reason) {
@@ -87,9 +87,10 @@ export async function runQuotaAuthCommand(action, options, home = homedir()) {
     return;
   }
   if (options.length) throw new Error(usage);
-  const master = readMasterConfig({ home });
   const allowedEmailHashes = [
-    master?.emailHash,
+    ...listMasterConfigs({ home })
+      .filter((m) => !m.ambiguous)
+      .map((m) => m.emailHash),
     ...readClientMemberships(home).memberships.map((m) => m.expectedEmailHash),
   ];
   console.log('The official agy will save a separate Google sign-in in a private local folder for quota checks.');

@@ -90,8 +90,13 @@ export async function discoverLocalAccountCandidates({
   }
 
   try {
-    for (const master of listMasterConfigs({ home })) {
-      if (master?.emailAddress) add(master.emailAddress, '已绑定主号', false);
+    const masters = listMasterConfigs({ home });
+    const multiMaster = masters.length > 1;
+    for (const master of masters) {
+      if (master?.emailAddress) {
+        const tag = multiMaster && (master.hostId || master.url) ? `已绑定主号 (${master.hostId || master.url})` : '已绑定主号';
+        add(master.emailAddress, tag, false);
+      }
     }
   } catch {
     // Ignore missing master config.

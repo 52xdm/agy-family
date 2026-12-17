@@ -1981,6 +1981,7 @@ export function handleStop({ home = homedir(), executable = process.execPath, cl
     // (drain-pending syncs the matching hosted board's master quota in one shared request pass).
     const reg = readHostsRegistry({ home });
     const hasJoined = joined.length > 0;
+    const dueUrls = [];
     for (const host of reg.hosts) {
       if (!host?.url || !host.adminKey) continue;
       if (joined.some((m) => sameBoardUrl(m.url, host.url))) continue;
@@ -1994,11 +1995,20 @@ export function handleStop({ home = homedir(), executable = process.execPath, cl
       } catch {
         continue;
       }
-      const child = spawnFn(executable, [cliPath, 'master', 'sync', '--url', pinnedUrl, '--quiet', '--after-turn'], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-      });
+      if (!dueUrls.some((u) => sameBoardUrl(u, pinnedUrl))) dueUrls.push(pinnedUrl);
+    }
+    if (dueUrls.length > 0) {
+      // Batch all due master-only boards into one sequential detached process to avoid
+      // spawning concurrent probes/ConPTY instances and duplicating startup pending recovery.
+      const child = spawnFn(
+        executable,
+        [cliPath, 'master', 'sync', ...dueUrls.flatMap((u) => ['--url', u]), '--quiet', '--after-turn'],
+        {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+        },
+      );
       child.on?.('error', () => {});
       child.unref();
     }

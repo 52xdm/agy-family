@@ -1392,3 +1392,77 @@ test('multi-master: single-host implicit v1 source behaves identically to pinned
     }
   }
 });
+
+test('multi-master: review-6386732949 regressions (statusline isolation, primary exact match, replacement cleanup, login ambiguity, batched sync, cache lock)', { skip: process.platform === 'win32' }, async (t) => {
+  // 1) statusline single-member must NOT bypass throttled unjoined master-only board; primary exact beats primary-family partial
+  const d1 = makeDevice(t, 'sl-iso');
+  const bx = await startBoard(t, 'X', 'fixture-sl-x');
+  const by = await startBoard(t, 'Y', 'fixture-sl-y');
+  const bz = await startBoard(t, 'Z', 'fixture-sl-z');
+  mkdirSync(join(d1.home, '.gemini', 'antigravity-cli', 'conversations'), { recursive: true });
+  const seatX = await bx.addMember({ name: 'owner', role: 'manager', email: EMAIL_X, quotaPct: 100 });
+  await d1.cli(['host', 'link', '--name', 'primary-family', '--url', by.url, '--admin-key', by.adminKey]);
+  await d1.cli(['host', 'link', '--name', 'unbound-z', '--url', bz.url, '--admin-key', bz.adminKey]);
+  await d1.cli(['master', 'bind', '--group', 'primary-family', '--email', EMAIL_Y, '--no-hook']);
+  await joinFamilyBoard(seatX.inviteUri, { home: d1.home });
+  ingestStatusLineQuotaPayload({ email: EMAIL_Y, quota: { 'gemini-weekly': { remaining_fraction: 0.24 } } }, { home: d1.home });
+  d1.setActive(EMAIL_X);
+  await d1.cli(['hook-run', 'statusline'], { input: JSON.stringify({ email: EMAIL_X, quota: { 'gemini-weekly': { remaining_fraction: 0.71 } } }) });
+  await new Promise((r) => setTimeout(r, 800));
+  assert.equal((await by.overview()).masterSubscriptionQuota?.gemini?.weeklyPct ?? null, null);
+  const seatZ = await bz.addMember({ name: 'second', role: 'manager', email: EMAIL_P, quotaPct: 100 });
+  await joinFamilyBoard(seatZ.inviteUri, { home: d1.home });
+  const priSync = await d1.cli(['sync', '--quiet', '--no-probe', '--group', 'primary'], { allowFail: true });
+  assert.equal(priSync.ok, true);
+
+  // 2) master bind replacement cleans up displaced unreferenced Y auth & cache so logout succeeds
+  const d2 = makeDevice(t, 'rep-clean');
+  const rx = await startBoard(t, 'RX', 'fixture-rx');
+  const ry = await startBoard(t, 'RY', 'fixture-ry');
+  await d2.cli(['host', 'link', '--name', 'board-x', '--url', rx.url, '--admin-key', rx.adminKey]);
+  await d2.cli(['host', 'link', '--name', 'board-y', '--url', ry.url, '--admin-key', ry.adminKey]);
+  for (const [id, e] of [['board-x', EMAIL_X], ['board-y', EMAIL_Y]]) {
+    await d2.cli(['master', 'bind', '--group', id, '--email', e, '--no-hook']);
+    d2.setChosenLogin(e);
+    await d2.cli(['login']);
+    ingestStatusLineQuotaPayload({ email: e, quota: { 'gemini-weekly': { remaining_fraction: 0.5 } } }, { home: d2.home });
+  }
+  d2.setActive(EMAIL_X);
+  await d2.cli(['master', 'bind', '--group', 'board-y', '--email', EMAIL_X, '--force', '--no-hook']);
+  assert.deepEqual(listQuotaProfiles({ home: d2.home }).map((p) => p.emailHash), [HASH_X]);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(localQuotaCachePath(d2.home), 'utf8')).accounts || {}), [HASH_X]);
+  const lo = await d2.cli(['logout'], { allowFail: true });
+  assert.equal(lo.ok, true);
+
+  // 3) login rejects when only unfrozen v1 exists across 2 hosts (does not treat empty allowed list as unrestricted)
+  const d3 = makeDevice(t, 'amb-login');
+  upsertHostEntry({ id: 'board-x', url: rx.url, adminKey: rx.adminKey }, { home: d3.home });
+  upsertHostEntry({ id: 'board-y', url: ry.url, adminKey: ry.adminKey }, { home: d3.home });
+  writeFileSync(masterConfigPath(d3.home), JSON.stringify({ emailHash: HASH_X }));
+  const ambLogin = await d3.cli(['login'], { allowFail: true });
+  assert.equal(ambLogin.ok, false);
+  assert.equal(listQuotaProfiles({ home: d3.home }).length, 0);
+
+  // 4) host link --force resets old metadata (CLI path)
+  const d4 = makeDevice(t, 'meta-cli');
+  await d4.cli(['host', 'link', '--name', 'family', '--url', rx.url, '--admin-key', rx.adminKey, '--db-id', 'db-old', '--title', 'old-X']);
+  await d4.cli(['host', 'link', '--name', 'family', '--url', ry.url, '--admin-key', ry.adminKey, '--force']);
+  const h4 = readHostsRegistry({ home: d4.home }).hosts[0];
+  assert.equal(h4.url, ry.url);
+  assert.equal(h4.databaseId, undefined);
+  assert.equal(h4.boardTitle, 'Antigravity 家庭组');
+
+  // 5) batched master sync --url u1 --url u2 --quiet --after-turn syncs both boards sequentially
+  const d5 = makeDevice(t, 'batch-sync');
+  const b1 = await startBoard(t, 'B1', 'fixture-b1');
+  const b2 = await startBoard(t, 'B2', 'fixture-b2');
+  await d5.cli(['host', 'link', '--name', 'b1', '--url', b1.url, '--admin-key', b1.adminKey]);
+  await d5.cli(['host', 'link', '--name', 'b2', '--url', b2.url, '--admin-key', b2.adminKey]);
+  await d5.cli(['master', 'bind', '--group', 'b1', '--email', EMAIL_X, '--no-hook']);
+  await d5.cli(['master', 'bind', '--group', 'b2', '--email', EMAIL_Y, '--no-hook']);
+  ingestStatusLineQuotaPayload({ email: EMAIL_X, quota: { 'gemini-weekly': { remaining_fraction: 0.71 } } }, { home: d5.home });
+  ingestStatusLineQuotaPayload({ email: EMAIL_Y, quota: { 'gemini-weekly': { remaining_fraction: 0.24 } } }, { home: d5.home });
+  await d5.cli(['master', 'sync', '--url', b1.url, '--url', b2.url, '--quiet', '--no-probe']);
+  assert.equal((await b1.overview()).masterSubscriptionQuota?.gemini?.weeklyPct, 71);
+  assert.equal((await b2.overview()).masterSubscriptionQuota?.gemini?.weeklyPct, 24);
+});

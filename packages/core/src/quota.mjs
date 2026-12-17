@@ -24,6 +24,7 @@ import {
   writeActiveAccountCache,
 } from './account.mjs';
 import { normalizeBaseUrl, sameBoardUrl } from './invite.mjs';
+import { loadSqliteSync } from './quiet-sqlite-warning.mjs';
 import { normalizeQuotaSource, QUOTA_WINDOWS } from './quota-windows.mjs';
 import { isCurrentQuotaProfile, quotaProfileEnv } from './quota-profiles.mjs';
 import { readAntigravitySystemCredentialSecret, resolvePowerShellBinary } from './system-credential.mjs';
@@ -131,6 +132,126 @@ function readJsonSafe(filePath) {
   }
 }
 
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+function sleepSyncMs(ms) {
+  if (ms > 0) Atomics.wait(SLEEP_BUF, 0, 0, ms);
+}
+
+const WIN32_RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+export function renameFileAtomic(
+  src,
+  dest,
+  { platform = process.platform, renameFn = renameSync, sleepFn = sleepSyncMs, maxRetries = 5, baseDelayMs = 20 } = {},
+) {
+  let attempt = 0;
+  for (;;) {
+    try {
+      renameFn(src, dest);
+      return;
+    } catch (err) {
+      if (platform !== 'win32' || !WIN32_RENAME_RETRY_CODES.has(err?.code) || attempt >= maxRetries) {
+        throw err;
+      }
+      sleepFn(baseDelayMs * (1 << attempt));
+      attempt += 1;
+    }
+  }
+}
+
+const activeSqliteLocks = new Set();
+function isMissingSqliteModuleError(err) {
+  const code = String(err?.code || '');
+  return code === 'ERR_UNKNOWN_BUILTIN_MODULE' || code === 'MODULE_NOT_FOUND' || code === 'ERR_MODULE_NOT_FOUND';
+}
+
+function isSqliteBusyError(err) {
+  const msg = String(err?.message || '').toLowerCase();
+  return err?.errcode === 5 || err?.errcode === 6 || err?.code === 'SQLITE_BUSY' || msg.includes('database is locked') || msg.includes('database is busy');
+}
+
+// Re-entrant cross-process SQLite file lock. Only falls back to unlocked execution when
+// `node:sqlite` is unavailable; retries SQLITE_BUSY briefly and throws instead of failing open.
+export function withSqliteFileLock(lockPath, run, { busyTimeoutMs = 5000, busyRetries = 2, retryDelayMs = 400 } = {}) {
+  const key = String(lockPath || '');
+  if (activeSqliteLocks.has(key)) return run();
+  let DatabaseSync;
+  try {
+    ({ DatabaseSync } = loadSqliteSync());
+  } catch (err) {
+    if (isMissingSqliteModuleError(err)) return run();
+    throw err;
+  }
+  const dir = dirname(key);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let db = null;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      db = new DatabaseSync(key);
+      try {
+        chmodSync(key, 0o600);
+      } catch {
+        // Ignore chmod failures on non-POSIX systems.
+      }
+      db.exec(`PRAGMA busy_timeout=${Math.max(100, Number(busyTimeoutMs) || 5000)}; BEGIN IMMEDIATE;`);
+      break;
+    } catch (err) {
+      if (db) {
+        try { db.close(); } catch {}
+        db = null;
+      }
+      if (isSqliteBusyError(err) && attempt < busyRetries) {
+        sleepSyncMs(retryDelayMs * (attempt + 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+  activeSqliteLocks.add(key);
+  const release = (commit) => {
+    activeSqliteLocks.delete(key);
+    try {
+      db.exec(commit ? 'COMMIT' : 'ROLLBACK');
+    } catch {
+      try { db.exec('ROLLBACK'); } catch {}
+    }
+    try { db.close(); } catch {}
+  };
+  try {
+    const result = run();
+    if (result && typeof result.then === 'function') {
+      return result.then(
+        (val) => {
+          release(true);
+          return val;
+        },
+        (err) => {
+          release(false);
+          throw err;
+        },
+      );
+    }
+    release(true);
+    return result;
+  } catch (err) {
+    release(false);
+    throw err;
+  }
+}
+
+export function withQuotaCacheLock(home = homedir(), run) {
+  return withSqliteFileLock(join(home, '.config', 'agy-family', 'quota-cache.lock.db'), run);
+}
+
+function readSavedHostCount(home = homedir()) {
+  const dir = join(home, '.config', 'agy-family');
+  const reg = readJsonSafe(join(dir, 'hosts.json'));
+  if (reg && typeof reg === 'object' && Array.isArray(reg.hosts)) {
+    return reg.hosts.filter((h) => h && typeof h === 'object').length;
+  }
+  const legacy = readJsonSafe(join(dir, 'host.json'));
+  return legacy && typeof legacy === 'object' && (legacy.url || legacy.workerName) ? 1 : 0;
+}
+
 function writeJsonAtomic(filePath, data, mode = 0o600) {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -142,7 +263,7 @@ function writeJsonAtomic(filePath, data, mode = 0o600) {
   const tmp = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode });
   try {
-    renameSync(tmp, filePath);
+    renameFileAtomic(tmp, filePath);
   } catch (err) {
     try {
       rmSync(tmp, { force: true });
@@ -172,7 +293,10 @@ function normalizeMasterBinding(raw, { defaultUnscopedOrigin = undefined } = {})
   const maskedEmail = String(raw.maskedEmail || (emailAddress ? maskEmailHint(emailAddress) : '') || '').trim();
   const agyBarKey = raw.agyBarKey ? String(raw.agyBarKey).trim().toLowerCase() : '';
   const planTier = raw.planTier ? String(raw.planTier).trim() : '';
-  const url = safeNormalizeBoardUrl(raw.url || '');
+  const rawUrlTrimmed = String(raw.url || '').trim();
+  const url = safeNormalizeBoardUrl(rawUrlTrimmed);
+  // Never silently strip a non-empty unnormalizable URL into an unscoped binding.
+  if (rawUrlTrimmed && !url) return null;
   const hostId = String(raw.hostId || '').trim();
   if (!emailHash && !url && !emailAddress && !agyBarKey && raw.maskedEmail === undefined && raw.emailHash === undefined) {
     return null;
@@ -297,7 +421,10 @@ export function resolveMasterConfigForBoard({
 } = {}) {
   const reg = masterReg || readMasterRegistry({ home });
   if (reg.bindings.length === 0) return { binding: null, status: 'unbound' };
-  const norm = url ? safeNormalizeBoardUrl(url) : '';
+  const rawUrlTrimmed = String(url || '').trim();
+  const norm = rawUrlTrimmed ? safeNormalizeBoardUrl(rawUrlTrimmed) : '';
+  // Never treat a non-empty invalid URL as "no URL provided" (which could hit implicit-single).
+  if (rawUrlTrimmed && !norm) return { binding: null, status: 'unbound' };
   if (norm) {
     const exact = reg.bindings.find((b) => b.url && sameBoardUrl(b.url, norm));
     if (exact) return { binding: exact, status: 'pinned' };
@@ -520,6 +647,9 @@ export function upsertMasterConfig(
 ) {
   const reg = readMasterRegistry({ home });
   const effectiveCount = Array.isArray(hosts) ? hosts.length : hostCount;
+  if (String(entry?.url || '').trim()) {
+    normalizeBaseUrl(entry.url);
+  }
   const norm = normalizeMasterBinding(entry, { defaultUnscopedOrigin: entry?.url ? undefined : 'no-host' });
   if (!norm?.emailHash) throw new Error('Specify a valid master email or sign in with "agy-family login".');
 
@@ -562,13 +692,42 @@ export function upsertMasterConfig(
     nextBindings.push(norm);
   }
 
+  const keptSet = new Set(nextBindings);
+  const replacedHashes = [
+    ...new Set(
+      baseBindings
+        .filter((b) => !keptSet.has(b))
+        .map((b) => normalizeSha256Hex(b?.emailHash || ''))
+        .filter((h) => h && h !== norm.emailHash),
+    ),
+  ];
+
   const nextActiveKey = activeUrl !== undefined ? safeNormalizeBoardUrl(activeUrl) : reg.activeKey;
   const nextInstalledStop = installedStop !== undefined ? Boolean(installedStop) : reg.installedStop;
   const saved = writeMasterRegistry(
     { ...reg, activeKey: nextActiveKey, installedStop: nextInstalledStop, bindings: nextBindings },
     { home },
   );
-  return { saved, binding: norm, movedFrom, filePath: masterConfigPath(home) };
+  return { saved, binding: norm, movedFrom, replacedHashes, filePath: masterConfigPath(home) };
+}
+
+export function updateMasterBindingHostId({ home = homedir(), url = '', hostId = '' } = {}) {
+  const normUrl = safeNormalizeBoardUrl(url || '');
+  const cleanId = String(hostId || '').trim();
+  if (!normUrl || !cleanId) return false;
+  const reg = readMasterRegistry({ home });
+  if (!reg.exists || reg.bindings.length === 0) return false;
+  let changed = false;
+  const nextBindings = reg.bindings.map((b) => {
+    if (b.url && sameBoardUrl(b.url, normUrl) && b.hostId !== cleanId) {
+      changed = true;
+      return { ...b, hostId: cleanId };
+    }
+    return b;
+  });
+  if (!changed) return false;
+  writeMasterRegistry({ ...reg, bindings: nextBindings }, { home });
+  return true;
 }
 
 export function isMasterBindingAmbiguous(binding, hostCount = 0) {
@@ -592,26 +751,28 @@ export function formatMasterBindingLabel(binding, allBindings = []) {
 export function pruneQuotaCacheAccounts({ home = homedir(), emailHashes = [] } = {}) {
   const drop = new Set(emailHashes.map((h) => normalizeSha256Hex(h)).filter(Boolean));
   if (drop.size === 0) return false;
-  const qFp = localQuotaCachePath(home);
-  const raw = readJsonSafe(qFp);
-  if (!raw || typeof raw !== 'object' || !raw.accounts || typeof raw.accounts !== 'object') return false;
-  let changed = false;
-  const nextAccounts = { ...raw.accounts };
-  for (const h of drop) {
-    if (Object.prototype.hasOwnProperty.call(nextAccounts, h)) {
-      delete nextAccounts[h];
-      changed = true;
+  return withQuotaCacheLock(home, () => {
+    const qFp = localQuotaCachePath(home);
+    const raw = readJsonSafe(qFp);
+    if (!raw || typeof raw !== 'object' || !raw.accounts || typeof raw.accounts !== 'object') return false;
+    let changed = false;
+    const nextAccounts = { ...raw.accounts };
+    for (const h of drop) {
+      if (Object.prototype.hasOwnProperty.call(nextAccounts, h)) {
+        delete nextAccounts[h];
+        changed = true;
+      }
     }
-  }
-  if (!changed) return false;
-  const remainingKeys = Object.keys(nextAccounts);
-  if (remainingKeys.length === 0) {
-    rmSync(qFp, { force: true });
+    if (!changed) return false;
+    const remainingKeys = Object.keys(nextAccounts);
+    if (remainingKeys.length === 0) {
+      rmSync(qFp, { force: true });
+      return true;
+    }
+    const nextLast = drop.has(normalizeSha256Hex(raw.lastAccountKey || '')) ? remainingKeys[0] : raw.lastAccountKey;
+    writeLocalQuotaCache({ ...raw, lastAccountKey: nextLast, accounts: nextAccounts }, { home });
     return true;
-  }
-  const nextLast = drop.has(normalizeSha256Hex(raw.lastAccountKey || '')) ? remainingKeys[0] : raw.lastAccountKey;
-  writeLocalQuotaCache({ ...raw, lastAccountKey: nextLast, accounts: nextAccounts }, { home });
-  return true;
+  });
 }
 
 export function writeMasterConfig(data, { home = homedir() } = {}) {
@@ -634,8 +795,10 @@ export function removeMasterConfig({
     const hadCfg = existsSync(fp);
     if (hadCfg) rmSync(fp, { force: true });
     if (!keepQuotaCache) {
-      const qFp = localQuotaCachePath(home);
-      if (existsSync(qFp)) rmSync(qFp, { force: true });
+      withQuotaCacheLock(home, () => {
+        const qFp = localQuotaCachePath(home);
+        if (existsSync(qFp)) rmSync(qFp, { force: true });
+      });
     }
     return hadCfg;
   }
@@ -850,59 +1013,71 @@ export function ingestStatusLineQuotaPayload(payload, { home = homedir(), now = 
   const agyBarKey = rawEmail ? hashAgyBarAccountKey(rawEmail) : normalizeAgyBarKey(payload.agyBarKey || '');
   const accountKey = emailHash;
   const planTier = normalizePlanTier(payload.plan_tier || payload.planTier || payload.tier || '');
-
-  const existing = readLocalQuotaCache({ home }) || { version: 1, accounts: {} };
-  const accounts = existing.accounts && typeof existing.accounts === 'object' ? { ...existing.accounts } : {};
-  const prevSlot = accounts[accountKey] && typeof accounts[accountKey] === 'object' ? accounts[accountKey] : {};
-  const prevBuckets = prevSlot.buckets && typeof prevSlot.buckets === 'object' ? prevSlot.buckets : {};
-
-  const mergedBuckets = {};
   const provider = normalizeQuotaSource(source || 'agy-family-statusline');
-  let valid = false;
-  let captured = false;
-  for (const { id: key } of QUOTA_WINDOWS) {
-    const entry = normalizeBucketEntry(payload.quota[key], now);
-    const inc = entry && now - entry.observedAt <= MAX_CACHE_AGE_MS ? entry : null;
-    if (inc) {
-      valid = true;
-      inc.source = provider;
-    }
-    const prev = normalizeBucketEntry(prevBuckets[key], prevSlot.observedAt || prevSlot.updatedAt || now, prevSlot.source);
-    const winner = pickFresherQuotaBucket(inc, prev, now);
-    if (winner && winner === inc) captured = true;
-    if (winner) mergedBuckets[key] = winner;
-  }
 
-  if (!valid || !Object.keys(mergedBuckets).length) {
+  const writeOutcome = withQuotaCacheLock(home, () => {
+    const existing = readLocalQuotaCache({ home }) || { version: 1, accounts: {} };
+    const accounts = existing.accounts && typeof existing.accounts === 'object' ? { ...existing.accounts } : {};
+    const prevSlot = accounts[accountKey] && typeof accounts[accountKey] === 'object' ? accounts[accountKey] : {};
+    const prevBuckets = prevSlot.buckets && typeof prevSlot.buckets === 'object' ? prevSlot.buckets : {};
+
+    const mergedBuckets = {};
+    let valid = false;
+    let captured = false;
+    for (const { id: key } of QUOTA_WINDOWS) {
+      const entry = normalizeBucketEntry(payload.quota[key], now);
+      const inc = entry && now - entry.observedAt <= MAX_CACHE_AGE_MS ? entry : null;
+      if (inc) {
+        valid = true;
+        inc.source = provider;
+      }
+      const prev = normalizeBucketEntry(prevBuckets[key], prevSlot.observedAt || prevSlot.updatedAt || now, prevSlot.source);
+      const winner = pickFresherQuotaBucket(inc, prev, now);
+      if (winner && winner === inc) captured = true;
+      if (winner) mergedBuckets[key] = winner;
+    }
+
+    if (!valid || !Object.keys(mergedBuckets).length) {
+      return { valid: false, captured: false, mergedBuckets: null, nextSlot: null };
+    }
+    if (!captured) {
+      return { valid: true, captured: false, mergedBuckets, nextSlot: null };
+    }
+
+    const nextSlot = {
+      emailHash,
+      ...(agyBarKey || prevSlot.agyBarKey ? { agyBarKey: agyBarKey || prevSlot.agyBarKey } : {}),
+      accountLabel: maskedEmail || prevSlot.accountLabel || '',
+      planTier: planTier || prevSlot.planTier || '',
+      source: provider,
+      observedAt: Math.max(...Object.values(mergedBuckets).map(b => b.observedAt)),
+      updatedAt: now,
+      buckets: mergedBuckets,
+    };
+    accounts[accountKey] = nextSlot;
+
+    writeLocalQuotaCache(
+      {
+        version: 1,
+        lastAccountKey: accountKey,
+        updatedAt: now,
+        accounts,
+      },
+      { home },
+    );
+    return { valid: true, captured: true, mergedBuckets, nextSlot };
+  });
+
+  if (!writeOutcome.valid) {
     return { captured: false, matchedMaster: false, quota: null };
   }
-  if (!captured) {
+  if (!writeOutcome.captured) {
     return { captured: false, matchedMaster: false, emailHash, quota: extractLocalSubscriptionQuota({ home, expectedEmailHash: emailHash, now }) };
   }
+  const { mergedBuckets, nextSlot } = writeOutcome;
 
-  const nextSlot = {
-    emailHash,
-    ...(agyBarKey || prevSlot.agyBarKey ? { agyBarKey: agyBarKey || prevSlot.agyBarKey } : {}),
-    accountLabel: maskedEmail || prevSlot.accountLabel || '',
-    planTier: planTier || prevSlot.planTier || '',
-    source: provider,
-    observedAt: Math.max(...Object.values(mergedBuckets).map(b => b.observedAt)),
-    updatedAt: now,
-    buckets: mergedBuckets,
-  };
-  accounts[accountKey] = nextSlot;
-
-  writeLocalQuotaCache(
-    {
-      version: 1,
-      lastAccountKey: accountKey,
-      updatedAt: now,
-      accounts,
-    },
-    { home },
-  );
-
-  const allMasters = listMasterConfigs({ home }).filter((b) => !b.ambiguous);
+  const hostCount = readSavedHostCount(home);
+  const allMasters = listMasterConfigs({ home }).filter((b) => !isMasterBindingAmbiguous(b, hostCount));
   const mCfg = allMasters.find((b) => normalizeSha256Hex(b.emailHash || '') === emailHash) || null;
   const matchedMaster = Boolean(mCfg);
 
@@ -930,7 +1105,8 @@ export function extractLocalSubscriptionQuota({
   if (masterConfig !== undefined) {
     mCfg = masterConfig;
   } else {
-    const allMasters = listMasterConfigs({ home }).filter((b) => !b.ambiguous);
+    const hostCount = readSavedHostCount(home);
+    const allMasters = listMasterConfigs({ home }).filter((b) => !isMasterBindingAmbiguous(b, hostCount));
     if (cleanExpectedPre) {
       mCfg = allMasters.find((b) => normalizeSha256Hex(b.emailHash || '') === cleanExpectedPre) || null;
     } else if (allMasters.length === 1) {

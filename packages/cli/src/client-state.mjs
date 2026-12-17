@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   bucketFingerprint, bucketKey, decodeInviteInput, fetchMemberIdentity, getOrCreateSharedDeviceId,
-  hasLocalHostedConversationDbs, listMasterConfigs, normalizeSha256Hex, pushSyncPayload, removeQuotaProfile, sameBoardUrl, toHourBucketMs,
+  hasLocalHostedConversationDbs, listMasterConfigs, normalizeSha256Hex, pushSyncPayload, removeQuotaProfile, renameFileAtomic, sameBoardUrl, toHourBucketMs,
 } from '../../core/src/index.mjs';
 
 import { captureUnconfirmed, pruneReplayRecords, reconcileReplayTotals } from './replay-totals.mjs';
@@ -60,7 +60,7 @@ export function writeJsonAtomic(filePath, data, mode = undefined) {
     }
   }
   try {
-    renameSync(tmpPath, filePath);
+    renameFileAtomic(tmpPath, filePath);
   } catch (err) {
     try {
       rmSync(tmpPath, { force: true });
@@ -395,39 +395,48 @@ export function reconcileUsageSinceState(stateDir, prevUsageSince, nextUsageSinc
   }
 }
 
-function pruneDepartedQuotaAuth(home, departedHashes = [], remainingMemberships = []) {
+function pruneDepartedQuotaAuth(home, departedHashes = []) {
   const cleanDeparted = new Set(departedHashes.map((h) => normalizeSha256Hex(h)).filter(Boolean));
   if (cleanDeparted.size === 0) return;
-  const keep = new Set(remainingMemberships.map((m) => normalizeSha256Hex(m?.expectedEmailHash)).filter(Boolean));
-  try {
-    for (const m of listMasterConfigs({ home })) {
-      const masterHash = normalizeSha256Hex(m?.emailHash || '');
-      if (masterHash) keep.add(masterHash);
+  withClientConfigLock(home, () => {
+    const liveMemberships = readClientMemberships(home).memberships;
+    const keep = new Set(liveMemberships.map((m) => normalizeSha256Hex(m?.expectedEmailHash)).filter(Boolean));
+    try {
+      for (const m of listMasterConfigs({ home })) {
+        const masterHash = normalizeSha256Hex(m?.emailHash || '');
+        if (masterHash) keep.add(masterHash);
+      }
+    } catch {
+      // Ignore unreadable master config.
     }
-  } catch {
-    // Ignore unreadable master config.
-  }
-  for (const emailHash of cleanDeparted) {
-    if (!keep.has(emailHash)) removeQuotaProfile({ home, emailHash });
-  }
-  const authPath = join(clientConfigDir(home), 'family-quota-auth.json');
-  const saved = readJsonSafe(authPath);
-  if (!saved || typeof saved !== 'object' || !saved.accounts || typeof saved.accounts !== 'object') return;
-  let changed = false;
-  const nextAccounts = { ...saved.accounts };
-  for (const h of cleanDeparted) {
-    if (keep.has(h)) continue;
-    if (Object.prototype.hasOwnProperty.call(nextAccounts, h)) {
-      delete nextAccounts[h];
-      changed = true;
+    for (const emailHash of cleanDeparted) {
+      if (!keep.has(emailHash)) {
+        try {
+          removeQuotaProfile({ home, emailHash });
+        } catch {
+          // Best-effort cleanup when quota-profiles lock is busy; never clobber an active reference or fail leave.
+        }
+      }
     }
-  }
-  if (!changed) return;
-  if (Object.keys(nextAccounts).length === 0) {
-    rmSync(authPath, { force: true });
-  } else {
-    writeJsonAtomic(authPath, { ...saved, accounts: nextAccounts }, 0o600);
-  }
+    const authPath = join(clientConfigDir(home), 'family-quota-auth.json');
+    const saved = readJsonSafe(authPath);
+    if (!saved || typeof saved !== 'object' || !saved.accounts || typeof saved.accounts !== 'object') return;
+    let changed = false;
+    const nextAccounts = { ...saved.accounts };
+    for (const h of cleanDeparted) {
+      if (keep.has(h)) continue;
+      if (Object.prototype.hasOwnProperty.call(nextAccounts, h)) {
+        delete nextAccounts[h];
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    if (Object.keys(nextAccounts).length === 0) {
+      rmSync(authPath, { force: true });
+    } else {
+      writeJsonAtomic(authPath, { ...saved, accounts: nextAccounts }, 0o600);
+    }
+  });
 }
 
 export function wipeMembershipState(home = homedir(), membership = null, { includeDir = true } = {}) {
@@ -539,6 +548,7 @@ export function removeClientMembership(home = homedir(), selector = '', { all = 
       }
       const target = state.memberships[0];
       rmSync(join(clientConfigDir(home), 'client.json'), { force: true });
+      pruneDepartedQuotaAuth(home, [target.expectedEmailHash]);
       return { removed: [target], remaining: [], ambiguous: false, wipeAll: false };
     }
     const target = findMembershipBySelector(state.memberships, selector);
@@ -548,6 +558,7 @@ export function removeClientMembership(home = homedir(), selector = '', { all = 
     const remaining = state.memberships.filter((m) => m.id !== target.id);
     const nextActiveId = state.activeId === target.id ? remaining[0]?.id || '' : state.activeId;
     writeClientMemberships(home, { ...state, activeId: nextActiveId, memberships: remaining });
+    pruneDepartedQuotaAuth(home, [target.expectedEmailHash]);
     return { removed: [target], remaining, ambiguous: false, wipeAll: false };
   });
 
@@ -571,11 +582,12 @@ export function removeClientMembership(home = homedir(), selector = '', { all = 
       wipeMembershipState(home, m);
     }
   }
-  pruneDepartedQuotaAuth(
-    home,
-    outcome.removed.map((m) => m.expectedEmailHash),
-    outcome.remaining,
-  );
+  if (outcome.wipeAll) {
+    pruneDepartedQuotaAuth(
+      home,
+      outcome.removed.map((m) => m.expectedEmailHash),
+    );
+  }
   return outcome;
 }
 
@@ -807,6 +819,12 @@ export async function joinFamilyBoard(
       activeId: added.id,
       memberships: nextMemberships,
     });
+    if (conflicts.length > 0) {
+      pruneDepartedQuotaAuth(
+        home,
+        conflicts.map((c) => c.expectedEmailHash),
+      );
+    }
     return {
       result: {
         ...added,
@@ -832,13 +850,6 @@ export async function joinFamilyBoard(
   }
   if (commit.wipeFreshPrimary) {
     wipeMembershipState(home, { id: 'primary', stateDir: '' });
-  }
-  if (commit.wipeConflicts.length > 0) {
-    pruneDepartedQuotaAuth(
-      home,
-      commit.wipeConflicts.map((c) => c.expectedEmailHash),
-      commit.nextMemberships,
-    );
   }
   return commit.result;
 }

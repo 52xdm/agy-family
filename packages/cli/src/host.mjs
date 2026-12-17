@@ -21,7 +21,9 @@ import { normalizeBaseUrl, sameBoardUrl } from '../../core/src/invite.mjs';
 import {
   reconcileMasterBeforeHostAdd,
   reconcileMasterBeforeHostRemove,
+  renameFileAtomic,
   syncMasterActiveMirror,
+  updateMasterBindingHostId,
 } from '../../core/src/quota.mjs';
 import { withClientConfigLock } from './pending-sync.mjs';
 
@@ -122,7 +124,7 @@ function writeJsonPrivate(filePath, data) {
     // Ignore on platforms without POSIX chmod semantics.
   }
   try {
-    renameSync(tmpPath, filePath);
+    renameFileAtomic(tmpPath, filePath);
   } catch (err) {
     try {
       rmSync(tmpPath, { force: true });
@@ -215,6 +217,9 @@ function writeHostsRegistry(registry, { home = homedir() } = {}) {
 }
 
 export function upsertHostEntry(entry, { home = homedir(), setActive = true, syncMaster = true } = {}) {
+  if (String(entry?.url || '').trim()) {
+    normalizeBaseUrl(entry.url);
+  }
   const norm = normalizeHostEntry(entry);
   if (!norm) throw new Error('Invalid host entry.');
   return withClientConfigLock(home, () => {
@@ -251,22 +256,31 @@ export function upsertHostEntry(entry, { home = homedir(), setActive = true, syn
     let merged;
     if (idx >= 0) {
       const prev = reg.hosts[idx];
-      merged = normalizeHostEntry({
-        ...prev,
-        ...(sameBoardUrl(prev.url, norm.url) ? {} : { adminKey: '' }),
-        ...norm,
-        id: norm.id || prev.id,
-        deployedAt: norm.deployedAt || prev.deployedAt,
-        linkedAt: norm.linkedAt || prev.linkedAt,
-        updatedAt: now,
-      });
+      if (replacedUrl) {
+        // Do not inherit old board metadata (databaseId, workerName, boardTitle, provider, deployedAt)
+        // when force-repointing an alias to a different URL.
+        merged = normalizeHostEntry({
+          ...norm,
+          id: norm.id || prev.id,
+          updatedAt: now,
+        });
+      } else {
+        merged = normalizeHostEntry({
+          ...prev,
+          ...norm,
+          id: norm.id || prev.id,
+          deployedAt: norm.deployedAt || prev.deployedAt,
+          linkedAt: norm.linkedAt || prev.linkedAt,
+          updatedAt: now,
+        });
+      }
       reg.hosts[idx] = merged;
     } else {
       merged = { ...norm, updatedAt: now };
       reg.hosts.push(merged);
     }
 
-    if (setActive || !reg.active) {
+    if (setActive || !reg.active || (prevEntry && !replacedUrl && reg.active === prevEntry.id)) {
       reg.active = merged.id;
     }
     const registryPath = writeHostsRegistry(reg, { home });
@@ -276,12 +290,19 @@ export function upsertHostEntry(entry, { home = homedir(), setActive = true, syn
       activeHostPath = writeHostConfig(merged, { home });
     }
     if (syncMaster) {
+      if (prevEntry && !replacedUrl && prevEntry.id !== merged.id && merged.url) {
+        updateMasterBindingHostId({ home, url: merged.url, hostId: merged.id });
+      }
       syncMasterActiveMirror({ home, url: activeEntry?.url || '', hostCount: reg.hosts.length });
     }
-    if (replacedUrl && prevEntry) {
-      try {
-        rmSync(resolveHostStateDir(home, prevEntry), { recursive: true, force: true });
-      } catch {}
+    if (prevEntry && (replacedUrl || prevEntry.id !== merged.id)) {
+      const prevDir = resolveHostStateDir(home, prevEntry);
+      const nextDir = resolveHostStateDir(home, merged);
+      if (replacedUrl || prevDir !== nextDir) {
+        try {
+          rmSync(prevDir, { recursive: true, force: true });
+        } catch {}
+      }
     }
     return { entry: merged, registry: reg, hostConfigPath: activeHostPath, hostsRegistryPath: registryPath, replacedUrl, masterSync };
   });
@@ -330,6 +351,7 @@ export function resolveHostEntry(selector = '', { home = homedir() } = {}) {
       h.id.toLowerCase() === low ||
       String(h.name || '').toLowerCase() === low ||
       String(h.workerName || '').toLowerCase() === low ||
+      String(h.boardTitle || '').trim().toLowerCase() === low ||
       String(h.url || '').toLowerCase() === low,
   );
   if (exact) return exact;

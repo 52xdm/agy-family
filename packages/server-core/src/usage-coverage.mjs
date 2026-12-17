@@ -20,19 +20,13 @@ export function acceptedCoverage(body, { accountStatus, count, blocked, now }) {
   return Math.min(at, now);
 }
 
-// A distinct marker also invalidates in-flight writes which read an empty sample before a change.
-function invalidateBaseline(now, pool = null) {
-  return {
-    sql: `UPDATE quota_pool_changes SET baseline_json = ?
-          WHERE ${pool ? 'pool = ?' : "pool IN ('gemini-weekly', '3p-weekly')"}`,
-    params: [JSON.stringify({ invalidatedAt: now }), ...(pool ? [pool] : [])],
-  };
-}
-
 // Only administrative changes need this schema check. Keep the reset in the same batch as the edit.
 export async function invalidateWeeklyBaselines(db, stmts, now) {
   const columns = await db.all('PRAGMA table_info(quota_pool_changes)');
-  if (columns.some(c => c.name === 'baseline_json')) stmts.push(invalidateBaseline(now));
+  if (columns.some(c => c.name === 'baseline_json')) stmts.push({
+    sql: "UPDATE quota_pool_changes SET baseline_json = ? WHERE pool IN ('gemini-weekly', '3p-weekly')",
+    params: [JSON.stringify({ invalidatedAt: now })],
+  });
 }
 
 function readBaseline(row) {
@@ -61,13 +55,6 @@ export async function recordPoolChanges(db, before, after) {
   const saved = await db.all('SELECT * FROM quota_pool_changes');
   const updates = [];
   const legacyUpdates = [];
-  // A plan switch need not change the percentage or the reset timestamp.
-  const tierChanged = after.planTier && saved.some(row => {
-    if (!row.pool.endsWith('weekly') || !('baseline_json' in row)) return false;
-    const tier = readBaseline(row)?.planTier || before?.planTier;
-    return tier && tier !== after.planTier;
-  });
-  if (tierChanged) updates.push(invalidateBaseline(after.observedAt));
   for (const [pool, family, period, hours] of windows) {
     const prev = before?.[family];
     const next = after[family];
@@ -80,9 +67,24 @@ export async function recordPoolChanges(db, before, after) {
     const prevAt = before?.windowObservedAt?.[pool] || before?.observedAt;
     // A reset may synthesize 100% between observations. Only compare measured values.
     const prior = saved.find((row) => row.pool === pool);
-    if (!tierChanged && period === 'weekly' && prior && 'baseline_json' in prior &&
-        at >= prior.observed_at && sameReset(prior.reset_at, reset) && pct > prior.remaining_pct + 0.5) {
-      updates.push(invalidateBaseline(at, pool));
+    // A delayed observation must not invalidate a sample accepted after the read above.
+    const baseline = readBaseline(prior);
+    const tier = baseline?.planTier || before?.planTier;
+    const tierChanged = tier && after.planTier && tier !== after.planTier;
+    const rebound = prior && sameReset(prior.reset_at, reset) && pct > prior.remaining_pct + 0.5;
+    const invalidate = period === 'weekly' && prior && 'baseline_json' in prior && (tierChanged || rebound);
+    const guard = 'baseline_json IS ? AND observed_at < ? AND coalesce(covered_at, 0) < ?';
+    const guardParams = invalidate ? [prior.baseline_json, at, at] : [];
+    if (invalidate) {
+      if (at <= (baseline?.invalidatedAt || 0)) continue;
+      // A plan-only change must not move the last-drop clock that devices are catching up to.
+      if (prior.remaining_pct === pct && sameReset(prior.reset_at, reset)) {
+        updates.push({
+          sql: `UPDATE quota_pool_changes SET baseline_json = ? WHERE pool = ? AND ${guard}`,
+          params: [JSON.stringify({ invalidatedAt: at }), pool, ...guardParams],
+        });
+        continue;
+      }
     }
     const measuredBefore = !prior || (prior.remaining_pct === prevPct && sameReset(prior.reset_at, prevReset));
     const comparable = measuredBefore && prevPct != null && prevPct > pct && prevAt < at &&
@@ -109,14 +111,17 @@ export async function recordPoolChanges(db, before, after) {
               covered_pct=CASE WHEN ${sameCycleExpr} THEN quota_pool_changes.covered_pct ELSE NULL END,
               covered_at=CASE WHEN ${sameCycleExpr} THEN quota_pool_changes.covered_at ELSE NULL END,
               covered_usd=CASE WHEN ${sameCycleExpr} THEN quota_pool_changes.covered_usd ELSE NULL END
+              ${invalidate ? ', baseline_json = ?' : ''}
             WHERE excluded.observed_at >= quota_pool_changes.observed_at AND (excluded.remaining_pct != quota_pool_changes.remaining_pct
-              OR abs(coalesce(excluded.reset_at, 0) - coalesce(quota_pool_changes.reset_at, 0)) > ?)`,
+              OR abs(coalesce(excluded.reset_at, 0) - coalesce(quota_pool_changes.reset_at, 0)) > ?)
+              ${invalidate ? 'AND ' + guard : ''}`,
       params: [
         pool, pct, reset, at, comparable ? prevPct : null, comparable ? prevAt : null,
         maxNoResetSpanMs, RESET_TOLERANCE,
         maxNoResetSpanMs, RESET_TOLERANCE,
         maxNoResetSpanMs, RESET_TOLERANCE,
-        RESET_TOLERANCE,
+        ...(invalidate ? [JSON.stringify({ invalidatedAt: at })] : []),
+        RESET_TOLERANCE, ...guardParams,
       ],
     });
     legacyUpdates.push({

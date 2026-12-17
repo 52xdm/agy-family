@@ -147,6 +147,8 @@ test('#35: version rejection leaves the estimate provisional until a successful 
   await sync(c, 320);
   await sync(b, 320, previous);
   assert.equal(JSON.parse((await rows(db))[0].baseline_json).usdPerPct, 12);
+  // A stale plan replay used to inflate Alice's next allocation to 10.7 and lock her at 8%.
+  await recordPoolChanges(db, null, { ...previous, observedAt: now - 1, planTier: 'Google AI Pro' });
   now = current.observedAt;
   await sync(a, 36);
   await sync(b, 18, current);
@@ -208,4 +210,75 @@ test('#35: preserve the last trusted rate across idle and small drops, never acr
   await recordPoolChanges(db, manual, pro);
   await recordPoolChanges(db, pro, { ...manual, observedAt: reset + 7 * hour });
   for (const row of await rows(db)) assert.ok(JSON.parse(row.baseline_json).invalidatedAt);
+});
+
+test('#35: a delayed tier change cannot erase newer samples or invalidate a different window', async t => {
+  const db = createSqliteAdapter();
+  t.after(() => db.close());
+  await ensureSchema(db);
+  await recordPoolChanges(db, null, previous);
+  await save(db, previous, await rows(db), [320, 320, 320]);
+  const trusted = await rows(db);
+  const at = previous.observedAt;
+  const pro = { ...previous, planTier: 'Google AI Pro' };
+  for (const observedAt of [at - 1, at]) {
+    await recordPoolChanges(db, null, { ...pro, observedAt });
+    assert.deepEqual(await rows(db), trusted);
+  }
+
+  // Only the Gemini window has a new observation. The other pool must keep its own clock.
+  const partial = { ...pro, observedAt: at + 10, windowObservedAt: { '3p-weekly': at - 1 } };
+  await recordPoolChanges(db, previous, partial);
+  const [gemini, thirdParty] = await rows(db);
+  assert.equal(JSON.parse(gemini.baseline_json).invalidatedAt, at + 10);
+  assert.deepEqual(thirdParty, trusted[1]);
+  await recordPoolChanges(db, previous, { ...partial, observedAt: at + 5 });
+  assert.deepEqual(await rows(db), [gemini, thirdParty]);
+});
+
+test('#35: a queued rebound loses to newer coverage, while a fresh rebound invalidates only its pool', async t => {
+  const db = createSqliteAdapter();
+  t.after(() => db.close());
+  await ensureSchema(db);
+  const initial = quota(previous.observedAt - 2000, reset, 30);
+  await recordPoolChanges(db, null, initial);
+  await save(db, initial, await rows(db), [280, 280, 280]);
+  const rise = { ...initial, observedAt: initial.observedAt + 1000, gemini: { ...initial.gemini, weeklyPct: 40 } };
+  let delayed;
+  await recordPoolChanges({ all: db.all, batch: statements => { delayed = () => db.batch(statements); } }, initial, rise);
+  await recordPoolChanges(db, initial, previous);
+  await save(db, previous, await rows(db), [320, 320, 320]);
+  const trusted = await rows(db);
+  await delayed();
+  assert.deepEqual(await rows(db), trusted);
+  const rebound = { ...previous, gemini: rise.gemini };
+  await recordPoolChanges(db, previous, rebound);
+  assert.deepEqual(await rows(db), trusted);
+  await recordPoolChanges(db, previous, { ...rebound, observedAt: previous.observedAt + 1 });
+  const [gemini, thirdParty] = await rows(db);
+  assert.equal(gemini.remaining_pct, 40);
+  assert.equal(JSON.parse(gemini.baseline_json).invalidatedAt, previous.observedAt + 1);
+  assert.deepEqual(thirdParty, trusted[1]);
+  await recordPoolChanges(db, rebound, current);
+  const member = allocate(current, await rows(db), [36, 18]).byMemberId.get('A');
+  assert.equal(member.gemini.memberPoolPct, 10.7);
+  assert.equal(member.thirdParty.memberPoolPct, 5);
+});
+
+test('#35: invalidation rechecks the covered time and the original sample at write time', async t => {
+  const db = createSqliteAdapter();
+  t.after(() => db.close());
+  await ensureSchema(db);
+  await recordPoolChanges(db, null, previous);
+  await save(db, previous, await rows(db), [320, 320, 320]);
+  const at = previous.observedAt + 100;
+  const pro = { ...previous, planTier: 'Google AI Pro', observedAt: at };
+  let delayed;
+  await recordPoolChanges({ all: db.all, batch: statements => { delayed = () => db.batch(statements); } }, previous, pro);
+  // One peer advances coverage without changing the price, the other receives an admin reset.
+  await db.run("UPDATE quota_pool_changes SET covered_at = ? WHERE pool = 'gemini-weekly'", [at]);
+  await db.run("UPDATE quota_pool_changes SET baseline_json = ? WHERE pool = '3p-weekly'", [JSON.stringify({ invalidatedAt: at + 1 })]);
+  const newer = await rows(db);
+  await delayed();
+  assert.deepEqual(await rows(db), newer);
 });

@@ -13,6 +13,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
+  AGY_FAMILY_VERSION,
   buildSyncPayload,
   buildWindowsNodeInvocation,
   claimAutoSyncSlot,
@@ -71,7 +72,7 @@ import {
 export { clientConfigDir };
 
 export const FAMILY_HOOK_NAME = 'agy-family';
-export const HOOK_CLIENT_VERSION = '0.7.18';
+export const HOOK_CLIENT_VERSION = AGY_FAMILY_VERSION;
 const MANAGED_SKILL_MARKER = '<!-- agy-family: managed skill -->';
 const OVER_CAP_REMINDER_COOLDOWN_MS = 30 * 60 * 1000;
 const LOCK_CHECK_TTL_UNLOCKED_MS = 60 * 1000;

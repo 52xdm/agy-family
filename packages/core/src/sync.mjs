@@ -12,12 +12,12 @@ import {
   normalizeSha256Hex,
 } from './account.mjs';
 import { normalizeBaseUrl } from './invite.mjs';
-import { syncPersonalAccountQuota } from './cloud-quota.mjs';
 import { extractLocalSubscriptionQuota, readMasterConfig } from './quota.mjs';
 import { scanLocalUsage } from './scanner.mjs';
 import { isHostedUsageSource, USAGE_SOURCES } from './usage-sources.mjs';
+import { AGY_FAMILY_VERSION } from './version.mjs';
 
-const DEFAULT_CLIENT_VERSION = '0.7.18';
+const DEFAULT_CLIENT_VERSION = AGY_FAMILY_VERSION;
 
 export function deriveAnonymousDeviceId(seed) {
   const input = String(seed || '').trim() || randomBytes(16).toString('hex');
@@ -161,6 +161,7 @@ export async function buildSyncPayload({
   // their own transport explicitly; never initiate an OAuth exchange from a hook.
   if (refreshPersonalQuota !== false && typeof personalQuotaFetch === 'function') {
     try {
+      const { syncPersonalAccountQuota } = await import('./cloud-quota.mjs');
       const mCfg = !expectedEmailHash ? readMasterConfig({ home }) : null;
       const quotaExpectedHash = normalizeSha256Hex(expectedEmailHash || mCfg?.emailHash || '');
       await syncPersonalAccountQuota({

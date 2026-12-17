@@ -2,47 +2,11 @@
 // and shared SQL upsert helpers for server-core.
 
 import { QUOTA_SOURCES, QUOTA_WINDOWS } from '../../core/src/quota-windows.mjs';
+import { AGY_FAMILY_VERSION, RECENT_CLIENT_VERSIONS } from '../../core/src/version.mjs';
 import { sha256Hex } from './crypto.mjs';
 
-export const SERVER_VERSION = '0.7.18';
-export const RECENT_CLIENT_VERSIONS = [
-  '0.7.18',
-  '0.7.17',
-  '0.7.16',
-  '0.7.15',
-  '0.7.14',
-  '0.7.13',
-  '0.7.12',
-  '0.7.11',
-  '0.7.10',
-  '0.7.9',
-  '0.7.8',
-  '0.7.7',
-  '0.7.6',
-  '0.7.5',
-  '0.7.4',
-  '0.7.3',
-  '0.7.2',
-  '0.7.1',
-  '0.7.0',
-  '0.6.62',
-  '0.6.61',
-  '0.6.60',
-  '0.6.59',
-  '0.6.58',
-  '0.6.57',
-  '0.6.56',
-  '0.6.55',
-  '0.6.54',
-  '0.6.53',
-  '0.6.52',
-  '0.6.51',
-  '0.6.50',
-  '0.6.49',
-  '0.6.48',
-  '0.6.45',
-  '0.6.40',
-];
+export const SERVER_VERSION = AGY_FAMILY_VERSION;
+export { RECENT_CLIENT_VERSIONS };
 export const MAX_DEVICES_PER_MEMBER = 8;
 
 export function normalizeMinClientVersionSetting(raw) {

@@ -23,6 +23,7 @@ import {
   readRecentCliSession,
   writeActiveAccountCache,
 } from './account.mjs';
+import { readJsonSafe, writeJsonAtomic } from './fs-json.mjs';
 import { normalizeBaseUrl, sameBoardUrl } from './invite.mjs';
 import { renameFileAtomic, withSqliteFileLock } from './quiet-sqlite-warning.mjs';
 import { normalizeQuotaSource, QUOTA_WINDOWS } from './quota-windows.mjs';
@@ -124,15 +125,6 @@ export function agyCliSettingsPath(home = homedir()) {
   return join(home, '.gemini', 'antigravity-cli', 'settings.json');
 }
 
-function readJsonSafe(filePath) {
-  if (!filePath || !existsSync(filePath)) return null;
-  try {
-    return JSON.parse(readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
-  } catch {
-    return null;
-  }
-}
-
 export function withQuotaCacheLock(home = homedir(), run, opts) {
   const parent = join(home, '.config', 'agy-family');
   const file = join(parent, 'quota-cache.lock.db');
@@ -148,31 +140,6 @@ function readSavedHostCount(home = homedir()) {
   }
   const legacy = readJsonSafe(join(dir, 'host.json'));
   return legacy && typeof legacy === 'object' && (legacy.url || legacy.workerName) ? 1 : 0;
-}
-
-function writeJsonAtomic(filePath, data, mode = 0o600) {
-  const dir = dirname(filePath);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (dir.endsWith(`${join('.config', 'agy-family')}`)) {
-    try {
-      chmodSync(dir, 0o700);
-    } catch {}
-  }
-  const tmp = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode });
-  try {
-    renameFileAtomic(tmp, filePath);
-  } catch (err) {
-    try {
-      rmSync(tmp, { force: true });
-    } catch {}
-    throw err;
-  }
-  try {
-    chmodSync(filePath, mode);
-  } catch {
-    // Ignore on non-POSIX filesystems.
-  }
 }
 
 function safeNormalizeBoardUrl(rawUrl) {

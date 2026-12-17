@@ -14,10 +14,19 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
+
+      - name: Verify version parity across packages & git tag
+        run: |
+          npm run version:check
+          VER=$(node -p "require('./package.json').version")
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v${VER}" ]; then
+            echo "Error: git tag ${GITHUB_REF_NAME} does not match package.json version v${VER}" >&2
+            exit 1
+          fi
 
       - name: Run full test suite
         run: npm test

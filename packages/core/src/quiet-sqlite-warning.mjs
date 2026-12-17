@@ -87,7 +87,19 @@ function isSqliteBusyError(err) {
 // Re-entrant (per AsyncLocalStorage call context) cross-process SQLite file lock.
 // Unrelated concurrent async callers in the same process wait on the holder instead of interleaving.
 // Only falls back to unlocked execution when `node:sqlite` is unavailable; retries SQLITE_BUSY briefly and throws instead of failing open.
-export function withSqliteFileLock(lockPath, run, { busyTimeoutMs = 5000, busyRetries = 1, retryDelayMs = 300 } = {}) {
+export function withSqliteFileLock(lockPath, run, { busyTimeoutMs, busyRetries, retryDelayMs = 300 } = {}) {
+  const envTimeout = Number(process.env.AGY_FAMILY_LOCK_BUSY_TIMEOUT_MS);
+  const hasEnvCap = Number.isFinite(envTimeout) && envTimeout > 0;
+  const baseTimeoutMs = busyTimeoutMs !== undefined ? Math.max(50, Number(busyTimeoutMs) || 5000) : 5000;
+  const effectiveBusyTimeoutMs = hasEnvCap
+    ? Math.max(50, Math.min(baseTimeoutMs, Math.floor(envTimeout)))
+    : baseTimeoutMs;
+  const effectiveBusyRetries =
+    busyRetries !== undefined
+      ? (hasEnvCap && envTimeout <= 500 ? 0 : busyRetries)
+      : hasEnvCap && envTimeout <= 500
+        ? 0
+        : 1;
   const rawPath = String(lockPath || '');
   const resolvedPath = rawPath ? resolve(rawPath) : '';
   const key = process.platform === 'win32' ? resolvedPath.toLowerCase() : resolvedPath;
@@ -95,7 +107,13 @@ export function withSqliteFileLock(lockPath, run, { busyTimeoutMs = 5000, busyRe
   const held = heldLocks.get(key);
   if (held && activeMap?.get(key) === held.token) return run();
   if (held) {
-    return held.promise.then(() => withSqliteFileLock(resolvedPath, run, { busyTimeoutMs, busyRetries, retryDelayMs }));
+    return held.promise.then(() =>
+      withSqliteFileLock(resolvedPath, run, {
+        busyTimeoutMs: effectiveBusyTimeoutMs,
+        busyRetries: effectiveBusyRetries,
+        retryDelayMs,
+      }),
+    );
   }
   let DatabaseSync;
   try {
@@ -115,14 +133,14 @@ export function withSqliteFileLock(lockPath, run, { busyTimeoutMs = 5000, busyRe
       } catch {
         // Ignore chmod failures on non-POSIX systems.
       }
-      db.exec(`PRAGMA busy_timeout=${Math.max(100, Number(busyTimeoutMs) || 5000)}; BEGIN IMMEDIATE;`);
+      db.exec(`PRAGMA busy_timeout=${effectiveBusyTimeoutMs}; BEGIN IMMEDIATE;`);
       break;
     } catch (err) {
       if (db) {
         try { db.close(); } catch {}
         db = null;
       }
-      if (isSqliteBusyError(err) && attempt < busyRetries) {
+      if (isSqliteBusyError(err) && attempt < effectiveBusyRetries) {
         sleepSyncMs(retryDelayMs * (attempt + 1));
         continue;
       }

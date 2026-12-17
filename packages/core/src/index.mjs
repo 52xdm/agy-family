@@ -1,6 +1,7 @@
 export * from './account.mjs';
 export * from './cloud-quota.mjs';
 export * from './buckets.mjs';
+export * from './fs-json.mjs';
 export * from './invite.mjs';
 export * from './pricing.mjs';
 export * from './pricing-node.mjs';
@@ -10,6 +11,7 @@ export * from './scanner.mjs';
 export * from './sync.mjs';
 export * from './sync-interval.mjs';
 export * from './usage-sources.mjs';
+export * from './version.mjs';
 export * from './wal.mjs';
 export * from './official-quota.mjs';
 export { listQuotaProfiles, removeQuotaProfile, removeAllQuotaProfiles, withQuotaProfileLock } from './quota-profiles.mjs';

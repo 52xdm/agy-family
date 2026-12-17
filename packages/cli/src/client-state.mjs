@@ -3,9 +3,10 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { readJsonSafe, writeJsonAtomic as writeCoreJsonAtomic } from '../../core/src/fs-json.mjs';
 import {
   bucketFingerprint, bucketKey, decodeInviteInput, fetchMemberIdentity, getOrCreateSharedDeviceId,
-  hasLocalHostedConversationDbs, listMasterConfigs, normalizeSha256Hex, pushSyncPayload, removeQuotaProfile, renameFileAtomic, sameBoardUrl, toHourBucketMs,
+  hasLocalHostedConversationDbs, listMasterConfigs, normalizeSha256Hex, pushSyncPayload, removeQuotaProfile, sameBoardUrl, toHourBucketMs,
 } from '../../core/src/index.mjs';
 
 import { captureUnconfirmed, pruneReplayRecords, reconcileReplayTotals } from './replay-totals.mjs';
@@ -41,44 +42,10 @@ export function resolveMembershipStateDir(home = homedir(), membership = null) {
 }
 
 export function writeJsonAtomic(filePath, data, mode = undefined) {
-  const dir = dirname(filePath);
-  mkdirSync(dir, { recursive: true, mode: mode ? 0o700 : undefined });
-  if (mode && dir.includes(join('.config', 'agy-family'))) {
-    try {
-      chmodSync(dir, 0o700);
-    } catch {
-      // Ignore chmod failures on non-POSIX systems.
-    }
-  }
-  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, mode ? { encoding: 'utf8', mode } : 'utf8');
-  if (mode) {
-    try {
-      chmodSync(tmpPath, mode);
-    } catch {
-      // Ignore chmod failures on non-POSIX systems.
-    }
-  }
-  try {
-    renameFileAtomic(tmpPath, filePath);
-  } catch (err) {
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch {
-      // Ignore temp cleanup failure.
-    }
-    throw err;
-  }
+  writeCoreJsonAtomic(filePath, data, mode === undefined ? null : mode);
 }
 
-export function readJsonSafe(filePath) {
-  try {
-    if (!existsSync(filePath)) return null;
-    return JSON.parse(readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
-  } catch {
-    return null;
-  }
-}
+export { readJsonSafe };
 
 function normalizeUsageSince(raw) {
   if (raw === null || raw === undefined || raw === '') return null;

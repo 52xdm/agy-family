@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import './multi-master-portable.mjs';
 import {
   existsSync,
   mkdirSync,

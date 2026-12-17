@@ -1,11 +1,13 @@
 // Client i18n dictionary, reactive state, formatters, guide modal, skeleton, and fetchBoard.
 
+import { SERVER_VERSION } from '../http-utils.mjs';
 import { renderVersionReports } from './version-recovery.mjs';
 import { safeVersion } from '../../../core/src/version-recovery.mjs';
 import { formatPendingWindow } from '../../../core/src/quota-display.mjs';
 
-export function renderScriptCore() {
+export function renderScriptCore({ serverVersion = SERVER_VERSION } = {}) {
   return `const __name = (target) => target;
+const DEFAULT_SERVER_VERSION = ${JSON.stringify(String(serverVersion || SERVER_VERSION).replace(/^v/i, '').trim())};
 const safeVersion = ${safeVersion.toString()};
 const renderVersionReports = ${renderVersionReports.toString()};
 document.addEventListener('click', async (event) => {
@@ -557,7 +559,7 @@ function applyI18n() {
   if (typeof syncRulesControlsUi === 'function') syncRulesControlsUi();
   updateRangeTriggerLabel(lastBoardData?.window || null);
   updateAdminHeaderTitle();
-  syncDisplayedVersion(boardServerVersion || adminServerVersion || '0.7.18');
+  syncDisplayedVersion(boardServerVersion || adminServerVersion || DEFAULT_SERVER_VERSION);
   renderGuideBody();
   if (document.getElementById('upgradeOverlay')?.classList.contains('open')) {
     renderUpgradeModal();
@@ -583,7 +585,7 @@ function getEffectiveUpdateState(cleanCur) {
 }
 
 function syncDisplayedVersion(ver) {
-  const clean = String(ver || '').replace(/^v/i, '').trim() || '0.7.18';
+  const clean = String(ver || '').replace(/^v/i, '').trim() || DEFAULT_SERVER_VERSION;
   const { latest, hasUpdate } = getEffectiveUpdateState(clean);
   const badge = document.getElementById('boardVersionBadge');
   if (badge) {
@@ -626,7 +628,7 @@ async function fetchLatestReleaseInfo(opts) {
     if (!res.ok) return null;
     const data = await res.json();
     releaseCheckInfo = data;
-    syncDisplayedVersion(data.currentVersion || boardServerVersion || adminServerVersion || '0.7.18');
+    syncDisplayedVersion(data.currentVersion || boardServerVersion || adminServerVersion || DEFAULT_SERVER_VERSION);
     if (document.getElementById('upgradeOverlay')?.classList.contains('open')) {
       renderUpgradeModal();
     }
@@ -694,7 +696,7 @@ function startUpgradeHealthPoll(prevVer) {
 function renderUpgradeModal() {
   const el = document.getElementById('upgradeBody');
   if (!el) return;
-  const curVer = String(boardServerVersion || adminServerVersion || releaseCheckInfo?.currentVersion || '0.7.18').replace(/^v/i, '').trim();
+  const curVer = String(boardServerVersion || adminServerVersion || releaseCheckInfo?.currentVersion || DEFAULT_SERVER_VERSION).replace(/^v/i, '').trim();
   const { latest, hasUpdate } = getEffectiveUpdateState(curVer);
   const relUrl = String(releaseCheckInfo?.releaseUrl || 'https://github.com/xy-tuoren/agy-family/releases');
   const safeRelUrl = relUrl.startsWith('https://github.com/') ? relUrl : 'https://github.com/xy-tuoren/agy-family/releases';
@@ -819,7 +821,7 @@ function renderUpgradeModal() {
 function renderGuideBody() {
   const el = document.getElementById('guideBody');
   if (!el) return;
-  const curVer = String(boardServerVersion || adminServerVersion || '0.7.18').replace(/^v/i, '').trim();
+  const curVer = String(boardServerVersion || adminServerVersion || DEFAULT_SERVER_VERSION).replace(/^v/i, '').trim();
   const upgradeCmd = 'agy-family update';
   if (lang === 'zh') {
     el.innerHTML =

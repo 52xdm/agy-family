@@ -2,9 +2,10 @@
 // Standalone: maintains `~/.config/agy-family/pricing-cache.json` (24h TTL from models.dev / litellm)
 // and optional custom overrides in `~/.config/agy-family/config.json` (`customPricing`).
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
+import { writeJsonAtomic } from './fs-json.mjs';
 import {
   fetchRemotePricingCache,
   PRICING_RETRY_COOLDOWN_MS,
@@ -22,10 +23,11 @@ function readJsonIfFreshMtime(filePath, slot) {
   try {
     if (!existsSync(filePath)) return null;
     const st = statSync(filePath);
-    if (slot.path === filePath && slot.mtimeMs === st.mtimeMs) return slot.data;
+    if (slot.path === filePath && slot.mtimeMs === st.mtimeMs && slot.size === st.size) return slot.data;
     const parsed = JSON.parse(readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
     slot.path = filePath;
     slot.mtimeMs = st.mtimeMs;
+    slot.size = st.size;
     slot.data = parsed;
     return parsed;
   } catch {
@@ -33,8 +35,8 @@ function readJsonIfFreshMtime(filePath, slot) {
   }
 }
 
-const slotFamCache = { path: '', mtimeMs: -1, data: null };
-const slotFamCfg = { path: '', mtimeMs: -1, data: null };
+const slotFamCache = { path: '', mtimeMs: -1, size: -1, data: null };
+const slotFamCfg = { path: '', mtimeMs: -1, size: -1, data: null };
 
 export function agyFamilyPricingCachePath(home = homedir()) {
   return join(home, '.config', 'agy-family', 'pricing-cache.json');
@@ -84,12 +86,9 @@ export async function syncLocalPricingCache({
   const targetPath = agyFamilyPricingCachePath(home);
   if (res.cache) {
     try {
-      mkdirSync(dirname(targetPath), { recursive: true });
-      writeFileSync(targetPath, `${JSON.stringify(res.cache, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-      try {
-        chmodSync(targetPath, 0o600);
-      } catch {}
+      writeJsonAtomic(targetPath, res.cache, 0o600);
       slotFamCache.mtimeMs = -1;
+      slotFamCache.size = -1;
       memo.checkedAt = 0;
     } catch {
       // Non-fatal if filesystem is read-only.

@@ -13,9 +13,9 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, sta
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { estimateUsageUsd } from './pricing.mjs';
+import { writeJsonAtomic } from './fs-json.mjs';
 import { loadSqliteAsync, loadSqliteSync } from './quiet-sqlite-warning.mjs';
 import { decodeCredentialJson, readAntigravitySystemCredentialSecret } from './system-credential.mjs';
-import { readSqliteFileWithWal } from './wal.mjs';
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 const EMAIL_BASIC_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -81,27 +81,7 @@ export function extractEmailFromHookPayload(payload) {
 }
 
 function writeAccountCacheAtomic(cacheFile, data) {
-  mkdirSync(dirname(cacheFile), { recursive: true });
-  const tmpFile = `${cacheFile}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  writeFileSync(tmpFile, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  try {
-    chmodSync(tmpFile, 0o600);
-  } catch {
-    // Ignore chmod errors on non-POSIX filesystems.
-  }
-  try {
-    renameSync(tmpFile, cacheFile);
-  } catch {
-    try {
-      rmSync(tmpFile, { force: true });
-    } catch {}
-    writeFileSync(cacheFile, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  }
-  try {
-    chmodSync(cacheFile, 0o600);
-  } catch {
-    // Ignore chmod errors on non-POSIX filesystems.
-  }
+  writeJsonAtomic(cacheFile, data, 0o600);
 }
 
 export function writeActiveAccountCache(
@@ -527,6 +507,7 @@ export async function readEmailFromIdeStateDb(dbPath, sqlJsModule = null) {
   if (sqlJsModule && typeof sqlJsModule.Database === 'function') {
     let db;
     try {
+      const { readSqliteFileWithWal } = await import('./wal.mjs');
       const bytes = readSqliteFileWithWal(dbPath);
       db = new sqlJsModule.Database(bytes);
       const res = db.exec(IDE_STATE_AUTH_QUERY);

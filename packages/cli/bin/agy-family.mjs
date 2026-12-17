@@ -8,6 +8,7 @@ import { homedir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  AGY_FAMILY_VERSION,
   buildSyncPayload,
   claimAutoSyncSlot,
   detectLocalActiveAccountHash,
@@ -122,7 +123,7 @@ import {
   promptText,
 } from '../src/prompt.mjs';
 
-const CLI_VERSION = '0.7.18';
+const CLI_VERSION = AGY_FAMILY_VERSION;
 const THIS_CLI_PATH = fileURLToPath(import.meta.url);
 const PACKAGE_ROOT = resolve(dirname(THIS_CLI_PATH), '..', '..', '..');
 

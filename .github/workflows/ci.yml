@@ -5,23 +5,31 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   test-and-build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
+      - name: Verify version parity across packages
+        run: npm run version:check
       - name: Run unit & integration tests
         run: npm test
 
   windows-smoke:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Run Windows hooks, native forks, account isolation and ConPTY quota tests
-        run: node --test test/hook.test.mjs test/core.test.mjs test/native-forks.test.mjs test/quota-33.test.mjs test/quota-windows.test.mjs test/quota-profile.test.mjs
+      - name: Verify version parity across packages
+        run: npm run version:check
+      - name: Run full portable test suite on Windows
+        run: npm test

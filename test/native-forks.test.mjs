@@ -51,7 +51,14 @@ function fixture(t, product = 'antigravity') {
     try {
       db.exec('CREATE TABLE IF NOT EXISTS steps(step_type INTEGER, status INTEGER, metadata BLOB)');
       const insert = db.prepare('INSERT INTO steps VALUES(?, ?, ?)');
-      for (const n of numbers) insert.run(n === 2 ? 23 : 15, n === 1 ? 5 : 3, step(n));
+      db.exec('BEGIN');
+      try {
+        for (const n of numbers) insert.run(n === 2 ? 23 : 15, n === 1 ? 5 : 3, step(n));
+        db.exec('COMMIT');
+      } catch (err) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw err;
+      }
     } finally {
       db.close();
     }

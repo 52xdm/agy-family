@@ -125,9 +125,10 @@ if (args === '--version') {
     LANG: 'en_US.UTF-8',
   };
 
-  async function cli(args, { input = '', allowFail = false, timeout = 15_000 } = {}) {
+  async function cli(args, { input = '', allowFail = false, timeout = 15_000, extraEnv = null } = {}) {
+    const childEnv = extraEnv ? { ...env, ...extraEnv } : env;
     try {
-      const p = execFileAsync(process.execPath, [CLI, ...args], { env, timeout });
+      const p = execFileAsync(process.execPath, [CLI, ...args], { env: childEnv, timeout });
       if (p.child.stdin) p.child.stdin.end(input);
       const res = await p;
       return { ok: true, code: 0, stdout: res.stdout, stderr: res.stderr };
@@ -1495,7 +1496,10 @@ test('multi-master: review-6386732949 regressions (statusline isolation, primary
   holder.exec('BEGIN IMMEDIATE;');
   d7.setActive(EMAIL_X);
   const moveArgs = ['master', 'bind', '--group', 'board-y', '--email', EMAIL_X, '--force', '--no-hook'];
-  const firstMove = await d7.cli(moveArgs, { allowFail: true });
+  const firstMove = await d7.cli(moveArgs, {
+    allowFail: true,
+    extraEnv: { AGY_FAMILY_LOCK_BUSY_TIMEOUT_MS: '120' },
+  });
   holder.close();
   assert.equal(firstMove.ok, false);
   assert.match(firstMove.stderr, /Remote target board accepted|local commit\/cleanup failed/i);
@@ -1570,7 +1574,10 @@ test('round-10 regression: unified upfront lock commit across cache contention, 
     d.setActive(EMAIL_X);
     arm = true;
     const moveArgs = ['master', 'bind', '--group', 'board-y', '--email', EMAIL_X, '--force', '--no-hook'];
-    const pending = d.cli(moveArgs, { allowFail: true });
+    const pending = d.cli(moveArgs, {
+      allowFail: true,
+      extraEnv: { AGY_FAMILY_LOCK_BUSY_TIMEOUT_MS: '120' },
+    });
     await Promise.race([seen, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 5000).unref())]);
     const cacheLock = new DatabaseSync(join(clientConfigDir(d.home), 'quota-cache.lock.db'));
     cacheLock.exec('BEGIN IMMEDIATE;');
@@ -1592,7 +1599,10 @@ test('round-10 regression: unified upfront lock commit across cache contention, 
     const before = readState(d.home);
     const lock = new DatabaseSync(join(clientConfigDir(d.home), 'quota-profiles.lock.db'));
     lock.exec('BEGIN IMMEDIATE;');
-    const first = await d.cli(['master', 'unlink', '--group', 'board-y'], { allowFail: true });
+    const first = await d.cli(['master', 'unlink', '--group', 'board-y'], {
+      allowFail: true,
+      extraEnv: { AGY_FAMILY_LOCK_BUSY_TIMEOUT_MS: '120' },
+    });
     lock.close();
     assert.equal(first.ok, false);
     assert.deepEqual(readState(d.home), before);
@@ -1607,7 +1617,10 @@ test('round-10 regression: unified upfront lock commit across cache contention, 
     const before = readState(d.home);
     const lock = new DatabaseSync(join(clientConfigDir(d.home), 'quota-cache.lock.db'));
     lock.exec('BEGIN IMMEDIATE;');
-    const first = await d.cli(['host', 'unlink', '--group', 'board-y'], { allowFail: true });
+    const first = await d.cli(['host', 'unlink', '--group', 'board-y'], {
+      allowFail: true,
+      extraEnv: { AGY_FAMILY_LOCK_BUSY_TIMEOUT_MS: '120' },
+    });
     lock.close();
     assert.equal(first.ok, false);
     assert.equal(readHostsRegistry({ home: d.home }).hosts.length, 2);
@@ -1626,7 +1639,10 @@ test('round-10 regression: unified upfront lock commit across cache contention, 
     const lock = new DatabaseSync(join(clientConfigDir(d.home), 'quota-profiles.lock.db'));
     lock.exec('BEGIN IMMEDIATE;');
     const linkArgs = ['host', 'link', '--name', 'board-y', '--url', bz.url, '--admin-key', bz.adminKey, '--force'];
-    const first = await d.cli(linkArgs, { allowFail: true });
+    const first = await d.cli(linkArgs, {
+      allowFail: true,
+      extraEnv: { AGY_FAMILY_LOCK_BUSY_TIMEOUT_MS: '120' },
+    });
     lock.close();
     assert.equal(first.ok, false);
     assert.equal(readHostsRegistry({ home: d.home }).hosts.find((h) => h.id === 'board-y')?.url, by.url);

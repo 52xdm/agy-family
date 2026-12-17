@@ -6,6 +6,7 @@
 // - Signature AI-timeline pastel palette (#dfa88f, #9fc9a2, #9fbbe0, #c0a8dd, #c08532) scoped to telemetry visualizations
 // - Engineered to fit 1920x1080 (viewport ~940-1080px) in one single glanceable screen without page scrolling.
 
+import { SERVER_VERSION } from './http-utils.mjs';
 import { renderBodyMarkup } from './ui/markup.mjs';
 import { SCRIPT_ADMIN } from './ui/script-admin.mjs';
 import { SCRIPT_BOARD } from './ui/script-board.mjs';
@@ -23,7 +24,7 @@ export const FAVICON_SVG =
 
 const FAVICON_DATA_URI = 'data:image/svg+xml,' + encodeURIComponent(FAVICON_SVG);
 
-export function renderDashboardHtml({ boardTitle = 'Antigravity 家庭组' } = {}) {
+export function renderDashboardHtml({ boardTitle = 'Antigravity 家庭组', serverVersion = SERVER_VERSION } = {}) {
   const safeTitle = String(boardTitle)
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
@@ -46,9 +47,9 @@ ${STYLES_BASE}
 ${STYLES_MODALS}
 </style>
 </head>
-${renderBodyMarkup({ safeTitle, faviconSvg: FAVICON_SVG })}
+${renderBodyMarkup({ safeTitle, faviconSvg: FAVICON_SVG, serverVersion })}
 <script>
-${renderScriptCore()}
+${renderScriptCore({ serverVersion })}
 ${SCRIPT_BOARD}
 ${SCRIPT_ADMIN}
 ${SCRIPT_CONTROLS}

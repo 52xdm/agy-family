@@ -46,6 +46,8 @@
     "test": "node --test test/*.test.mjs",
     "serve": "node packages/server-node/src/server.mjs",
     "cli": "node packages/cli/bin/agy-family.mjs",
+    "version:bump": "node scripts/bump-version.mjs",
+    "version:check": "node scripts/bump-version.mjs --check",
     "deploy": "npx wrangler d1 migrations apply DB --remote && npx wrangler deploy",
     "deploy:cf": "bash scripts/cf-deploy.sh"
   },

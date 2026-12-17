@@ -16,14 +16,15 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { readJsonSafe, writeJsonAtomic } from '../../core/src/fs-json.mjs';
 import { normalizeBaseUrl, sameBoardUrl } from '../../core/src/invite.mjs';
 import {
   reconcileMasterBeforeHostAdd,
   reconcileMasterBeforeHostRemove,
-  renameFileAtomic,
   syncMasterActiveMirror,
   updateMasterBindingHostId,
 } from '../../core/src/quota.mjs';
+import { AGY_FAMILY_VERSION } from '../../core/src/version.mjs';
 import { withClientConfigLock } from './pending-sync.mjs';
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
@@ -106,47 +107,12 @@ function normalizeHostEntry(raw) {
 }
 
 function writeJsonPrivate(filePath, data) {
-  const dir = dirname(filePath);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (dir.endsWith(join('.config', 'agy-family'))) {
-    try {
-      chmodSync(dir, 0o700);
-    } catch {
-      // Ignore on platforms without POSIX chmod semantics.
-    }
-  }
-  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  try {
-    chmodSync(tmpPath, 0o600);
-  } catch {
-    // Ignore on platforms without POSIX chmod semantics.
-  }
-  try {
-    renameFileAtomic(tmpPath, filePath);
-  } catch (err) {
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch {}
-    throw err;
-  }
-  try {
-    chmodSync(filePath, 0o600);
-  } catch {
-    // Ignore on platforms without POSIX chmod semantics.
-  }
-  return filePath;
+  return writeJsonAtomic(filePath, data, 0o600);
 }
 
 export function readHostConfig({ home = homedir() } = {}) {
-  const p = hostConfigPath(home);
-  try {
-    if (!existsSync(p)) return null;
-    const parsed = JSON.parse(readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
-    return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
-  }
+  const parsed = readJsonSafe(hostConfigPath(home));
+  return parsed && typeof parsed === 'object' ? parsed : null;
 }
 
 export function writeHostConfig(data, { home = homedir() } = {}) {
@@ -688,7 +654,7 @@ export async function deployToCloudflare({
   adminKey = '',
   rotateKey = false,
   dryRun = false,
-  version = '0.2.8',
+  version = AGY_FAMILY_VERSION,
   execFn = createDefaultWranglerRunner(),
   fetchFn = globalThis.fetch,
   log = console.log,

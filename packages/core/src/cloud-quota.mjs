@@ -13,6 +13,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, wri
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { hashEmailSha256, maskEmailHint, normalizeEmail, normalizeSha256Hex } from './account.mjs';
+import { writeJsonAtomic } from './fs-json.mjs';
 import {
   hashAgyBarAccountKey,
   ingestStatusLineQuotaPayload,
@@ -20,6 +21,7 @@ import {
 } from './quota.mjs';
 import { decodeCredentialJson, readAntigravitySystemCredentialSecret } from './system-credential.mjs';
 import { resolveSyncIntervalSeconds } from './sync-interval.mjs';
+import { AGY_FAMILY_VERSION } from './version.mjs';
 
 export { readAntigravitySystemCredentialSecret };
 
@@ -212,14 +214,7 @@ export function saveFamilyQuotaCredential({ home = homedir(), credential, now = 
       ...(credential.clientSecret ? { clientSecret: String(credential.clientSecret).trim() } : prev.clientSecret ? { clientSecret: prev.clientSecret } : {}),
       savedAt: now,
     };
-    const dir = dirname(fp);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmp = `${fp}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(existing, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-    renameSync(tmp, fp);
-    try {
-      chmodSync(fp, 0o600);
-    } catch {}
+    writeJsonAtomic(fp, existing, 0o600);
     return true;
   } catch {
     return false;
@@ -386,7 +381,7 @@ function buildMetadata(platform, arch, projectId) {
     ideName: 'antigravity',
     ideType: 'ANTIGRAVITY',
     ideVersion: DEFAULT_IDE_VERSION,
-    pluginVersion: '0.7.18',
+    pluginVersion: AGY_FAMILY_VERSION,
     platform: platformEnum(osName, archName),
     updateChannel: 'stable',
     pluginType: 'GEMINI',
@@ -501,23 +496,7 @@ function readCloudQuotaBackoff(home, now) {
 
 function writeCloudQuotaBackoff(home, untilMs, reason) {
   try {
-    const fp = cloudQuotaBackoffPath(home);
-    const dir = dirname(fp);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    try {
-      chmodSync(dir, 0o700);
-    } catch {}
-    const tmp = `${fp}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify({ untilMs, reason }, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-    try {
-      renameSync(tmp, fp);
-    } catch {
-      rmSync(tmp, { force: true });
-      return;
-    }
-    try {
-      chmodSync(fp, 0o600);
-    } catch {}
+    writeJsonAtomic(cloudQuotaBackoffPath(home), { untilMs, reason }, 0o600);
   } catch {
     // Non-fatal on read-only home.
   }

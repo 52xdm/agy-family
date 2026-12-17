@@ -1,6 +1,6 @@
 // State shared by terminal and slash-command joins and syncs (supports multi-group memberships).
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -756,6 +756,13 @@ export async function joinFamilyBoard(
         activeId: updated.id,
         memberships: nextMemberships,
       });
+      const departedHashes = [
+        ...crossBoardConflicts.map((c) => c.expectedEmailHash),
+        ...(!keepState && target.expectedEmailHash ? [target.expectedEmailHash] : []),
+      ];
+      if (departedHashes.length > 0) {
+        pruneDepartedQuotaAuth(home, departedHashes);
+      }
       return {
         result: {
           ...updated,

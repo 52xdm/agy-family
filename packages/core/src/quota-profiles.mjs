@@ -1,11 +1,11 @@
 // Each directory is a private home for the official agy. Only agy handles
 // its OAuth files. Our index stores a masked label and a random directory ID.
 import { randomBytes } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { maskEmailHint, normalizeSha256Hex } from './account.mjs';
-import { withSqliteFileLock } from './quiet-sqlite-warning.mjs';
+import { renameFileAtomic, withSqliteFileLock } from './quiet-sqlite-warning.mjs';
 
 const profileId = /^session-[a-f0-9]{32}$/;
 const indexFile = /^[a-f0-9]{64}\.json$/;
@@ -155,7 +155,7 @@ export function publishQuotaProfile(home, pending, account) {
     const temp = join(root, pending.id + '.tmp');
     try {
       writeFileSync(temp, JSON.stringify(record) + '\n', { mode: 0o600, flag: 'wx' });
-      renameSync(temp, join(root, hash + '.json'));
+      renameFileAtomic(temp, join(root, hash + '.json'));
     } catch (err) {
       rmSync(temp, { force: true });
       throw err;

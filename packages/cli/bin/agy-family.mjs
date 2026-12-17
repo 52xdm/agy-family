@@ -192,10 +192,6 @@ function getOrCreateClientConfig(home = homedir()) {
   return { deviceId: sharedDeviceId };
 }
 
-function hasFlag(args, name) {
-  return args.some((a) => a === name || a.startsWith(`${name}=`));
-}
-
 function readAllFlags(args, name) {
   const out = [];
   for (let i = 0; i < args.length; i++) {
@@ -1356,22 +1352,24 @@ async function bindMasterAccountLocally({
         console.log(`✓ Synced master subscription quota -> ${formatMasterQuotaLine(pushRes.masterSubscriptionQuota)}`);
       }
     }
-    commit = withClientConfigLock(home, () => {
-      const liveReg = readHostsRegistry({ home });
-      const liveMasterReg = readMasterRegistry({ home });
-      try {
+    try {
+      commit = withClientConfigLock(home, () => {
+        const liveReg = readHostsRegistry({ home });
+        const liveMasterReg = readMasterRegistry({ home });
         assertHostAndSnapshots(liveReg, liveMasterReg, plan, 'commit');
         return { deferCommit: true, ...commitInLock(liveReg, liveMasterReg, plan.entry, { pushedRemote }) };
-      } catch (err) {
+      });
+    } catch (err) {
+      try {
         cleanupLateCache();
-        if (pushedRemote && !/Remote target board accepted/.test(String(err?.message || ''))) {
-          throw new Error(
-            `Remote target board accepted the quota upload (cannot be recalled), but local commit failed (${err.message}). Local bindings were left unchanged.`,
-          );
-        }
-        throw err;
+      } catch {}
+      if (pushedRemote && !/Remote target board accepted/.test(String(err?.message || ''))) {
+        throw new Error(
+          `Remote target board accepted the quota upload (cannot be recalled), but local commit failed (${err.message}). Local bindings were left unchanged.`,
+        );
       }
-    });
+      throw err;
+    }
   }
 
   const saved = commit.binding;
@@ -1461,7 +1459,7 @@ async function main() {
   if (
     !(cmd === 'sync' && args.includes('--dry-run')) &&
     !args.includes('--no-probe') &&
-    !(cmd === 'master' && ['unlink', 'clear', 'remove'].includes(args[1])) &&
+    !(cmd === 'master' && ['unlink', 'clear', 'remove'].includes(String(args[1] || '').toLowerCase())) &&
     !['join', 'leave', 'uninstall', 'hook', 'update', 'upgrade', 'help', '--help', '-h', '--version', '-v'].includes(cmd) &&
     !(cmd === 'hook-run' && (args[1] === 'stop' || args[1] === 'pre-invocation'))
   ) {
@@ -1597,18 +1595,25 @@ async function main() {
           String(m.memberName || '').trim().toLowerCase() === qLow ||
           String(m.url || '').trim().toLowerCase().replace(/\/+$/, '') === qLow;
         const matchedHosts = [];
+        let numericHostIndexMatched = false;
         if (isUrl) {
           for (const h of hostReg.hosts) {
             if (sameBoardUrl(h.url, groupSelector)) matchedHosts.push(h);
           }
         } else if (!memberOnly && (!isNumeric || matchedMemberships.length === 0)) {
           const exactHost = resolveHostEntry(groupSelector);
-          if (exactHost) matchedHosts.push(exactHost);
-          for (const { entry: h } of findMatchingHostEntries(groupSelector)) {
-            if (!matchedHosts.some((x) => x.id === h.id)) matchedHosts.push(h);
+          if (exactHost) {
+            matchedHosts.push(exactHost);
+            if (isNumeric) numericHostIndexMatched = true;
+          }
+          if (!numericHostIndexMatched) {
+            for (const { entry: h } of findMatchingHostEntries(groupSelector)) {
+              if (!matchedHosts.some((x) => x.id === h.id)) matchedHosts.push(h);
+            }
           }
         }
         const isExactHost = (h) =>
+          numericHostIndexMatched ||
           (isUrl && sameBoardUrl(h.url, qTrim)) ||
           String(h.id || '').toLowerCase() === qLow ||
           String(h.name || '').toLowerCase() === qLow ||
@@ -2815,19 +2820,18 @@ async function main() {
       if (bindMasterAfter) {
         console.log('');
         const existingBound = resolveBoardMaster({ url: res.url }).binding;
+        const fallbackHash =
+          createdManager?.expected_email_hash || existingBound?.emailHash || existingJoined?.expectedEmailHash || '';
         const targetEmail =
           selfEmail ||
           createdManager?.email_address ||
           existingBound?.emailAddress ||
-          (existingBound?.emailHash ? '' : (await readOfficialAgyLogin()).email || readLocalActiveEmailHint()?.email || '');
-        const targetHash =
-          !targetEmail && (createdManager?.expected_email_hash || existingBound?.emailHash || existingJoined?.expectedEmailHash)
-            ? createdManager?.expected_email_hash || existingBound?.emailHash || existingJoined?.expectedEmailHash
-            : '';
+          (fallbackHash ? '' : (await readOfficialAgyLogin()).email || readLocalActiveEmailHint()?.email || '');
+        const targetHash = !targetEmail && fallbackHash ? fallbackHash : '';
         await bindMasterAccountLocally({
           emailAddress: targetEmail,
           emailHash: targetHash,
-          maskedEmail: existingBound?.maskedEmail || '',
+          maskedEmail: existingBound?.maskedEmail || createdManager?.email_hint || '',
           boundSource: targetEmail ? 'explicit' : 'local',
           boardMgr: createdManager,
           targetUrl: res.url,
@@ -2960,7 +2964,7 @@ async function main() {
       unlink: { valueFlags: new Set(['--group', '--host', '--url']), boolFlags: new Set(['--legacy', '--all', '--quiet']) },
       sync: { valueFlags: new Set(['--group', '--host', '--url', '--admin-key']), boolFlags: new Set(['--all', '--quiet', '--after-turn', '--no-probe', '--refresh']) },
       bind: { valueFlags: new Set(['--group', '--host', '--url', '--admin-key', '--email']), boolFlags: new Set(['--force', '-f', '--no-hook', '--yes', '--no-wizard', '--no-probe', '--quiet']) },
-      status: { valueFlags: new Set(['--group', '--host', '--url', '--admin-key']), boolFlags: new Set(['--no-probe', '--quiet', '--json']) },
+      status: { valueFlags: new Set(['--group', '--host', '--url', '--admin-key']), boolFlags: new Set(['--no-probe']) },
       set: {
         valueFlags: new Set(['--group', '--host', '--url', '--admin-key', '--gemini-5h', '--gemini-weekly', '--3p-5h', '--claude-5h', '--3p-weekly', '--claude-weekly', '--tier', '--label']),
         boolFlags: new Set(['--quiet']),
@@ -2991,12 +2995,14 @@ async function main() {
       for (const rawU of rawUrlOverrides) {
         urlOverrides.push(normalizeBaseUrl(rawU));
       }
+      const dedupedUrls = [...new Set(urlOverrides)];
+      urlOverrides.length = 0;
+      urlOverrides.push(...dedupedUrls);
       if (urlOverrides.length > 1 && action !== 'sync') {
-        const uniqueUrls = [...new Set(urlOverrides)];
-        if (uniqueUrls.length > 1) {
-          throw new Error('Conflicting options: multiple --url flags are only supported with "agy-family master sync".');
-        }
-        urlOverrides.length = 1;
+        throw new Error('Conflicting options: multiple --url flags are only supported with "agy-family master sync".');
+      }
+      if (urlOverrides.length > 1 && adminKeyOverride) {
+        throw new Error('Conflicting options: --admin-key cannot be combined with multiple --url flags.');
       }
     } catch (err) {
       console.error(`Error: ${err.message}`);
@@ -3209,6 +3215,20 @@ async function main() {
             continue;
           }
           const resolvedItem = resolveBoardMaster({ url: u, reg: hostReg });
+          if (resolvedItem.status === 'ambiguous-legacy') {
+            if (hostReg.hosts.length >= 2) {
+              withClientConfigLock(homedir(), () => freezeLegacyMasterIfAmbiguous({ hostCount: hostReg.hosts.length }));
+            }
+            if (!silentDetachedBatch) {
+              failed = true;
+              if (!isQuiet) {
+                console.error(
+                  `[${matched?.id || u}] Legacy master binding is ambiguous and will not be sent. Run "agy-family master bind --group ${matched?.id || '<group>'}" or "agy-family master unlink --legacy".`,
+                );
+              }
+            }
+            continue;
+          }
           if (!resolvedItem.binding) {
             if (!silentDetachedBatch) {
               failed = true;
@@ -3420,7 +3440,7 @@ async function main() {
         explicitAdminKey: Boolean(adminKeyOverride),
         hostId: host?.id || '',
         force: parsedAction.bools.has('--force') || parsedAction.bools.has('-f'),
-        probeLive: true,
+        probeLive: !isNoProbe,
         noHook: parsedAction.bools.has('--no-hook'),
         initialSnapshot,
       });
@@ -3529,7 +3549,7 @@ async function main() {
       for (const b of unregisteredMasters) {
         console.log(`    ${b.hostId || b.url} (unlinked) -> ${formatMasterBindingLabel(b, allMasters)}`);
       }
-      for (const b of allMasters.filter((x) => !x.url && x.ambiguous)) {
+      for (const b of allMasters.filter((x) => !x.url && isMasterBindingAmbiguous(x, hostReg.hosts.length))) {
         console.log(`    legacy (unassigned) -> ${formatMasterBindingLabel(b, allMasters)}`);
       }
     }
@@ -3747,7 +3767,11 @@ async function main() {
         },
       });
       if (!res.removed) {
-        console.log(selector ? formatHostSelectorError(selector) : 'Local host config: not configured.');
+        if (selector) {
+          console.error(formatHostSelectorError(selector));
+          process.exit(1);
+        }
+        console.log('Local host config: not configured.');
         return;
       }
       if (res.nextActive) {

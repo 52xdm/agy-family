@@ -2,24 +2,28 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { clientConfigDir } from '../packages/cli/src/client-state.mjs';
+import { clientConfigDir, joinFamilyBoard, readClientMemberships } from '../packages/cli/src/client-state.mjs';
 import {
   findMatchingHostEntries,
   readHostsRegistry,
+  removeHostEntry,
   resolveHostEntry,
   resolveHostStateDir,
   upsertHostEntry,
 } from '../packages/cli/src/host.mjs';
 import { handlePreInvocation, handleStop, installAntigravityIntegration } from '../packages/cli/src/hook.mjs';
 import {
+  encodeInviteUri,
   extractLocalSubscriptionQuota,
   hashEmailSha256,
   ingestStatusLineQuotaPayload,
+  isMasterBindingAmbiguous,
+  listQuotaProfiles,
   masterConfigPath,
   readMasterRegistry,
   renameFileAtomic,
@@ -410,10 +414,13 @@ test('portable: parsed flags, no-host unlink guard, silentBg validation, late-co
     later = gate.then(() => withSqliteFileLock(lockFile, () => { ran = true; }, { busyTimeoutMs: 100, busyRetries: 0 }));
   });
   const ext = new DatabaseSync(lockFile);
-  ext.exec('BEGIN IMMEDIATE;');
-  release();
-  await assert.rejects(later, /database is locked/i);
-  ext.close();
+  try {
+    ext.exec('BEGIN IMMEDIATE;');
+    release();
+    await assert.rejects(later, /database is locked/i);
+  } finally {
+    ext.close();
+  }
   assert.equal(ran, false);
 
   // 5) withQuotaProfileLock preserves symlink guard (POSIX)
@@ -424,4 +431,94 @@ test('portable: parsed flags, no-host unlink guard, silentBg validation, late-co
     symlinkSync(join(symHome, 'target.db'), join(cfgDir, 'quota-profiles.lock.db'));
     assert.throws(() => withQuotaProfileLock(symHome, () => {}), /Unsafe quota profile lock/i);
   }
+});
+
+test('portable round-2 hardening: duplicate boardTitle ambiguity, unscoped whitelist, sole-host no-host freeze, lock path canonicalization, and join Branch-1 auth prune', async (t) => {
+  // 1) Duplicate boardTitle must never silently pick host[0]; exact id beats boardTitle on earlier host.
+  const home = makeTempHome(t, 'agf-port-r2-');
+  upsertHostEntry({ id: 'board-a', url: 'https://a.example', adminKey: 'k-a', boardTitle: 'Antigravity 家庭组' }, { home });
+  upsertHostEntry({ id: 'board-b', url: 'https://b.example', adminKey: 'k-b', boardTitle: 'Antigravity 家庭组' }, { home });
+  assert.equal(resolveHostEntry('Antigravity 家庭组', { home }), null);
+  assert.equal(findMatchingHostEntries('Antigravity 家庭组', { home }).length, 2);
+  const ambUnlink = await runCli(home, ['host', 'unlink', '--group', 'Antigravity 家庭组']);
+  assert.equal(ambUnlink.ok, false);
+  assert.equal(readHostsRegistry({ home }).hosts.length, 2);
+
+  upsertHostEntry({ id: 'unique-id', url: 'https://c.example', adminKey: 'k-c', boardTitle: 'Other' }, { home });
+  upsertHostEntry({ id: 'board-a', url: 'https://a.example', adminKey: 'k-a', boardTitle: 'unique-id' }, { home });
+  assert.equal(resolveHostEntry('unique-id', { home })?.id, 'unique-id');
+
+  // 2) isMasterBindingAmbiguous matches resolveMasterConfigForBoard whitelist when unscopedOrigin is omitted,
+  //    and sole-host unlink / force-repoint freezes & preserves unconfirmed preview `no-host` entries.
+  assert.equal(isMasterBindingAmbiguous({ emailHash: HASH_X }, 1), true);
+  assert.equal(isMasterBindingAmbiguous({ emailHash: HASH_X, unscopedOrigin: 'legacy' }, 1), false);
+  assert.equal(isMasterBindingAmbiguous({ emailHash: HASH_X, unscopedOrigin: 'no-host-verified' }, 1), false);
+
+  const homeUnlink = makeTempHome(t, 'agf-port-r2-nh-');
+  upsertHostEntry({ id: 'sole', url: 'https://sole.example', adminKey: 'k-s' }, { home: homeUnlink });
+  writeFileSync(masterConfigPath(homeUnlink), JSON.stringify({ version: 2, bindings: [{ emailHash: HASH_Y, unscopedOrigin: 'no-host' }] }));
+  const rmRes = removeHostEntry('sole', { home: homeUnlink });
+  assert.equal(rmRes.masterSync?.removed, null);
+  assert.equal(rmRes.masterSync?.markedAmbiguous?.ambiguous, true);
+  assert.equal(readMasterRegistry({ home: homeUnlink }).bindings[0]?.ambiguous, true);
+
+  const homeRepoint = makeTempHome(t, 'agf-port-r2-rp-');
+  upsertHostEntry({ id: 'sole', url: 'https://sole.example', adminKey: 'k-s' }, { home: homeRepoint });
+  writeFileSync(masterConfigPath(homeRepoint), JSON.stringify({ version: 2, bindings: [{ emailHash: HASH_Y, unscopedOrigin: 'no-host' }] }));
+  const upRes = upsertHostEntry({ id: 'sole', url: 'https://new.example', adminKey: 'k-n' }, { home: homeRepoint });
+  assert.equal(upRes.masterSync?.removed, null);
+  assert.equal(upRes.masterSync?.markedAmbiguous?.ambiguous, true);
+  assert.equal(readMasterRegistry({ home: homeRepoint }).bindings[0]?.ambiguous, true);
+
+  // 3) withSqliteFileLock canonicalizes relative vs absolute lock paths for re-entrancy.
+  const absLock = join(home, 'canon.lock.db');
+  const relLock = relative(process.cwd(), absLock);
+  let nestedRan = false;
+  withSqliteFileLock(absLock, () => {
+    withSqliteFileLock(relLock, () => {
+      nestedRan = true;
+    }, { busyTimeoutMs: 100, busyRetries: 0 });
+  });
+  assert.equal(nestedRan, true);
+
+  // 4) master status rejects unimplemented --json; master sync rejects --admin-key with multiple distinct --url.
+  const badJson = await runCli(home, ['master', 'status', '--json', '--no-probe']);
+  assert.equal(badJson.ok, false);
+  const badMultiKey = await runCli(home, [
+    'master', 'sync', '--url', 'https://a.example', '--url', 'https://b.example', '--admin-key', 'k-a', '--no-probe',
+  ]);
+  assert.equal(badMultiKey.ok, false);
+  assert.match(badMultiKey.stderr, /--admin-key/);
+
+  // 5) joinFamilyBoard Branch 1 (same-board replace with --force evicting cross-board seat) prunes departed quota-profiles.
+  const homeJoin = makeTempHome(t, 'agf-port-r2-join-');
+  const profRoot = join(clientConfigDir(homeJoin), 'quota-profiles');
+  const sessDir = join(profRoot, 'session-11111111111111111111111111111111');
+  mkdirSync(join(sessDir, '.gemini'), { recursive: true });
+  writeFileSync(
+    join(profRoot, `${HASH_Y}.json`),
+    JSON.stringify({ id: 'session-11111111111111111111111111111111', emailHash: HASH_Y, maskedEmail: 'ma***@example.test', authorizedAt: Date.now() }),
+  );
+  const stubFetch = (memberId, expectedEmailHash) => async () =>
+    new Response(JSON.stringify({ authenticated: true, memberId, memberName: memberId, expectedEmailHash }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  await joinFamilyBoard(
+    encodeInviteUri({ url: 'https://a.example', token: 'tok-a1', memberName: 'A' }),
+    { home: homeJoin, fetchFn: stubFetch('mem_a', HASH_X) },
+  );
+  await joinFamilyBoard(
+    encodeInviteUri({ url: 'https://b.example', token: 'tok-b1', memberName: 'B' }),
+    { home: homeJoin, fetchFn: stubFetch('mem_b', HASH_Y) },
+  );
+  assert.equal(readClientMemberships(homeJoin).memberships.length, 2);
+  assert.deepEqual(listQuotaProfiles({ home: homeJoin }).map((p) => p.emailHash), [HASH_Y]);
+  // Re-join Board A with an unbound invite + --force -> Branch 1 evicts Board B and must prune HASH_Y's profile.
+  await joinFamilyBoard(
+    encodeInviteUri({ url: 'https://a.example', token: 'tok-a2', memberName: 'A' }),
+    { home: homeJoin, forceReplace: true, fetchFn: stubFetch('mem_a', '') },
+  );
+  assert.equal(readClientMemberships(homeJoin).memberships.length, 1);
+  assert.deepEqual(listQuotaProfiles({ home: homeJoin }), []);
 });

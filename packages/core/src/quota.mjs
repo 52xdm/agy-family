@@ -5,7 +5,7 @@
 
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -24,9 +24,9 @@ import {
   writeActiveAccountCache,
 } from './account.mjs';
 import { normalizeBaseUrl, sameBoardUrl } from './invite.mjs';
-import { sleepSyncMs, withSqliteFileLock } from './quiet-sqlite-warning.mjs';
+import { renameFileAtomic, withSqliteFileLock } from './quiet-sqlite-warning.mjs';
 import { normalizeQuotaSource, QUOTA_WINDOWS } from './quota-windows.mjs';
-export { withSqliteFileLock };
+export { renameFileAtomic, withSqliteFileLock };
 import { isCurrentQuotaProfile, quotaProfileEnv } from './quota-profiles.mjs';
 import { readAntigravitySystemCredentialSecret, resolvePowerShellBinary } from './system-credential.mjs';
 
@@ -130,27 +130,6 @@ function readJsonSafe(filePath) {
     return JSON.parse(readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
   } catch {
     return null;
-  }
-}
-
-const WIN32_RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
-export function renameFileAtomic(
-  src,
-  dest,
-  { platform = process.platform, renameFn = renameSync, sleepFn = sleepSyncMs, maxRetries = 5, baseDelayMs = 20 } = {},
-) {
-  let attempt = 0;
-  for (;;) {
-    try {
-      renameFn(src, dest);
-      return;
-    } catch (err) {
-      if (platform !== 'win32' || !WIN32_RENAME_RETRY_CODES.has(err?.code) || attempt >= maxRetries) {
-        throw err;
-      }
-      sleepFn(baseDelayMs * (1 << attempt));
-      attempt += 1;
-    }
   }
 }
 
@@ -479,7 +458,7 @@ export function reconcileMasterBeforeHostAdd({
     }
     if (!b.url && !b.ambiguous) {
       if (isReplacingUrl) {
-        if (prevCount <= 1) {
+        if (prevCount <= 1 && !isMasterBindingAmbiguous(b, prevCount)) {
           removed = b;
           changed = true;
           continue;
@@ -550,7 +529,7 @@ export function reconcileMasterBeforeHostRemove({
       continue;
     }
     if (!b.url && !b.ambiguous) {
-      if (prevCount >= 2) {
+      if (prevCount >= 2 || isMasterBindingAmbiguous(b, prevCount)) {
         const frozen = freezeBinding(b);
         nextBindings.push(frozen);
         markedAmbiguous = frozen;
@@ -668,7 +647,7 @@ export function isMasterBindingAmbiguous(binding, hostCount = 0) {
   if (binding.ambiguous) return true;
   if (binding.url) return false;
   const count = Number(hostCount) || 0;
-  return count >= 2 || (count >= 1 && binding.unscopedOrigin === 'no-host');
+  return count >= 2 || (count >= 1 && binding.unscopedOrigin !== 'legacy' && binding.unscopedOrigin !== 'no-host-verified');
 }
 
 export function formatMasterBindingLabel(binding, allBindings = []) {

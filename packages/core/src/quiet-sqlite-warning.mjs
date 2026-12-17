@@ -2,9 +2,9 @@
 // without hiding any other warnings. Must run before lazily loading node:sqlite.
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { chmodSync, mkdirSync } from 'node:fs';
+import { chmodSync, mkdirSync, renameSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 
 let cachedSqlite = null;
 
@@ -50,6 +50,27 @@ export function sleepSyncMs(ms) {
   if (ms > 0) Atomics.wait(SLEEP_BUF, 0, 0, ms);
 }
 
+const WIN32_RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+export function renameFileAtomic(
+  src,
+  dest,
+  { platform = process.platform, renameFn = renameSync, sleepFn = sleepSyncMs, maxRetries = 5, baseDelayMs = 20 } = {},
+) {
+  let attempt = 0;
+  for (;;) {
+    try {
+      renameFn(src, dest);
+      return;
+    } catch (err) {
+      if (platform !== 'win32' || !WIN32_RENAME_RETRY_CODES.has(err?.code) || attempt >= maxRetries) {
+        throw err;
+      }
+      sleepFn(baseDelayMs * (1 << attempt));
+      attempt += 1;
+    }
+  }
+}
+
 const lockContext = new AsyncLocalStorage();
 const heldLocks = new Map(); // key -> { promise, token }
 
@@ -67,12 +88,14 @@ function isSqliteBusyError(err) {
 // Unrelated concurrent async callers in the same process wait on the holder instead of interleaving.
 // Only falls back to unlocked execution when `node:sqlite` is unavailable; retries SQLITE_BUSY briefly and throws instead of failing open.
 export function withSqliteFileLock(lockPath, run, { busyTimeoutMs = 5000, busyRetries = 1, retryDelayMs = 300 } = {}) {
-  const key = String(lockPath || '');
+  const rawPath = String(lockPath || '');
+  const resolvedPath = rawPath ? resolve(rawPath) : '';
+  const key = process.platform === 'win32' ? resolvedPath.toLowerCase() : resolvedPath;
   const activeMap = lockContext.getStore();
   const held = heldLocks.get(key);
   if (held && activeMap?.get(key) === held.token) return run();
   if (held) {
-    return held.promise.then(() => withSqliteFileLock(key, run, { busyTimeoutMs, busyRetries, retryDelayMs }));
+    return held.promise.then(() => withSqliteFileLock(resolvedPath, run, { busyTimeoutMs, busyRetries, retryDelayMs }));
   }
   let DatabaseSync;
   try {
@@ -81,14 +104,14 @@ export function withSqliteFileLock(lockPath, run, { busyTimeoutMs = 5000, busyRe
     if (isMissingSqliteModuleError(err)) return run();
     throw err;
   }
-  const dir = dirname(key);
+  const dir = dirname(resolvedPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   let db = null;
   for (let attempt = 0; ; attempt += 1) {
     try {
-      db = new DatabaseSync(key);
+      db = new DatabaseSync(resolvedPath);
       try {
-        chmodSync(key, 0o600);
+        chmodSync(resolvedPath, 0o600);
       } catch {
         // Ignore chmod failures on non-POSIX systems.
       }

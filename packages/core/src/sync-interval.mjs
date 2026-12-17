@@ -3,9 +3,11 @@
 // file to throttle auto-sync. A local CLI flag never overrides the board interval.
 // Until a sync response has been saved (offline, or not synced yet), the interval is 180s.
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { renameFileAtomic } from './quiet-sqlite-warning.mjs';
 import {
   clampSyncIntervalSeconds,
   DEFAULT_SYNC_INTERVAL_SECONDS,
@@ -23,15 +25,24 @@ export function syncSchedulePath(home = homedir(), stateDir = '') {
 }
 
 function writeJsonAtomic(filePath, data) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.tmp`;
+  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(data)}\n`, { encoding: 'utf8', mode: 0o600 });
   try {
     chmodSync(tmp, 0o600);
   } catch {
     // Ignore chmod errors on non-POSIX systems.
   }
-  renameSync(tmp, filePath);
+  try {
+    renameFileAtomic(tmp, filePath);
+  } catch (err) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      // Ignore temp cleanup errors.
+    }
+    throw err;
+  }
   try {
     chmodSync(filePath, 0o600);
   } catch {

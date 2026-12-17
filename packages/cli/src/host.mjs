@@ -11,7 +11,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -217,10 +216,10 @@ function writeHostsRegistry(registry, { home = homedir() } = {}) {
 }
 
 export function upsertHostEntry(entry, { home = homedir(), setActive = true, syncMaster = true } = {}) {
-  if (String(entry?.url || '').trim()) {
-    normalizeBaseUrl(entry.url);
-  }
-  const norm = normalizeHostEntry(entry);
+  const normalizedEntry = String(entry?.url || '').trim()
+    ? { ...entry, url: normalizeBaseUrl(entry.url) }
+    : entry;
+  const norm = normalizeHostEntry(normalizedEntry);
   if (!norm) throw new Error('Invalid host entry.');
   return withClientConfigLock(home, () => {
     const reg = readHostsRegistry({ home });
@@ -280,7 +279,7 @@ export function upsertHostEntry(entry, { home = homedir(), setActive = true, syn
       reg.hosts.push(merged);
     }
 
-    if (setActive || !reg.active || (prevEntry && !replacedUrl && reg.active === prevEntry.id)) {
+    if (setActive || !reg.active || (prevEntry && reg.active === prevEntry.id)) {
       reg.active = merged.id;
     }
     const registryPath = writeHostsRegistry(reg, { home });
@@ -314,15 +313,16 @@ export function findMatchingHostEntries(selector = '', { home = homedir() } = {}
   if (!q || reg.hosts.length === 0) return [];
   const low = q.toLowerCase().replace(/\/+$/, '');
   const indexed = reg.hosts.map((h, idx) => ({ entry: h, index: idx + 1 }));
-  const exact = indexed.filter(
+  const exactUnique = indexed.filter(
     ({ entry: h }) =>
       h.id.toLowerCase() === low ||
       String(h.name || '').toLowerCase() === low ||
       String(h.workerName || '').toLowerCase() === low ||
-      String(h.boardTitle || '').trim().toLowerCase() === low ||
       String(h.url || '').toLowerCase().replace(/\/+$/, '') === low,
   );
-  if (exact.length > 0) return exact;
+  if (exactUnique.length > 0) return exactUnique;
+  const exactTitle = indexed.filter(({ entry: h }) => String(h.boardTitle || '').trim().toLowerCase() === low);
+  if (exactTitle.length > 0) return exactTitle;
   return indexed.filter(
     ({ entry: h }) =>
       h.id.toLowerCase().includes(low) ||
@@ -346,15 +346,18 @@ export function resolveHostEntry(selector = '', { home = homedir() } = {}) {
     if (idx >= 0 && idx < reg.hosts.length) return reg.hosts[idx];
   }
   const low = q.toLowerCase().replace(/\/+$/, '');
-  const exact = reg.hosts.find(
+  const exactUnique = reg.hosts.find(
     (h) =>
       h.id.toLowerCase() === low ||
       String(h.name || '').toLowerCase() === low ||
       String(h.workerName || '').toLowerCase() === low ||
-      String(h.boardTitle || '').trim().toLowerCase() === low ||
       String(h.url || '').toLowerCase() === low,
   );
-  if (exact) return exact;
+  if (exactUnique) return exactUnique;
+
+  const exactTitle = reg.hosts.filter((h) => String(h.boardTitle || '').trim().toLowerCase() === low);
+  if (exactTitle.length === 1) return exactTitle[0];
+  if (exactTitle.length > 1) return null;
 
   const partial = reg.hosts.filter(
     (h) =>

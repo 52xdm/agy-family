@@ -1506,7 +1506,7 @@ test('multi-master: review-6386732949 regressions (statusline isolation, primary
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(localQuotaCachePath(d7.home), 'utf8')).accounts || {}), [HASH_X]);
 });
 
-test('round-10 regression: unified upfront lock commit across cache contention, master unlink, host unlink, and host link --force', async (t) => {
+test('round-10 regression: unified upfront lock commit across cache contention, master unlink, host unlink, and host link --force', { skip: process.platform === 'win32' }, async (t) => {
   const { DatabaseSync } = await import('node:sqlite');
   const readState = (home) => {
     const raw = existsSync(masterConfigPath(home)) ? JSON.parse(readFileSync(masterConfigPath(home), 'utf8')) : null;
@@ -1635,5 +1635,23 @@ test('round-10 regression: unified upfront lock commit across cache contention, 
     assert.equal(retry.ok, true);
     assert.equal(readHostsRegistry({ home: d.home }).hosts.find((h) => h.id === 'board-y')?.url, bz.url);
     assert.deepEqual(readState(d.home), { bindings: [['board-x', 'X']], auth: ['X'], cache: ['X'] });
+  }
+
+  // 5) sync --group 1 resolves 1-based master-only host cleanly even when both board URLs contain digit "1" (127.0.0.1),
+  //    and master bind --no-probe saves binding without launching agy.
+  {
+    const { d, bx } = await setupPair('r10-num-sync');
+    const sync1 = await d.cli(['sync', '--group', '1', '--no-probe'], { allowFail: true });
+    assert.equal(sync1.ok, true, sync1.stderr);
+    const snapX = await bx.overview();
+    assert.equal(snapX.masterSubscriptionQuota?.gemini?.weeklyPct, 71);
+
+    const dNp = makeDevice(t, 'r10-noprobe');
+    const bz = await startBoard(t, 'Z', 'fixture-z-noprobe');
+    await dNp.cli(['host', 'link', '--name', 'board-z', '--url', bz.url, '--admin-key', bz.adminKey]);
+    const bindNp = await dNp.cli(['master', 'bind', '--group', 'board-z', '--email', EMAIL_X, '--no-hook', '--no-probe']);
+    assert.equal(bindNp.ok, true, bindNp.stderr);
+    assert.equal(JSON.parse(readFileSync(masterConfigPath(dNp.home), 'utf8')).bindings[0]?.emailHash, HASH_X);
+    assert.equal((await bz.overview()).masterSubscriptionQuota?.configured ?? false, false);
   }
 });

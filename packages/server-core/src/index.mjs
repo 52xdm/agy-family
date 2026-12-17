@@ -17,7 +17,7 @@ import { handleAdminRoute } from './routes/admin.mjs';
 import { createAuthHelpers, handleAuthRoute } from './routes/auth.mjs';
 import { handleSyncRoute } from './routes/sync.mjs';
 import { checkLatestRelease } from './release-check.mjs';
-import { ensureSchemaVersioned } from './schema.mjs';
+import { ensureSchemaVersioned, pruneStaleRecords } from './schema.mjs';
 import {
   buildBoardCsv,
   buildBoardPayload,
@@ -98,7 +98,7 @@ export function createApp({
 
       // Lightweight isolate-cached latest release check (zero D1 writes)
       if (request.method === 'GET' && path === '/api/release/latest') {
-        const settings = await loadSettings(db, envDefaults);
+        const settings = await loadSettings(db, envDefaults, { includePricing: false });
         const access = await auth.requireBoardAccess(request, url, settings, now);
         if (!access.ok) return access.response;
         const force = url.searchParams.get('force') === '1' && Boolean(access.viewer?.isAdmin);
@@ -146,7 +146,7 @@ export function createApp({
 
       // Dashboard Shell HTML
       if (request.method === 'GET' && path === '/') {
-        const settings = await loadSettings(db, envDefaults);
+        const settings = await loadSettings(db, envDefaults, { includePricing: false });
         return htmlRes(renderDashboardHtml({ boardTitle: settings.boardTitle }));
       }
 
@@ -166,7 +166,15 @@ export function createApp({
         const source = USAGE_SOURCES.includes(url.searchParams.get('source'))
           ? url.searchParams.get('source')
           : 'all';
-        const board = await buildBoardPayload(db, { period, from, to, source, envDefaults, now });
+        const board = await buildBoardPayload(db, {
+          period,
+          from,
+          to,
+          source,
+          envDefaults,
+          now,
+          preloadedSettings: settings,
+        });
         const payload = { ...board, serverVersion, viewer: access.viewer };
         const effectiveMinClientVersion = resolveEffectiveMinClientVersion(settings.minClientVersion);
         if (effectiveMinClientVersion && access.viewer.authenticated && (access.viewer.isAdmin || access.viewer.memberId)) {
@@ -194,7 +202,15 @@ export function createApp({
         const source = USAGE_SOURCES.includes(url.searchParams.get('source'))
           ? url.searchParams.get('source')
           : 'all';
-        const board = await buildBoardPayload(db, { period, from, to, source, envDefaults, now });
+        const board = await buildBoardPayload(db, {
+          period,
+          from,
+          to,
+          source,
+          envDefaults,
+          now,
+          preloadedSettings: settings,
+        });
         const csv = buildBoardCsv(board);
         const fileTag = period === 'custom' && board.window ? `${board.window.fromDate}_${board.window.toDate}` : period;
         return new Response(csv, {
@@ -224,7 +240,14 @@ export function createApp({
           : from
             ? 'custom'
             : 'today';
-        const detail = await buildMemberDetailPayload(db, memberId, { period, from, to, envDefaults, now });
+        const detail = await buildMemberDetailPayload(db, memberId, {
+          period,
+          from,
+          to,
+          envDefaults,
+          now,
+          preloadedSettings: settings,
+        });
         if (!detail) return jsonRes({ error: 'Member not found.' }, 404, {}, { allowCors: settings.boardAccessMode !== 'cli-only' });
         const effectiveMin = resolveEffectiveMinClientVersion(settings.minClientVersion);
         if (access.viewer.authenticated && (access.viewer.isAdmin || access.viewer.memberId === memberId)) {
@@ -260,4 +283,11 @@ export function createApp({
   };
 }
 
-export { checkOfflineMembersAndAlert, evaluateQuotaProgress, getPeriodWindow, resolveFamilyQuotas, syncServerPricingCache };
+export {
+  checkOfflineMembersAndAlert,
+  evaluateQuotaProgress,
+  getPeriodWindow,
+  pruneStaleRecords,
+  resolveFamilyQuotas,
+  syncServerPricingCache,
+};

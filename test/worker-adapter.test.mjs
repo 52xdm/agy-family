@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { lookupRates } from '../packages/core/src/pricing.mjs';
 import { sha256Hex } from '../packages/server-core/src/crypto.mjs';
-import { SERVER_VERSION } from '../packages/server-core/src/index.mjs';
+import { pruneStaleRecords, SERVER_VERSION } from '../packages/server-core/src/index.mjs';
+import { ensureSchema } from '../packages/server-core/src/schema.mjs';
 import workerEntry, { createD1Adapter } from '../packages/worker/src/index.mjs';
 
 // Realistic Cloudflare D1 binding shim backed by node:sqlite (including d1.batch() + query counters)
@@ -322,4 +324,240 @@ test('#35: D1 adds an empty weekly baseline without replacing existing coverage'
   const row = await db.get('SELECT * FROM quota_pool_changes');
   assert.equal(row.covered_usd, 240);
   assert.equal(row.baseline_json, null);
+});
+
+test('D1 SQL migrations 0001..latest match ensureSchema() tables, columns, and indexes', async (t) => {
+  const migD1 = createMockD1Binding();
+  const schemaD1 = createMockD1Binding();
+  t.after(() => {
+    migD1.close();
+    schemaD1.close();
+  });
+
+  const migDir = new URL('../packages/worker/migrations/', import.meta.url);
+  const files = readdirSync(migDir)
+    .filter((f) => f.endsWith('.sql'))
+    .sort();
+  assert.ok(files.includes('0022_perf_indexes_and_devices.sql'));
+  for (const f of files) {
+    migD1.exec(readFileSync(new URL(f, migDir), 'utf8'));
+  }
+
+  const migAdapter = createD1Adapter(migD1);
+  const schemaAdapter = createD1Adapter(schemaD1);
+  await ensureSchema(schemaAdapter);
+
+  const inspectSchema = async (adapter) => {
+    const tables = (
+      await adapter.all(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      )
+    ).map((r) => r.name);
+    const colsByTable = {};
+    for (const tbl of tables) {
+      const info = await adapter.all(`PRAGMA table_info('${tbl}')`);
+      colsByTable[tbl] = info.map((c) => `${c.name}:${String(c.type || '').toUpperCase()}`).sort();
+    }
+    const indexes = (
+      await adapter.all(
+        "SELECT name, tbl_name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      )
+    ).map((i) => `${i.tbl_name}:${i.name}`);
+    return { tables, colsByTable, indexes };
+  };
+
+  const fromMigrations = await inspectSchema(migAdapter);
+  const fromEnsureSchema = await inspectSchema(schemaAdapter);
+  assert.deepEqual(fromMigrations.tables, fromEnsureSchema.tables);
+  assert.deepEqual(fromMigrations.colsByTable, fromEnsureSchema.colsByTable);
+  assert.deepEqual(fromMigrations.indexes, fromEnsureSchema.indexes);
+});
+
+test('device slot recovery on invite rotation & single-device removal, no-op quota/odometer skip, lookupRates memo, and pruneStaleRecords', async (t) => {
+  const DB = createMockD1Binding();
+  t.after(() => DB.close());
+  const sqlLog = [];
+  const origPrepare = DB.prepare.bind(DB);
+  DB.prepare = (sql) => {
+    sqlLog.push(sql.trim());
+    return origPrepare(sql);
+  };
+
+  const env = { DB, AGY_FAMILY_ADMIN_KEY: 'adm_stage2_test_key' };
+  const adminHeaders = {
+    'X-Admin-Key': env.AGY_FAMILY_ADMIN_KEY,
+    'Content-Type': 'application/json',
+  };
+
+  // 1. Create a member and fill all 8 device slots
+  const createRes = await workerEntry.fetch(
+    new Request('https://board.example/api/admin/members', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ name: 'Alice', role: 'manager' }),
+    }),
+    env,
+  );
+  assert.equal(createRes.status, 201);
+  const created = await createRes.json();
+  const memberId = created.member.id;
+  let memberToken = created.token;
+
+  const baseNow = Date.now();
+  const hourMs = Math.floor(baseNow / 3_600_000) * 3_600_000;
+  for (let i = 1; i <= 8; i++) {
+    const syncRes = await workerEntry.fetch(
+      new Request('https://board.example/api/sync', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${memberToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          deviceId: `device_slot_000${i}`,
+          client: { kind: 'cli', version: SERVER_VERSION, platform: 'darwin' },
+          buckets: i === 1
+            ? [{ hourMs, source: 'cli', model: 'gemini-4-hydrogen', inputTokens: 1000, outputTokens: 200, cacheReadTokens: 0, steps: 1, estUsd: 0.003 }]
+            : [],
+          odometer: { dbFiles: 1, allTimeSteps: 1, allTimeTokens: 1200 },
+        }),
+      }),
+      env,
+    );
+    assert.equal(syncRes.status, 200);
+  }
+
+  // 9th device hits 429 device limit
+  const ninthBlocked = await workerEntry.fetch(
+    new Request('https://board.example/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${memberToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: 'device_slot_0009',
+        client: { kind: 'cli', version: SERVER_VERSION, platform: 'darwin' },
+        buckets: [],
+      }),
+    }),
+    env,
+  );
+  assert.equal(ninthBlocked.status, 429);
+
+  // Surgical single-device removal frees 1 slot without rotating the token
+  const delOne = await workerEntry.fetch(
+    new Request(`https://board.example/api/admin/members/${memberId}/devices/device_slot_0008`, {
+      method: 'DELETE',
+      headers: adminHeaders,
+    }),
+    env,
+  );
+  assert.equal(delOne.status, 200);
+  const ninthAllowed = await workerEntry.fetch(
+    new Request('https://board.example/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${memberToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: 'device_slot_0009',
+        client: { kind: 'cli', version: SERVER_VERSION, platform: 'darwin' },
+        buckets: [],
+      }),
+    }),
+    env,
+  );
+  assert.equal(ninthAllowed.status, 200);
+
+  // Invite rotation clears all 8 active device slots while keeping historical usage_buckets intact
+  const rotRes = await workerEntry.fetch(
+    new Request(`https://board.example/api/admin/members/${memberId}/rotate`, {
+      method: 'POST',
+      headers: adminHeaders,
+    }),
+    env,
+  );
+  assert.equal(rotRes.status, 200);
+  const rotated = await rotRes.json();
+  assert.equal(rotated.clearedDevices, true);
+  memberToken = rotated.token;
+
+  const tenthAllowed = await workerEntry.fetch(
+    new Request('https://board.example/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${memberToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: 'device_slot_0010',
+        client: { kind: 'cli', version: SERVER_VERSION, platform: 'win32' },
+        buckets: [],
+        odometer: { dbFiles: 2, allTimeSteps: 5, allTimeTokens: 5000 },
+        subscriptionQuota: {
+          planTier: 'PRO',
+          observedAt: baseNow,
+          buckets: {
+            'gemini-weekly': { remainingFraction: 0.85, resetAt: baseNow + 86_400_000, observedAt: baseNow, source: 'agy-usage' },
+          },
+        },
+      }),
+    }),
+    env,
+  );
+  assert.equal(tenthAllowed.status, 200);
+  const tenthBody = await tenthAllowed.json();
+  assert.equal(tenthBody.masterQuotaUpdated, true);
+
+  // Historical usage from device_slot_0001 is still preserved on the board
+  const boardRes = await workerEntry.fetch(new Request('https://board.example/api/board?period=today'), env);
+  const boardJson = await boardRes.json();
+  assert.equal(boardJson.members[0].steps, 1);
+
+  // 2. Identical 0-bucket heartbeat with unchanged cached subscriptionQuota skips quota/odometer/auth_failures writes
+  sqlLog.length = 0;
+  const noopRes = await workerEntry.fetch(
+    new Request('https://board.example/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${memberToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: 'device_slot_0010',
+        client: { kind: 'cli', version: SERVER_VERSION, platform: 'win32' },
+        buckets: [],
+        odometer: { dbFiles: 2, allTimeSteps: 5, allTimeTokens: 5000 },
+        subscriptionQuota: {
+          planTier: 'PRO',
+          observedAt: baseNow,
+          buckets: {
+            'gemini-weekly': { remainingFraction: 0.85, resetAt: baseNow + 86_400_000, observedAt: baseNow, source: 'agy-usage' },
+          },
+        },
+      }),
+    }),
+    env,
+  );
+  assert.equal(noopRes.status, 200);
+  const noopBody = await noopRes.json();
+  assert.equal(noopBody.masterQuotaUpdated, false);
+  assert.equal(sqlLog.some((s) => s.includes('INSERT INTO subscription_quotas')), false);
+  assert.equal(sqlLog.some((s) => s.includes('INSERT INTO device_odometers')), false);
+  assert.equal(sqlLog.some((s) => s.includes('DELETE FROM auth_failures')), false);
+
+  // 3. pruneStaleRecords cleans expired/ancient rows while preserving active data
+  const db = createD1Adapter(DB);
+  await db.run('INSERT INTO web_tickets (ticket_hash, member_id, scope, expires_at, created_at) VALUES (?, ?, ?, ?, ?)', [
+    'expired_t',
+    memberId,
+    'member',
+    baseNow - 1000,
+    baseNow - 60_000,
+  ]);
+  await db.run('INSERT INTO alert_log (alert_key, kind, summary, sent_at) VALUES (?, ?, ?, ?)', [
+    'old_alert',
+    'test',
+    'old',
+    baseNow - 90 * 86_400_000,
+  ]);
+  await pruneStaleRecords(db, { now: baseNow });
+  assert.equal(await db.get("SELECT ticket_hash FROM web_tickets WHERE ticket_hash = 'expired_t'"), null);
+  assert.equal(await db.get("SELECT alert_key FROM alert_log WHERE alert_key = 'old_alert'"), null);
+  assert.notEqual(await db.get('SELECT member_id FROM usage_buckets WHERE member_id = ?', [memberId]), null);
+
+  // 4. lookupRates memoization preserves Tier 1 > Tier 2 > Tier 3 & fallback vs non-fallback semantics
+  const custom = { 'gemini-4-hydrogen': { input: 9.5, output: 19.0, cacheRead: 0.5 } };
+  const cache = { version: 1, source: 'models.dev', rates: { 'gemini-4-hydrogen': { input: 1.5, output: 7.5, cacheRead: 0.075 } } };
+  assert.equal(lookupRates('gemini-4-hydrogen', { customPricing: custom, pricingCache: cache, useLocalSources: false }).input, 9.5);
+  assert.equal(lookupRates('gemini-4-hydrogen', { customPricing: null, pricingCache: cache, useLocalSources: false }).input, 1.5);
+  assert.equal(lookupRates('totally-unlisted-9999', { useLocalSources: false, fallback: false }), null);
+  assert.equal(lookupRates('totally-unlisted-9999', { useLocalSources: false, fallback: true }).isFallback, true);
 });

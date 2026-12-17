@@ -5,6 +5,7 @@ import { isHostedUsageSource, normalizeUsageSource } from '../../../core/src/usa
 import { MAX_BUCKET_AGE_MS, MAX_BUCKETS_PER_SYNC } from '../../../core/src/buckets.mjs';
 import { estimateUsageUsd, isKnownModelRate } from '../../../core/src/pricing.mjs';
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
+import { QUOTA_WINDOWS } from '../../../core/src/quota-windows.mjs';
 import { clampSyncIntervalSeconds } from '../../../core/src/sync-interval-policy.mjs';
 import { safeVersion } from '../../../core/src/version-recovery.mjs';
 import { randomId, sha256Hex } from '../crypto.mjs';
@@ -64,6 +65,40 @@ import {
 import { acceptedCoverage, invalidateWeeklyBaselines, recordCoveredWatermarks, recordPoolChanges } from '../usage-coverage.mjs';
 import { sendDedupedAlert } from '../webhooks.mjs';
 import { matchesNativeFork, nativeForkUpgrade } from '../native-fork-upgrade.mjs';
+
+function isSubscriptionQuotaRowNoOp(existingRow, scope, memberId, norm) {
+  if (!existingRow || existingRow.scope !== scope) return false;
+  if (memberId && existingRow.member_id !== memberId) return false;
+  const rowObs = Number(existingRow.observed_at) || 0;
+  const inObs = Number(norm.observedAt) || 0;
+  if (inObs >= rowObs) {
+    if (norm.accountLabel && (existingRow.account_label || '') !== norm.accountLabel) return false;
+    if (norm.planTier && (existingRow.plan_tier || '') !== norm.planTier) return false;
+    if ((existingRow.source || '') !== (norm.source || 'sync')) return false;
+  }
+  const wantVerified = norm.verified ? 1 : 0;
+  for (const { id, field, column } of QUOTA_WINDOWS) {
+    const pct = norm[field + 'Pct'];
+    if (pct == null) continue;
+    const exPct = existingRow[column + '_pct'];
+    if (exPct == null) return false;
+    const exWinObs = Number(existingRow[column + '_observed_at'] ?? rowObs) || 0;
+    const inWinObs = Number(norm.windowObservedAt?.[id] ?? inObs) || 0;
+    if (inWinObs > exWinObs) return false;
+    if (inWinObs === exWinObs) {
+      if (Number(exPct) !== pct) return false;
+      const exReset = existingRow[column + '_reset_at'] != null ? Number(existingRow[column + '_reset_at']) : null;
+      const inReset = norm[field + 'ResetAt'] != null ? Number(norm[field + 'ResetAt']) : null;
+      if (exReset !== inReset) return false;
+      const wantProvider = norm.source === 'manual' ? 'manual' : norm.windowSource?.[id] || '';
+      if (wantProvider && (existingRow[column + '_provider'] || '') !== wantProvider) return false;
+      if (existingRow[column + '_verified'] != null && Number(existingRow[column + '_verified']) !== wantVerified) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
 
 export async function handleSyncRoute({ request, path, now, ctx }) {
   const { db, publicBaseUrl, envDefaults, fetchFn, auth } = ctx;
@@ -374,20 +409,14 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     const preReadSpecs = [
       {
         key: 'knownDevices',
-        sql: `SELECT DISTINCT device_id FROM (
-           SELECT device_id FROM device_odometers WHERE member_id = ?
-           UNION
-           SELECT device_id FROM usage_buckets WHERE member_id = ?
-           UNION
-           SELECT device_id FROM member_devices WHERE member_id = ?
-         )`,
-        params: [member.id, member.id, member.id],
+        sql: 'SELECT device_id FROM member_devices WHERE member_id = ?',
+        params: [member.id],
       },
     ];
     if (clientVersion) {
       preReadSpecs.push({
         key: 'prevDev',
-        sql: `SELECT d.client_kind, d.client_version, b.blocked_at, b.block_revision, b.success_at, b.success_version FROM (SELECT ? AS member_id, ? AS device_id) k
+        sql: `SELECT d.client_kind, d.client_version, d.downgraded_at, b.blocked_at, b.block_revision, b.success_at, b.success_version FROM (SELECT ? AS member_id, ? AS device_id) k
            LEFT JOIN member_devices d USING (member_id, device_id)
            LEFT JOIN device_version_state b USING (member_id, device_id)`,
         params: [member.id, deviceId],
@@ -522,7 +551,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     );
     let isHostedDedupUpgrade = false;
     let canRebaselineHostedBuckets = false;
-    let cachedPriorDowngrade = null;
+    let cachedPriorDowngrade = observation?.downgraded_at ? true : null;
     const hasPriorDowngrade = async () => {
       if (cachedPriorDowngrade !== null) return cachedPriorDowngrade;
       const row = await db.get(
@@ -775,27 +804,42 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         }
       }
 
-      writeStmts.push({
-        sql: resetNativeOdometer ? REBASELINE_NATIVE_ODOMETER_SQL : isOrcaExclusionUpgrade && prevOdo
-          ? REBASELINE_ODOMETER_FULL_SQL
-          : shouldRebaselineOdometer
-            ? REBASELINE_ODOMETER_SQL
-            : UPSERT_ODOMETER_SQL,
-        params: [
-          member.id,
-          deviceId,
-          dbFiles,
-          allTimeSteps,
-          allTimeTokens,
-          dbFiles,
-          allTimeSteps,
-          allTimeTokens,
-          normalizedBuckets.length > 0 ? now : null,
-          sessEval.nextJson,
-          now,
-          ...(resetNativeOdometer ? [maxDb, maxSteps, prevOdo.max_all_time_tokens] : []),
-        ],
-      });
+      const isNoOpHeartbeatOdometer = Boolean(
+        !resetNativeOdometer &&
+          !shouldRebaselineOdometer &&
+          prevOdo &&
+          normalizedBuckets.length === 0 &&
+          dbFiles === Number(prevOdo.last_db_files) &&
+          allTimeSteps === Number(prevOdo.last_all_time_steps) &&
+          allTimeTokens === Number(prevOdo.last_all_time_tokens) &&
+          dbFiles <= Number(prevOdo.max_db_files) &&
+          allTimeSteps <= Number(prevOdo.max_all_time_steps) &&
+          allTimeTokens <= Number(prevOdo.max_all_time_tokens) &&
+          (sessEval.nextJson == null || sessEval.nextJson === prevOdo.session_watermarks_json),
+      );
+      if (!isNoOpHeartbeatOdometer) {
+        writeStmts.push({
+          sql: resetNativeOdometer ? REBASELINE_NATIVE_ODOMETER_SQL : isOrcaExclusionUpgrade && prevOdo
+            ? REBASELINE_ODOMETER_FULL_SQL
+            : shouldRebaselineOdometer
+              ? REBASELINE_ODOMETER_SQL
+              : UPSERT_ODOMETER_SQL,
+          params: [
+            member.id,
+            deviceId,
+            dbFiles,
+            allTimeSteps,
+            allTimeTokens,
+            dbFiles,
+            allTimeSteps,
+            allTimeTokens,
+            normalizedBuckets.length > 0 ? now : null,
+            sessEval.nextJson,
+            now,
+            ...(resetNativeOdometer ? [maxDb, maxSteps, prevOdo.max_all_time_tokens] : []),
+          ],
+        });
+      }
       if (nativeUpgrade?.finish && !resetNativeOdometer) {
         writeStmts.push({
           sql: 'UPDATE device_odometers SET native_forks_fixed = 1 WHERE member_id = ? AND device_id = ? AND native_forks_fixed = 0',
@@ -964,6 +1008,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         syncGeo.city,
         now,
         now,
+        isClientVersionDowngrade ? now : null,
       ],
     });
 
@@ -1007,31 +1052,29 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       const canWriteMasterQuota = boundHash ? quotaVerifiedForBound : (!isMismatch || isExplicitMaster);
       const safeLabel = normSubQuota.accountLabel || member.email_hint || member.name || '';
       const memberRowSource = boundHash ? 'sync-verified' : member.role === 'manager' ? 'sync' : 'sync-unbound';
+      const subRowsByScope = new Map((preReadByKey.subQuotas || []).map((r) => [r.scope, r]));
       if (canWriteMemberQuota) {
-        writeStmts.push({
-          sql: UPSERT_SUBSCRIPTION_QUOTA_SQL,
-          params: buildSubscriptionQuotaParams(
-            `member:${member.id}`,
-            member.id,
-            { ...normSubQuota, accountLabel: safeLabel, source: memberRowSource },
-            now,
-          ),
-        });
-        if (member.role === 'member' && quotaVerifiedForBound) {
-          masterQuotaUpdated = true;
+        const memberNorm = { ...normSubQuota, accountLabel: safeLabel, source: memberRowSource };
+        const memberScope = `member:${member.id}`;
+        if (!isSubscriptionQuotaRowNoOp(subRowsByScope.get(memberScope), memberScope, member.id, memberNorm)) {
+          writeStmts.push({
+            sql: UPSERT_SUBSCRIPTION_QUOTA_SQL,
+            params: buildSubscriptionQuotaParams(memberScope, member.id, memberNorm, now),
+          });
+          if (member.role === 'member' && quotaVerifiedForBound) {
+            masterQuotaUpdated = true;
+          }
         }
       }
       if (member.role === 'manager' && canWriteMasterQuota) {
-        writeStmts.push({
-          sql: UPSERT_SUBSCRIPTION_QUOTA_SQL,
-          params: buildSubscriptionQuotaParams(
-            'master',
-            member.id,
-            { ...normSubQuota, accountLabel: safeLabel, source: 'sync' },
-            now,
-          ),
-        });
-        masterQuotaUpdated = true;
+        const masterNorm = { ...normSubQuota, accountLabel: safeLabel, source: 'sync' };
+        if (!isSubscriptionQuotaRowNoOp(subRowsByScope.get('master'), 'master', member.id, masterNorm)) {
+          writeStmts.push({
+            sql: UPSERT_SUBSCRIPTION_QUOTA_SQL,
+            params: buildSubscriptionQuotaParams('master', member.id, masterNorm, now),
+          });
+          masterQuotaUpdated = true;
+        }
       }
     }
 
@@ -1387,15 +1430,24 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       !blockingRollbackCount &&
       accepted === buckets.length
     ) {
-      // Compare the observed revision as well as time: two requests can start in the same millisecond.
-      await db.run(
-        `INSERT INTO device_version_state (member_id, device_id, success_version, success_at)
-        VALUES (?, ?, ?, ?) ON CONFLICT(member_id, device_id) DO UPDATE SET
-          success_version=excluded.success_version, success_at=excluded.success_at
-        WHERE block_revision=? AND excluded.success_at > COALESCE(blocked_at,0)
-          AND excluded.success_at >= COALESCE(success_at,0)`,
-        [member.id, deviceId, version, now, observation.block_revision ?? 0],
+      const skipRedundantVersionTouch = Boolean(
+        observation.blocked_at == null &&
+          observation.success_version === version &&
+          observation.success_at != null &&
+          (!minClientVer || compareSemverStr(version, minClientVer) >= 0) &&
+          now - Number(observation.success_at) < 5 * 60_000,
       );
+      if (!skipRedundantVersionTouch) {
+        // Compare the observed revision as well as time: two requests can start in the same millisecond.
+        await db.run(
+          `INSERT INTO device_version_state (member_id, device_id, success_version, success_at)
+          VALUES (?, ?, ?, ?) ON CONFLICT(member_id, device_id) DO UPDATE SET
+            success_version=excluded.success_version, success_at=excluded.success_at
+          WHERE block_revision=? AND excluded.success_at > COALESCE(blocked_at,0)
+            AND excluded.success_at >= COALESCE(success_at,0)`,
+          [member.id, deviceId, version, now, observation.block_revision ?? 0],
+        );
+      }
     }
     // Legacy v0.6.43–v0.7.2 clients refused to confirm `integrityBlocked` buckets in `pending-buckets.json`,
     // trapping them in a permanent 15-minute backoff loop after deleting even a single chat. Once MAX()

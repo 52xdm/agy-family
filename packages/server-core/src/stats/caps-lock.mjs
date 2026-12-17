@@ -199,8 +199,12 @@ export function getPeriodWindow(
   };
 }
 
-export async function loadSettings(db, envDefaults = {}) {
-  const rows = await db.all('SELECT key, value FROM settings');
+export async function loadSettings(db, envDefaults = {}, { includePricing = true } = {}) {
+  const rows = await db.all(
+    includePricing
+      ? 'SELECT key, value FROM settings'
+      : "SELECT key, value FROM settings WHERE key NOT IN ('pricingCache', 'customPricing')",
+  );
   const merged = { ...DEFAULT_SETTINGS, ...envDefaults };
   for (const row of rows || []) {
     if (!row || !row.key || INTERNAL_SETTING_KEYS.has(row.key)) continue;

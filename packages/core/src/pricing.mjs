@@ -255,13 +255,37 @@ export async function fetchRemotePricingCache({
   };
 }
 
+const compiledRateMaps = new WeakMap();
+const NO_CUSTOM_SENTINEL = Object.freeze({});
+const NO_CACHE_SENTINEL = Object.freeze({});
+const lookupMemo = new WeakMap();
+const MAX_MEMO_MODELS_PER_PAIR = 512;
+
+function compileRatesMap(ratesMap) {
+  let compiled = compiledRateMaps.get(ratesMap);
+  if (compiled) return compiled;
+  const exact = new Map();
+  const entries = [];
+  for (const [k, r] of Object.entries(ratesMap)) {
+    if (!isValidRateEntry(r)) continue;
+    exact.set(k, r);
+    const nk = normalizeModelKey(k);
+    if (!nk) continue;
+    entries.push({ k, kLower: k.toLowerCase(), nk, entry: r });
+  }
+  compiled = { exact, entries };
+  compiledRateMaps.set(ratesMap, compiled);
+  return compiled;
+}
+
 function matchFromMap(normKey, rawLower, ratesMap, sourceLabel) {
   if (!ratesMap || typeof ratesMap !== 'object') return null;
+  const { exact, entries } = compileRatesMap(ratesMap);
 
   // 1. Exact normalized ID match (e.g. "claude-opus-5-5", "gemini-4-hydrogen")
-  if (normKey && Object.hasOwn(ratesMap, normKey) && isValidRateEntry(ratesMap[normKey])) {
-    const r = ratesMap[normKey];
-    return {
+  if (normKey && exact.has(normKey)) {
+    const r = exact.get(normKey);
+    return Object.freeze({
       id: normKey,
       label: r.label || normKey,
       input: r.input,
@@ -269,41 +293,41 @@ function matchFromMap(normKey, rawLower, ratesMap, sourceLabel) {
       cacheRead: r.cacheRead ?? 0,
       cacheWrite: r.cacheWrite ?? r.input,
       source: sourceLabel,
-    };
+    });
   }
 
   // 2. Longest normalized key prefix/substring match (prefer specific version matches)
+  let bestEntry = null;
   let bestKey = null;
   let bestScore = 0;
-  for (const [k, r] of Object.entries(ratesMap)) {
-    if (!isValidRateEntry(r)) continue;
-    const nk = normalizeModelKey(k);
-    if (!nk) continue;
-    if (normKey === nk) {
-      bestKey = k;
+  for (let i = 0; i < entries.length; i++) {
+    const item = entries[i];
+    if (normKey === item.nk) {
+      bestKey = item.k;
+      bestEntry = item.entry;
       bestScore = 10_000;
       break;
     }
-    if ((normKey && (normKey.includes(nk) || nk.includes(normKey))) || rawLower.includes(k.toLowerCase())) {
-      const score = nk.length;
+    if ((normKey && (normKey.includes(item.nk) || item.nk.includes(normKey))) || rawLower.includes(item.kLower)) {
+      const score = item.nk.length;
       if (score > bestScore) {
         bestScore = score;
-        bestKey = k;
+        bestKey = item.k;
+        bestEntry = item.entry;
       }
     }
   }
 
-  if (bestKey) {
-    const r = ratesMap[bestKey];
-    return {
+  if (bestKey && bestEntry) {
+    return Object.freeze({
       id: bestKey,
-      label: r.label || bestKey,
-      input: r.input,
-      output: r.output,
-      cacheRead: r.cacheRead ?? 0,
-      cacheWrite: r.cacheWrite ?? r.input,
+      label: bestEntry.label || bestKey,
+      input: bestEntry.input,
+      output: bestEntry.output,
+      cacheRead: bestEntry.cacheRead ?? 0,
+      cacheWrite: bestEntry.cacheWrite ?? bestEntry.input,
       source: sourceLabel,
-    };
+    });
   }
   return null;
 }
@@ -314,14 +338,28 @@ export function registerDefaultLocalPricingProvider(fn) {
   defaultLocalPricingProvider = typeof fn === 'function' ? fn : null;
 }
 
+function getLookupMemoSlot(customObj, cacheObj) {
+  const cKey = customObj && typeof customObj === 'object' ? customObj : NO_CUSTOM_SENTINEL;
+  const pKey = cacheObj && typeof cacheObj === 'object' ? cacheObj : NO_CACHE_SENTINEL;
+  let byCache = lookupMemo.get(cKey);
+  if (!byCache) {
+    byCache = new WeakMap();
+    lookupMemo.set(cKey, byCache);
+  }
+  let modelMap = byCache.get(pKey);
+  if (!modelMap) {
+    modelMap = new Map();
+    byCache.set(pKey, modelMap);
+  }
+  return modelMap;
+}
+
 export function lookupRates(
   modelName,
   { customPricing = undefined, pricingCache = undefined, useLocalSources = true, fallback = false } = {},
 ) {
   const raw = String(modelName || '').trim();
   if (!raw) return fallback ? FALLBACK_UNKNOWN_RATE : null;
-  const rawLower = raw.toLowerCase();
-  const normKey = normalizeModelKey(raw);
 
   let resolvedCustom = customPricing;
   let resolvedCache = pricingCache;
@@ -331,36 +369,51 @@ export function lookupRates(
     if (resolvedCache === undefined) resolvedCache = local?.pricingCache || null;
   }
 
+  const memoSlot = getLookupMemoSlot(resolvedCustom, resolvedCache);
+  const memoKey = `${fallback ? '1' : '0'}:${raw}`;
+  if (memoSlot.has(memoKey)) return memoSlot.get(memoKey);
+
+  const rawLower = raw.toLowerCase();
+  const normKey = normalizeModelKey(raw);
+  let resolved = null;
+
   // Tier 1: User / Admin custom overrides
-  const fromCustom = matchFromMap(normKey, rawLower, resolvedCustom, 'custom');
-  if (fromCustom) return fromCustom;
+  resolved = matchFromMap(normKey, rawLower, resolvedCustom, 'custom');
 
   // Tier 2: Synced pricing cache (`models.dev` -> `litellm`)
-  const cacheRates = resolvedCache?.rates || (resolvedCache && !resolvedCache.version ? resolvedCache : null);
-  const cacheLabel = resolvedCache?.source ? `cache:${resolvedCache.source}` : 'cache';
-  const fromCache = matchFromMap(normKey, rawLower, cacheRates, cacheLabel);
-  if (fromCache) return fromCache;
+  if (!resolved) {
+    const cacheRates = resolvedCache?.rates || (resolvedCache && !resolvedCache.version ? resolvedCache : null);
+    const cacheLabel = resolvedCache?.source ? `cache:${resolvedCache.source}` : 'cache';
+    resolved = matchFromMap(normKey, rawLower, cacheRates, cacheLabel);
+  }
 
   // Tier 3a: Calibrated built-in exact / longest-key map (seeded from models.dev)
-  const fromBuiltinMap = matchFromMap(normKey, rawLower, BUILTIN_RATES_MAP, 'builtin');
-  if (fromBuiltinMap) return fromBuiltinMap;
+  if (!resolved) {
+    resolved = matchFromMap(normKey, rawLower, BUILTIN_RATES_MAP, 'builtin');
+  }
 
   // Tier 3b: Broad model-family regex fallback
-  for (const rate of BUILTIN_RATES) {
-    if (rate.pattern.test(raw)) {
-      return {
-        id: rate.id,
-        label: rate.label,
-        input: rate.input,
-        output: rate.output,
-        cacheRead: rate.cacheRead,
-        cacheWrite: rate.cacheWrite,
-        source: 'builtin',
-      };
+  if (!resolved) {
+    for (const rate of BUILTIN_RATES) {
+      if (rate.pattern.test(raw)) {
+        resolved = Object.freeze({
+          id: rate.id,
+          label: rate.label,
+          input: rate.input,
+          output: rate.output,
+          cacheRead: rate.cacheRead,
+          cacheWrite: rate.cacheWrite,
+          source: 'builtin',
+        });
+        break;
+      }
     }
   }
 
-  return fallback ? FALLBACK_UNKNOWN_RATE : null;
+  const finalResult = resolved || (fallback ? FALLBACK_UNKNOWN_RATE : null);
+  if (memoSlot.size >= MAX_MEMO_MODELS_PER_PAIR) memoSlot.clear();
+  memoSlot.set(memoKey, finalResult);
+  return finalResult;
 }
 
 export function isKnownModelRate(modelName, opts = {}) {

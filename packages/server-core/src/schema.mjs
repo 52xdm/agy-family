@@ -20,10 +20,16 @@ export const MAX_FAMILY_MEMBERS = 6;
 // 2026-12-15.1 = individual quota window timestamps, provenance and identity verification.
 // 2026-12-16.1 = one-time correction of duplicated native forks, including interrupted batches.
 // 2026-12-17.1 = weekly pool baseline for provisional allocation.
-export const SCHEMA_VERSION = '2026-12-17.1';
+// 2026-12-17.2 = member_devices.downgraded_at, one-time device backfill, and composite query indexes.
+export const SCHEMA_VERSION = '2026-12-17.2';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
 export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
-export const INTERNAL_SETTING_KEYS = new Set([SCHEMA_VERSION_SETTING_KEY, QUOTA_REFRESH_KEY]);
+export const DEVICES_BACKFILLED_KEY = 'devices_backfilled_v1';
+export const INTERNAL_SETTING_KEYS = new Set([
+  SCHEMA_VERSION_SETTING_KEY,
+  QUOTA_REFRESH_KEY,
+  DEVICES_BACKFILLED_KEY,
+]);
 
 export const SCHEMA_STATEMENTS = Object.freeze([
   `CREATE TABLE IF NOT EXISTS settings (
@@ -139,7 +145,9 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     detected_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_quota_solo_samples_time ON quota_solo_samples (detected_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_quota_solo_samples_pool_time ON quota_solo_samples (pool, detected_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_quota_solo_samples_pool_member ON quota_solo_samples (pool, member_id, detected_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_quota_solo_samples_member ON quota_solo_samples (member_id, window_start_at)`,
   `CREATE TABLE IF NOT EXISTS integrity_events (
     id TEXT PRIMARY KEY,
     member_id TEXT NOT NULL,
@@ -152,6 +160,7 @@ export const SCHEMA_STATEMENTS = Object.freeze([
   )`,
   `CREATE INDEX IF NOT EXISTS idx_integrity_events_time ON integrity_events (detected_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_integrity_events_member ON integrity_events (member_id, detected_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_integrity_events_member_kind_time ON integrity_events (member_id, kind, detected_at DESC)`,
   `CREATE TABLE IF NOT EXISTS member_devices (
     member_id TEXT NOT NULL,
     device_id TEXT NOT NULL,
@@ -163,6 +172,7 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     last_city TEXT,
     last_seen_at INTEGER NOT NULL,
     first_seen_at INTEGER NOT NULL,
+    downgraded_at INTEGER,
     PRIMARY KEY (member_id, device_id)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_member_devices_member ON member_devices (member_id, last_seen_at DESC)`,
@@ -217,6 +227,7 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_web_tickets_expires ON web_tickets (expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_web_tickets_member ON web_tickets (member_id)`,
   `CREATE TABLE IF NOT EXISTS web_sessions (
     session_hash TEXT PRIMARY KEY,
     member_id TEXT,
@@ -298,6 +309,10 @@ const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
       ['covered_usd', 'ALTER TABLE quota_pool_changes ADD COLUMN covered_usd REAL'],
       ['baseline_json', 'ALTER TABLE quota_pool_changes ADD COLUMN baseline_json TEXT'],
     ],
+  ],
+  [
+    'member_devices',
+    [['downgraded_at', 'ALTER TABLE member_devices ADD COLUMN downgraded_at INTEGER']],
   ],
 ]);
 
@@ -404,6 +419,78 @@ export async function ensureSchema(db) {
       if (!isDuplicateColumnError(err)) throw err;
     }
   }
+
+  // One-time backfill of pre-existing device rows & downgrade timestamps into member_devices
+  // (guarded by DEVICES_BACKFILLED_KEY so future invite rotations that intentionally clear
+  // member_devices are never resurrected on subsequent schema upgrades).
+  const backfilled = await db.get('SELECT value FROM settings WHERE key = ?', [DEVICES_BACKFILLED_KEY]);
+  if (!backfilled) {
+    const backfillStmts = [
+      {
+        sql: `INSERT OR IGNORE INTO member_devices (member_id, device_id, platform, client_kind, client_version, last_seen_at, first_seen_at)
+              SELECT member_id, device_id, '', '', '', updated_at, updated_at FROM device_odometers`,
+        params: [],
+      },
+      {
+        sql: `INSERT OR IGNORE INTO member_devices (member_id, device_id, platform, client_kind, client_version, last_seen_at, first_seen_at)
+              SELECT member_id, device_id, '', '', '', MAX(updated_at), MIN(updated_at) FROM usage_buckets GROUP BY member_id, device_id`,
+        params: [],
+      },
+      {
+        sql: `UPDATE member_devices
+              SET downgraded_at = (
+                SELECT MAX(e.detected_at) FROM integrity_events e
+                WHERE e.member_id = member_devices.member_id AND e.device_id = member_devices.device_id AND e.kind = 'version.downgrade'
+              )
+              WHERE downgraded_at IS NULL
+                AND EXISTS (
+                  SELECT 1 FROM integrity_events e
+                  WHERE e.member_id = member_devices.member_id AND e.device_id = member_devices.device_id AND e.kind = 'version.downgrade'
+                )`,
+        params: [],
+      },
+      {
+        sql: `INSERT INTO settings (key, value, updated_at) VALUES (?, '1', ?)
+              ON CONFLICT (key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`,
+        params: [DEVICES_BACKFILLED_KEY, Date.now()],
+      },
+    ];
+    if (typeof db.batch === 'function') await db.batch(backfillStmts);
+    else for (const s of backfillStmts) await db.run(s.sql, s.params);
+  }
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export async function pruneStaleRecords(
+  db,
+  {
+    now = Date.now(),
+    authFailuresTtlMs = DAY_MS,
+    alertLogTtlMs = 60 * DAY_MS,
+    quotaSnapshotsTtlMs = 30 * DAY_MS,
+    integrityEventsTtlMs = 90 * DAY_MS,
+    usageBucketsTtlMs = 732 * DAY_MS,
+  } = {},
+) {
+  const stmts = [
+    { sql: 'DELETE FROM web_tickets WHERE expires_at <= ?', params: [now] },
+    { sql: 'DELETE FROM web_sessions WHERE expires_at <= ?', params: [now] },
+    { sql: 'DELETE FROM auth_failures WHERE last_failure_at < ?', params: [now - authFailuresTtlMs] },
+    { sql: 'DELETE FROM alert_log WHERE sent_at < ?', params: [now - alertLogTtlMs] },
+    { sql: 'DELETE FROM quota_drop_snapshots WHERE detected_at < ?', params: [now - quotaSnapshotsTtlMs] },
+    { sql: 'DELETE FROM quota_solo_samples WHERE detected_at < ?', params: [now - quotaSnapshotsTtlMs] },
+    { sql: 'DELETE FROM integrity_events WHERE detected_at < ?', params: [now - integrityEventsTtlMs] },
+    { sql: 'DELETE FROM usage_buckets WHERE bucket_hour_ms < ?', params: [now - usageBucketsTtlMs] },
+  ];
+  if (typeof db.batch === 'function') {
+    await db.batch(stmts);
+  } else {
+    for (const s of stmts) {
+      await db.run(s.sql, s.params);
+    }
+  }
+  return { ok: true, prunedAt: now };
 }
 
 // Cheap cold-start sentinel: one settings lookup instead of the full ensureSchema() pass.

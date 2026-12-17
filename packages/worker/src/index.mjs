@@ -3,7 +3,12 @@
 // including scheduled() Cron Triggers for proactive offline member alerts.
 
 import { isHttpsRequest, isSameOriginOnlyPath, jsonRes } from '../../server-core/src/http-utils.mjs';
-import { checkOfflineMembersAndAlert, createApp, syncServerPricingCache } from '../../server-core/src/index.mjs';
+import {
+  checkOfflineMembersAndAlert,
+  createApp,
+  pruneStaleRecords,
+  syncServerPricingCache,
+} from '../../server-core/src/index.mjs';
 import { ensureSchemaVersioned } from '../../server-core/src/schema.mjs';
 
 // Cache schema initialization per D1 binding instance within a Worker isolate so we do NOT
@@ -163,6 +168,7 @@ export default {
       const work = Promise.allSettled([
         checkOfflineMembersAndAlert(db, { envDefaults: extractEnvDefaults(env) }),
         syncServerPricingCache(db, { force: false }),
+        pruneStaleRecords(db),
       ]);
       if (ctx && typeof ctx.waitUntil === 'function') {
         ctx.waitUntil(work);

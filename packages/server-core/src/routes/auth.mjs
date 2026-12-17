@@ -25,17 +25,30 @@ import { loadSettings } from '../stats.mjs';
 
 export function createAuthHelpers({ db, adminKey = '', publicBaseUrl = '', authRateLimit }) {
   const adminKeyHashPromise = adminKey ? sha256Hex(adminKey) : Promise.resolve('');
+  // Per-instance fast-path: skips no-op `DELETE FROM auth_failures` writes when `checkRateLimit`
+  // just observed zero prior failures for the same `(scope, ip)` bucket. Bounded so long-lived
+  // Node.js servers never accumulate unbounded IPs.
+  const checkedEmptyBuckets = new Set();
 
   async function checkRateLimit(scope, ip, now) {
     if (!authRateLimit || !authRateLimit.maxFailures) return null;
-    const row = await db.get('SELECT failures, last_failure_at FROM auth_failures WHERE bucket = ?', [await sha256Hex(`${scope}:${ip}`)]);
-    if (!row || row.failures < authRateLimit.maxFailures) return null;
+    const bucketHash = await sha256Hex(`${scope}:${ip}`);
+    const row = await db.get('SELECT failures, last_failure_at FROM auth_failures WHERE bucket = ?', [bucketHash]);
+    if (!row) {
+      if (checkedEmptyBuckets.size >= 4096) checkedEmptyBuckets.clear();
+      checkedEmptyBuckets.add(bucketHash);
+      return null;
+    }
+    checkedEmptyBuckets.delete(bucketHash);
+    if (row.failures < authRateLimit.maxFailures) return null;
     const remaining = row.last_failure_at + authRateLimit.lockMs - now;
     return remaining > 0 ? { retrySec: Math.ceil(remaining / 1000) } : null;
   }
 
   async function recordAuthFailure(scope, ip, now) {
     if (!authRateLimit || !authRateLimit.maxFailures) return;
+    const bucketHash = await sha256Hex(`${scope}:${ip}`);
+    checkedEmptyBuckets.delete(bucketHash);
     await runBatchedWrites(db, [
       { sql: 'DELETE FROM auth_failures WHERE last_failure_at < ?', params: [now - Math.max(authRateLimit.windowMs, authRateLimit.lockMs)] },
       {
@@ -43,24 +56,32 @@ export function createAuthHelpers({ db, adminKey = '', publicBaseUrl = '', authR
               ON CONFLICT (bucket) DO UPDATE SET
                 failures = CASE WHEN last_failure_at >= ? THEN failures + 1 ELSE 1 END,
                 last_failure_at = MAX(last_failure_at, excluded.last_failure_at)`,
-        params: [await sha256Hex(`${scope}:${ip}`), now, now - authRateLimit.windowMs],
+        params: [bucketHash, now, now - authRateLimit.windowMs],
       },
     ]);
   }
 
   async function clearAuthFailure(scope, ip) {
     if (!authRateLimit || !authRateLimit.maxFailures) return;
-    await db.run('DELETE FROM auth_failures WHERE bucket = ?', [await sha256Hex(`${scope}:${ip}`)]);
+    const bucketHash = await sha256Hex(`${scope}:${ip}`);
+    if (checkedEmptyBuckets.has(bucketHash)) return;
+    await db.run('DELETE FROM auth_failures WHERE bucket = ?', [bucketHash]);
+    if (checkedEmptyBuckets.size >= 4096) checkedEmptyBuckets.clear();
+    checkedEmptyBuckets.add(bucketHash);
   }
 
   async function resolveCallerAuth(request, now, { skipHeaderAuth = false } = {}) {
-    // 1. Check HttpOnly browser session cookie (`agf_session`)
+    // 1. Check HttpOnly browser session cookie (`agf_session`) in a single LEFT JOIN round-trip
     const rawCookie = parseCookieValue(request, SESSION_COOKIE_NAME);
     if (rawCookie && SESSION_TOKEN_RE.test(rawCookie)) {
       try {
         const sHash = await sha256Hex(rawCookie);
         const sess = await db.get(
-          'SELECT session_hash, member_id, token_hash_snapshot, scope, expires_at FROM web_sessions WHERE session_hash = ? AND expires_at > ?',
+          `SELECT s.session_hash, s.member_id, s.token_hash_snapshot, s.scope, s.expires_at,
+                  m.id AS m_id, m.name AS m_name, m.role AS m_role, m.token_hash AS m_token_hash, m.active AS m_active
+           FROM web_sessions s
+           LEFT JOIN members m ON m.id = s.member_id
+           WHERE s.session_hash = ? AND s.expires_at > ?`,
           [sHash, now],
         );
         if (sess) {
@@ -75,8 +96,7 @@ export function createAuthHelpers({ db, adminKey = '', publicBaseUrl = '', authR
             if (!adminValid) {
               await db.run('DELETE FROM web_sessions WHERE session_hash = ?', [sHash]).catch(() => {});
             } else if (sess.member_id) {
-              const mem = await db.get('SELECT id, name, role, token_hash, active FROM members WHERE id = ?', [sess.member_id]);
-              if (!mem || !mem.active || (snap.memberTokenHash && mem.token_hash !== snap.memberTokenHash)) {
+              if (!sess.m_id || !sess.m_active || (snap.memberTokenHash && sess.m_token_hash !== snap.memberTokenHash)) {
                 await db.run('DELETE FROM web_sessions WHERE session_hash = ?', [sHash]).catch(() => {});
               } else {
                 return {
@@ -84,9 +104,9 @@ export function createAuthHelpers({ db, adminKey = '', publicBaseUrl = '', authR
                   via: 'cookie',
                   scope: isAdminScope ? 'admin' : 'viewer',
                   isAdmin: isAdminScope,
-                  memberId: mem.id,
-                  memberName: mem.name,
-                  memberRole: mem.role,
+                  memberId: sess.m_id,
+                  memberName: sess.m_name,
+                  memberRole: sess.m_role,
                   sessionHash: sHash,
                 };
               }
@@ -103,8 +123,7 @@ export function createAuthHelpers({ db, adminKey = '', publicBaseUrl = '', authR
               };
             }
           } else if (sess.member_id) {
-            const mem = await db.get('SELECT id, name, role, token_hash, active FROM members WHERE id = ?', [sess.member_id]);
-            if (!mem || !mem.active || (snap.memberTokenHash && mem.token_hash !== snap.memberTokenHash)) {
+            if (!sess.m_id || !sess.m_active || (snap.memberTokenHash && sess.m_token_hash !== snap.memberTokenHash)) {
               await db.run('DELETE FROM web_sessions WHERE session_hash = ?', [sHash]).catch(() => {});
             } else {
               return {
@@ -112,9 +131,9 @@ export function createAuthHelpers({ db, adminKey = '', publicBaseUrl = '', authR
                 via: 'cookie',
                 scope: 'member',
                 isAdmin: false,
-                memberId: mem.id,
-                memberName: mem.name,
-                memberRole: mem.role,
+                memberId: sess.m_id,
+                memberName: sess.m_name,
+                memberRole: sess.m_role,
                 sessionHash: sHash,
               };
             }
@@ -565,7 +584,7 @@ export async function handleAuthRoute({ request, url, path, now, ctx }) {
 
   // Current web session viewer identity
   if (request.method === 'GET' && path === '/api/auth/me') {
-    const settings = await loadSettings(db, envDefaults);
+    const settings = await loadSettings(db, envDefaults, { includePricing: false });
     const caller = await auth.resolveCallerAuth(request, now);
     if (caller.rateLimited) {
       return adminJsonRes(

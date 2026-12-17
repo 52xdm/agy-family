@@ -521,9 +521,14 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       { sql: 'UPDATE members SET token_hash = ? WHERE id = ?', params: [tokenHash, id] },
       { sql: 'DELETE FROM web_sessions WHERE member_id = ?', params: [id] },
       { sql: 'DELETE FROM web_tickets WHERE member_id = ?', params: [id] },
+      // Reset active device slots & stale coverage on invite rotation (preserving usage_buckets & device_odometers)
+      // so a member who switched computers after hitting the 8-device cap can immediately re-enroll.
+      { sql: 'DELETE FROM member_devices WHERE member_id = ?', params: [id] },
+      { sql: 'DELETE FROM device_sync_coverage WHERE member_id = ?', params: [id] },
+      { sql: 'DELETE FROM device_version_state WHERE member_id = ?', params: [id] },
     ]);
 
-    const settings = await loadSettings(db, envDefaults);
+    const settings = await loadSettings(db, envDefaults, { includePricing: false });
     const origin = inferPublicOrigin(request, publicBaseUrl);
     const inviteUri = encodeInviteUri({
       url: origin,
@@ -538,7 +543,25 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       member: { id: member.id, name: member.name, color: member.color, emailHint: member.email_hint || null },
       token,
       inviteUri,
+      clearedDevices: true,
     });
+  }
+
+  const deviceDeleteMatch = path.match(/^\/api\/admin\/members\/([^/]+)\/devices\/([^/]+)$/);
+  if (request.method === 'DELETE' && deviceDeleteMatch) {
+    const id = safeDecodeURIComponent(deviceDeleteMatch[1]);
+    const targetDeviceId = safeDecodeURIComponent(deviceDeleteMatch[2]).trim();
+    if (!targetDeviceId || targetDeviceId.length > 64) {
+      return adminJsonRes({ error: 'Invalid device ID.' }, 400);
+    }
+    const member = await db.get('SELECT id FROM members WHERE id = ?', [id]);
+    if (!member) return adminJsonRes({ error: 'Member not found.' }, 404);
+    await runBatchedWrites(db, [
+      { sql: 'DELETE FROM member_devices WHERE member_id = ? AND device_id = ?', params: [id, targetDeviceId] },
+      { sql: 'DELETE FROM device_sync_coverage WHERE member_id = ? AND device_id = ?', params: [id, targetDeviceId] },
+      { sql: 'DELETE FROM device_version_state WHERE member_id = ? AND device_id = ?', params: [id, targetDeviceId] },
+    ]);
+    return adminJsonRes({ ok: true, memberId: id, deviceId: targetDeviceId, removed: true });
   }
 
   if (request.method === 'PUT' && path === '/api/admin/members/quotas') {

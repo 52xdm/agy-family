@@ -271,9 +271,9 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         SELECT ?, ?, ?, ?, 1 WHERE EXISTS (
           SELECT 1 FROM device_version_state WHERE member_id=? AND device_id=?
         ) OR EXISTS (
-          SELECT 1 FROM member_devices WHERE member_id=? AND device_id=?
+          SELECT 1 FROM member_devices WHERE member_id=? AND device_id=? AND retired_at IS NULL
         ) OR (SELECT COUNT(*) FROM device_version_state s WHERE s.member_id=? AND NOT EXISTS (
-          SELECT 1 FROM member_devices d WHERE d.member_id=s.member_id AND d.device_id=s.device_id
+          SELECT 1 FROM member_devices d WHERE d.member_id=s.member_id AND d.device_id=s.device_id AND d.retired_at IS NULL
         )) < ?
         ON CONFLICT(member_id, device_id) DO UPDATE SET
           blocked_version=excluded.blocked_version, blocked_at=excluded.blocked_at,
@@ -409,7 +409,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     const preReadSpecs = [
       {
         key: 'knownDevices',
-        sql: 'SELECT device_id FROM member_devices WHERE member_id = ?',
+        sql: 'SELECT device_id FROM member_devices WHERE member_id = ? AND retired_at IS NULL',
         params: [member.id],
       },
     ];

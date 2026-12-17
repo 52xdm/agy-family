@@ -404,7 +404,8 @@ test('device slot recovery on invite rotation & single-device removal, no-op quo
   let memberToken = created.token;
 
   const baseNow = Date.now();
-  const hourMs = Math.floor(baseNow / 3_600_000) * 3_600_000;
+  const syncNow = baseNow;
+  const hourMs = Math.floor(syncNow / 3_600_000) * 3_600_000;
   for (let i = 1; i <= 8; i++) {
     const syncRes = await workerEntry.fetch(
       new Request('https://board.example/api/sync', {
@@ -413,10 +414,16 @@ test('device slot recovery on invite rotation & single-device removal, no-op quo
         body: JSON.stringify({
           deviceId: `device_slot_000${i}`,
           client: { kind: 'cli', version: SERVER_VERSION, platform: 'darwin' },
+          syncedAt: syncNow,
+          usageThroughAt: syncNow,
+          lookbackDays: 30,
           buckets: i === 1
-            ? [{ hourMs, source: 'cli', model: 'gemini-4-hydrogen', inputTokens: 1000, outputTokens: 200, cacheReadTokens: 0, steps: 1, estUsd: 0.003 }]
+            ? [
+                { hourMs, source: 'cli', model: 'gemini-4-hydrogen', inputTokens: 1000, outputTokens: 200, cacheReadTokens: 0, steps: 1, estUsd: 0.003 },
+                { hourMs, source: 't3code', model: 'gemini-4-hydrogen', inputTokens: 100_000, outputTokens: 5_000, cacheReadTokens: 0, steps: 10, estUsd: 0.19 },
+              ]
             : [],
-          odometer: { dbFiles: 1, allTimeSteps: 1, allTimeTokens: 1200 },
+          odometer: { dbFiles: 2, allTimeSteps: 11, allTimeTokens: 106_200 },
         }),
       }),
       env,
@@ -462,7 +469,7 @@ test('device slot recovery on invite rotation & single-device removal, no-op quo
   );
   assert.equal(ninthAllowed.status, 200);
 
-  // Invite rotation clears all 8 active device slots while keeping historical usage_buckets intact
+  // Invite rotation soft-retires all 8 active device slots while keeping historical usage_buckets & version history intact
   const rotRes = await workerEntry.fetch(
     new Request(`https://board.example/api/admin/members/${memberId}/rotate`, {
       method: 'POST',
@@ -475,6 +482,7 @@ test('device slot recovery on invite rotation & single-device removal, no-op quo
   assert.equal(rotated.clearedDevices, true);
   memberToken = rotated.token;
 
+  const tenthNow = Date.now();
   const tenthAllowed = await workerEntry.fetch(
     new Request('https://board.example/api/sync', {
       method: 'POST',
@@ -482,13 +490,16 @@ test('device slot recovery on invite rotation & single-device removal, no-op quo
       body: JSON.stringify({
         deviceId: 'device_slot_0010',
         client: { kind: 'cli', version: SERVER_VERSION, platform: 'win32' },
+        syncedAt: tenthNow,
+        usageThroughAt: tenthNow,
+        lookbackDays: 30,
         buckets: [],
         odometer: { dbFiles: 2, allTimeSteps: 5, allTimeTokens: 5000 },
         subscriptionQuota: {
           planTier: 'PRO',
-          observedAt: baseNow,
+          observedAt: tenthNow,
           buckets: {
-            'gemini-weekly': { remainingFraction: 0.85, resetAt: baseNow + 86_400_000, observedAt: baseNow, source: 'agy-usage' },
+            'gemini-weekly': { remainingFraction: 0.85, resetAt: tenthNow + 86_400_000, observedAt: tenthNow, source: 'agy-usage' },
           },
         },
       }),
@@ -499,10 +510,52 @@ test('device slot recovery on invite rotation & single-device removal, no-op quo
   const tenthBody = await tenthAllowed.json();
   assert.equal(tenthBody.masterQuotaUpdated, true);
 
-  // Historical usage from device_slot_0001 is still preserved on the board
+  // Historical usage from retired device_slot_0001 is preserved AND weekly pool coverage reaches 'ready' (not stuck in pending!)
   const boardRes = await workerEntry.fetch(new Request('https://board.example/api/board?period=today'), env);
   const boardJson = await boardRes.json();
-  assert.equal(boardJson.members[0].steps, 1);
+  assert.equal(boardJson.members[0].steps, 11);
+  const gemWin = (boardJson.summary.quotaWindows || []).find((w) => w.pool === 'gemini-weekly');
+  assert.equal(gemWin?.status, 'ready', 'retired device with historical cycle buckets must not stall weekly quota coverage');
+  assert.equal(gemWin?.reason, null);
+
+  // Admin overview hides retired devices and lists only active device_slot_0010
+  const ovRes = await workerEntry.fetch(new Request('https://board.example/api/admin/overview', { headers: adminHeaders }), env);
+  const ovJson = await ovRes.json();
+  assert.deepEqual(
+    ovJson.members[0].devices.map((d) => d.deviceId),
+    ['device_slot_0010'],
+  );
+
+  // Retired device_slot_0001 re-syncing as 0.7.7 -> SERVER_VERSION cannot replay <=0.7.7 hosted dedup re-baseline downward
+  for (const spoofVer of ['0.7.7', SERVER_VERSION]) {
+    const spoofNow = Date.now();
+    const spoofRes = await workerEntry.fetch(
+      new Request('https://board.example/api/sync', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${memberToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          deviceId: 'device_slot_0001',
+          client: { kind: 'cli', version: spoofVer, platform: 'darwin' },
+          syncedAt: spoofNow,
+          usageThroughAt: spoofNow,
+          lookbackDays: 30,
+          buckets: [
+            { hourMs, source: 't3code', model: 'gemini-4-hydrogen', inputTokens: 1_000, outputTokens: 100, cacheReadTokens: 0, steps: 1, estUsd: 0.002 },
+          ],
+          odometer: { dbFiles: 2, allTimeSteps: 11, allTimeTokens: 106_200 },
+        }),
+      }),
+      env,
+    );
+    assert.equal(spoofRes.status, 200);
+  }
+  const t3Bucket = await DB.prepare(
+    "SELECT input_tokens, steps FROM usage_buckets WHERE member_id = ? AND device_id = 'device_slot_0001' AND source = 't3code'",
+  )
+    .bind(memberId)
+    .first();
+  assert.equal(t3Bucket.input_tokens, 100_000, 'preserved client_version/downgraded_at on retired device must block pre-0.7.8 rebaseline');
+  assert.equal(t3Bucket.steps, 10);
 
   // 2. Identical 0-bucket heartbeat with unchanged cached subscriptionQuota skips quota/odometer/auth_failures writes
   sqlLog.length = 0;
@@ -517,9 +570,9 @@ test('device slot recovery on invite rotation & single-device removal, no-op quo
         odometer: { dbFiles: 2, allTimeSteps: 5, allTimeTokens: 5000 },
         subscriptionQuota: {
           planTier: 'PRO',
-          observedAt: baseNow,
+          observedAt: tenthNow,
           buckets: {
-            'gemini-weekly': { remainingFraction: 0.85, resetAt: baseNow + 86_400_000, observedAt: baseNow, source: 'agy-usage' },
+            'gemini-weekly': { remainingFraction: 0.85, resetAt: tenthNow + 86_400_000, observedAt: tenthNow, source: 'agy-usage' },
           },
         },
       }),

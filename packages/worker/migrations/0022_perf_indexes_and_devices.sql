@@ -3,6 +3,7 @@
 -- and add composite indexes for solo-rate invalidation, integrity event lookups, and ticket rotation.
 
 ALTER TABLE member_devices ADD COLUMN downgraded_at INTEGER;
+ALTER TABLE member_devices ADD COLUMN retired_at INTEGER;
 
 INSERT OR IGNORE INTO member_devices (member_id, device_id, platform, client_kind, client_version, last_seen_at, first_seen_at)
 SELECT member_id, device_id, '', '', '', updated_at, updated_at

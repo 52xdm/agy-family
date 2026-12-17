@@ -60,8 +60,9 @@ export function createSqliteAdapter(dbPath = ':memory:') {
   }
 
   async function backupTo(destPath) {
-    const target = resolve(String(destPath || '').trim());
-    if (!target) throw new Error('Backup destination path is required.');
+    const rawDest = String(destPath || '').trim();
+    if (!rawDest) throw new Error('Backup destination path is required.');
+    const target = resolve(rawDest);
     if (!isMemory && resolve(dbPath) === target) {
       throw new Error('Backup destination must differ from the active database path.');
     }

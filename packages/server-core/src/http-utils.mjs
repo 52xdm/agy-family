@@ -217,7 +217,7 @@ export function jsonRes(body, status = 200, extraHeaders = {}, { allowCors = tru
   if (allowCors) {
     headers['Access-Control-Allow-Origin'] = '*';
     headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-View-Key, If-None-Match';
-    headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
+    headers['Access-Control-Allow-Methods'] = 'GET, HEAD, POST, OPTIONS';
     headers['Access-Control-Expose-Headers'] = 'ETag';
   }
   if (isNullBody) {
@@ -388,8 +388,8 @@ export async function runBatchRead(db, statements = []) {
 }
 
 export const UPSERT_MEMBER_DEVICE_SQL = `INSERT INTO member_devices
-  (member_id, device_id, platform, client_kind, client_version, last_ip, last_country, last_city, last_seen_at, first_seen_at, downgraded_at)
- VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  (member_id, device_id, platform, client_kind, client_version, last_ip, last_country, last_city, last_seen_at, first_seen_at, downgraded_at, retired_at)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
  ON CONFLICT (member_id, device_id)
  DO UPDATE SET
    platform = CASE WHEN excluded.platform != '' THEN excluded.platform ELSE member_devices.platform END,
@@ -399,7 +399,8 @@ export const UPSERT_MEMBER_DEVICE_SQL = `INSERT INTO member_devices
    last_country = CASE WHEN excluded.last_country != '' THEN excluded.last_country ELSE member_devices.last_country END,
    last_city = CASE WHEN excluded.last_city != '' THEN excluded.last_city ELSE member_devices.last_city END,
    last_seen_at = excluded.last_seen_at,
-   downgraded_at = COALESCE(member_devices.downgraded_at, excluded.downgraded_at)`;
+   downgraded_at = COALESCE(member_devices.downgraded_at, excluded.downgraded_at),
+   retired_at = NULL`;
 
 // Keep one row per scope. A late Claude measurement may be newer for Claude
 // even when a newer Gemini write has already advanced the row's observed_at.

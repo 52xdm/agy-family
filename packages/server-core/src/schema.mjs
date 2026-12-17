@@ -173,6 +173,7 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     last_seen_at INTEGER NOT NULL,
     first_seen_at INTEGER NOT NULL,
     downgraded_at INTEGER,
+    retired_at INTEGER,
     PRIMARY KEY (member_id, device_id)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_member_devices_member ON member_devices (member_id, last_seen_at DESC)`,
@@ -312,7 +313,10 @@ const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
   ],
   [
     'member_devices',
-    [['downgraded_at', 'ALTER TABLE member_devices ADD COLUMN downgraded_at INTEGER']],
+    [
+      ['downgraded_at', 'ALTER TABLE member_devices ADD COLUMN downgraded_at INTEGER'],
+      ['retired_at', 'ALTER TABLE member_devices ADD COLUMN retired_at INTEGER'],
+    ],
   ],
 ]);
 

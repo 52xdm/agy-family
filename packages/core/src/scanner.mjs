@@ -531,9 +531,10 @@ export async function scanLocalUsage({
       let stat;
       let fileId = fullPath;
       let fileSource = source;
+      let resolvedRealFile = null;
       try {
         stat = statSync(fullPath);
-        if (stat.ino && Number.isSafeInteger(stat.ino) && process.platform !== 'win32') {
+        if (stat.ino && Number.isSafeInteger(stat.dev) && Number.isSafeInteger(stat.ino) && process.platform !== 'win32') {
           fileId = `${stat.dev}:${stat.ino}`;
         } else {
           const biStat = statSync(fullPath, { bigint: true });
@@ -543,7 +544,8 @@ export async function scanLocalUsage({
         // Parent `dir` was already checked for hosted path classification above; only individual
         // file symlinks inside a native directory can point out to an external hosted store.
         if (!isHosted && isSymlink) {
-          const realFile = realpathSync.native(fullPath);
+          resolvedRealFile = realpathSync.native(fullPath);
+          const realFile = resolvedRealFile;
           const inferredFileHosted = inferHostedSourceFromRealPath(realFile, true);
           if (inferredFileHosted) {
             let fileAuth = null;
@@ -595,13 +597,25 @@ export async function scanLocalUsage({
       let walSize = 0;
       // Only stat `<file>-wal` when `readdirSync` saw it (or when `file` is a symlink whose real `-wal` may live alongside target).
       if (dirNames.has(`${file}-wal`) || isSymlink) {
-        const walPath = `${fullPath}-wal`;
-        try {
-          const wStat = statSync(walPath);
+        let wStat = null;
+        if (dirNames.has(`${file}-wal`)) {
+          try {
+            wStat = statSync(`${fullPath}-wal`);
+          } catch (err) {
+            if (err.code !== 'ENOENT') complete = false;
+          }
+        }
+        if (!wStat && isSymlink) {
+          try {
+            const realTarget = resolvedRealFile || realpathSync.native(fullPath);
+            wStat = statSync(`${realTarget}-wal`);
+          } catch (err) {
+            if (err.code !== 'ENOENT') complete = false;
+          }
+        }
+        if (wStat) {
           walMtimeMs = wStat.mtimeMs;
           walSize = wStat.size;
-        } catch (err) {
-          if (err.code !== 'ENOENT') complete = false;
         }
       }
 

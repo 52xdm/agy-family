@@ -257,7 +257,9 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     const throughAt = Number(d.through_at) || 0;
     const rawSeen = d.last_seen_at ?? d.lastSeenAt;
     const lastSeenAt = rawSeen != null && Number.isFinite(Number(rawSeen)) && Number(rawSeen) > 0 ? Number(rawSeen) : null;
-    known.set(d.device_id, { throughAt, lastSeenAt });
+    const rawRetired = d.retired_at ?? d.retiredAt;
+    const retiredAt = rawRetired != null && Number.isFinite(Number(rawRetired)) && Number(rawRetired) > 0 ? Number(rawRetired) : null;
+    known.set(d.device_id, { throughAt, lastSeenAt, retiredAt });
   }
   const out = {};
   if (!quota?.configured) return out;
@@ -331,6 +333,7 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
       expectedMembers++;
       const relevant = [];
       for (const [devId, meta] of knownDevices.entries()) {
+        if (meta.retiredAt !== null) continue;
         // Ignore retired devices that had no sync or usage in the current cycle.
         const isActiveInCycle = meta.lastSeenAt === null || meta.lastSeenAt >= cycleStartMs || meta.throughAt >= cycleStartMs || cycleUsedIds.has(devId);
         if (isActiveInCycle) relevant.push(meta.throughAt);

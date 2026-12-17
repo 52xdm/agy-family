@@ -8252,15 +8252,17 @@ test('Stage 5 web dashboard: external immutable versioned assets, strict script-
     assert.match(rootHtml, tagRe, `${id} must declare role="dialog" and aria-modal="true"`);
   }
 
-  // 2. Versioned CSS & JS bundles return immutable caching + 304 on If-None-Match
+  // 2. Versioned CSS & JS bundles return weak ETag + Vary: Accept-Encoding + immutable caching + 304 on If-None-Match + HEAD
   const jsRes = await app(new Request(`https://family.example/assets/app.${SERVER_VERSION}.js`));
   assert.equal(jsRes.status, 200);
   assert.equal(jsRes.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+  assert.equal(jsRes.headers.get('vary'), 'Accept-Encoding');
   const jsEtag = jsRes.headers.get('etag');
-  assert.ok(jsEtag);
+  assert.match(jsEtag || '', /^W\/"agf-js-/);
   const jsSource = await jsRes.text();
   assert.doesNotThrow(() => new Function(jsSource), 'external JS bundle must parse cleanly');
   assert.ok(jsSource.includes('typeof showConfirmDialog === \'function\''), 'purge confirmation must prefer custom showConfirmDialog modal');
+  assert.equal(jsSource.includes('CSS.escape('), false, 'meter tooltip re-anchoring must not depend on CSS.escape in headless runtimes');
 
   const js304 = await app(
     new Request(`https://family.example/assets/app.${SERVER_VERSION}.js`, {
@@ -8268,7 +8270,14 @@ test('Stage 5 web dashboard: external immutable versioned assets, strict script-
     }),
   );
   assert.equal(js304.status, 304);
+  assert.equal(js304.headers.get('vary'), 'Accept-Encoding');
   assert.equal(await js304.text(), '');
+
+  for (const headPath of ['/health', '/', `/assets/app.${SERVER_VERSION}.js`, '/api/board?period=today']) {
+    const headRes = await app(new Request(`https://family.example${headPath}`, { method: 'HEAD' }));
+    assert.equal(headRes.status, 200, `HEAD ${headPath} must return 200`);
+    assert.equal(await headRes.text(), '', `HEAD ${headPath} must have empty body`);
+  }
 
   const cssRes = await app(new Request(`https://family.example/assets/app.${SERVER_VERSION}.css`));
   assert.equal(cssRes.status, 200);
@@ -8311,4 +8320,77 @@ test('Stage 5 web dashboard: external immutable versioned assets, strict script-
   assert.equal(b2Json.members.length, 1);
 
   db.close();
+});
+
+test('Stage 6 hardening: agy-family backup CLI works locally, via explicit --url/--admin-key, and via linked host config; backupTo rejects empty path', async (t) => {
+  const { mkdtempSync, rmSync, existsSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join, resolve } = await import('node:path');
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const { fileURLToPath } = await import('node:url');
+  const execFileAsync = promisify(execFile);
+
+  const tmp = mkdtempSync(join(tmpdir(), 'agy-family-backup-cli-'));
+  const fakeHome = join(tmp, 'home');
+  const liveDbPath = join(tmp, 'live.sqlite');
+  const cliBin = resolve(fileURLToPath(new URL('../packages/cli/bin/agy-family.mjs', import.meta.url)));
+
+  const inst = await startNodeServer({
+    port: 0,
+    host: '127.0.0.1',
+    dbPath: liveDbPath,
+    adminKey: 'adm_backup_cli_key',
+    disableBackgroundJobs: true,
+  });
+  t.after(async () => {
+    await inst.close();
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // backupTo('') must reject before resolve('') turns empty string into process.cwd()
+  await assert.rejects(() => inst.db.backupTo('   '), /Backup destination path is required/);
+
+  const base = `http://127.0.0.1:${inst.port}`;
+  const createRes = await fetch(`${base}/api/admin/members`, {
+    method: 'POST',
+    headers: { 'X-Admin-Key': 'adm_backup_cli_key', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Carol' }),
+  });
+  assert.equal(createRes.status, 201);
+
+  const runCli = async (cliArgs) => {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [cliBin, ...cliArgs], {
+      env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome },
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    return { stdout, stderr };
+  };
+
+  // 1. Local --db backup
+  const localOut = join(tmp, 'local-snap.sqlite');
+  await runCli(['backup', '--db', liveDbPath, '--out', localOut]);
+  assert.equal(existsSync(localOut), true);
+
+  // 2. Remote explicit --url + --admin-key backup
+  const explicitOut = join(tmp, 'remote-explicit.sqlite');
+  await runCli(['backup', '--url', base, '--admin-key', 'adm_backup_cli_key', '--out', explicitOut]);
+  assert.equal(existsSync(explicitOut), true);
+
+  // 3. Remote linked-host backup (no --url / --admin-key flags)
+  await runCli(['host', 'link', '--url', base, '--admin-key', 'adm_backup_cli_key']);
+  const linkedOut = join(tmp, 'remote-linked.sqlite');
+  await runCli(['backup', '--out', linkedOut]);
+  assert.equal(existsSync(linkedOut), true);
+
+  for (const snapPath of [localOut, explicitOut, linkedOut]) {
+    const checkDb = createSqliteAdapter(snapPath);
+    try {
+      const row = await checkDb.get('SELECT name FROM members WHERE name = ?', ['Carol']);
+      assert.equal(row?.name, 'Carol');
+    } finally {
+      checkDb.close();
+    }
+  }
 });

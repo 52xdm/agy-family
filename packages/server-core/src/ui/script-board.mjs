@@ -1287,7 +1287,10 @@ function renderMemberRows(d, opts) {
     if (newBox) newBox.innerHTML = prevExpandedHtml;
   }
   if (prevHoveredMid && typeof showQuotaTipFor === 'function') {
-    const nextAnchor = tbody.querySelector('.meter-box[data-meter-mid="' + CSS.escape(prevHoveredMid) + '"]');
+    const nextAnchor =
+      Array.from(tbody.querySelectorAll('.meter-box[data-meter-mid]')).find(
+        (el) => el.getAttribute('data-meter-mid') === prevHoveredMid,
+      ) || null;
     if (nextAnchor) {
       showQuotaTipFor(nextAnchor);
     } else if (typeof hideQuotaTip === 'function') {

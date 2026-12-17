@@ -2940,3 +2940,59 @@ test('v0.7.11 client P0-2, P0-4 & P2-10: Windows statusLine tap, Desktop App vs 
   assert.ok(msUntilNextAutoSync({ home: coexHome, now: now + 1000 }) > 0, 'Audit #6: msUntilNextAutoSync must be positive after recovery');
   assert.ok(appSupportDir.length > 0);
 });
+
+test('scanLocalUsage invalidates warm cache when a symlinked DB accumulates uncheckpointed target -wal frames', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-family-symwal-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const convDir = join(root, 'conversations');
+  const extDir = join(root, 'external-target');
+  mkdirSync(convDir, { recursive: true });
+  mkdirSync(extDir, { recursive: true });
+
+  const now = Date.UTC(2026, 11, 17, 10, 0, 0);
+  const ts1 = Date.UTC(2026, 11, 17, 9, 10, 0);
+  const ts2 = Date.UTC(2026, 11, 17, 9, 25, 0);
+  const realDbPath = join(extDir, 'target-conv.db');
+  const linkDbPath = join(convDir, 'linked-conv.db');
+
+  const db = new DatabaseSync(realDbPath);
+  db.exec('PRAGMA journal_mode = WAL; CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB);');
+  db.prepare('INSERT INTO steps (step_type, status, metadata) VALUES (?, ?, ?)').run(
+    15,
+    3,
+    makeStepMetadata({ tsMs: ts1, modelEnum: 1535, input: 10_000, output: 1_000, cacheRead: 0 }),
+  );
+
+  try {
+    symlinkSync(realDbPath, linkDbPath);
+  } catch (err) {
+    db.close();
+    if (process.platform === 'win32' && (err.code === 'EPERM' || err.code === 'EACCES')) return;
+    throw err;
+  }
+
+  try {
+    const roots = [{ source: 'cli', dir: convDir }];
+    const scan1 = await scanLocalUsage({ roots, now, fileCache: {} });
+    assert.equal(scan1.cacheDirty, true);
+    assert.equal(scan1.odometer.allTimeSteps, 1);
+
+    const scan2 = await scanLocalUsage({ roots, now, fileCache: scan1.nextCache });
+    assert.equal(scan2.cacheDirty, false);
+    assert.equal(scan2.odometer.allTimeSteps, 1);
+
+    // Append another step while keeping WAL uncheckpointed (`target-conv.db-wal` grows in `extDir`, not `convDir`)
+    db.prepare('INSERT INTO steps (step_type, status, metadata) VALUES (?, ?, ?)').run(
+      15,
+      3,
+      makeStepMetadata({ tsMs: ts2, modelEnum: 1535, input: 25_000, output: 2_500, cacheRead: 0 }),
+    );
+
+    const scan3 = await scanLocalUsage({ roots, now, fileCache: scan2.nextCache });
+    assert.equal(scan3.cacheDirty, true, 'warm scan must detect target -wal growth through symlink');
+    assert.equal(scan3.odometer.allTimeSteps, 2);
+    assert.equal(scan3.odometer.allTimeTokens, 38_500);
+  } finally {
+    db.close();
+  }
+});

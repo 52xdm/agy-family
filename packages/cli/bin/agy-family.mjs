@@ -3862,7 +3862,7 @@ async function main() {
   if (cmd === 'backup') {
     const outFlag = readFlag(args, '--out') || readFlag(args, '-o');
     const dbFlag = readFlag(args, '--db');
-    const groupFlag = readFlag(args, '--group') || '';
+    const groupSelector = readFlag(args, '--group') || readFlag(args, '--host') || '';
     const urlFlag = readFlag(args, '--url') || '';
     const keyFlag = readFlag(args, '--admin-key') || '';
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
@@ -3885,22 +3885,26 @@ async function main() {
       return;
     }
 
-    const creds = savedBoardCredentials({
-      home,
-      selector: groupFlag,
-      explicitUrl: urlFlag,
-      explicitAdminKey: keyFlag,
-    });
-    if (!creds?.url || !creds?.adminKey) {
+    const hostCfg = groupSelector ? resolveHostEntry(groupSelector) : resolveHostEntry('');
+    if (groupSelector && !hostCfg) {
+      console.error(formatHostSelectorError(groupSelector));
+      process.exit(1);
+    }
+    const resolvedUrl = urlFlag || hostCfg?.url || '';
+    const resolvedKey =
+      keyFlag ||
+      savedBoardCredentials(resolvedUrl, { host: hostCfg }).adminKey ||
+      (!urlFlag && !groupSelector ? process.env.AGY_FAMILY_ADMIN_KEY : '');
+    if (!resolvedUrl || !resolvedKey) {
       console.error(
         'Error: Provide --db <local-sqlite-path> OR admin credentials (--url / --admin-key or a linked host via "agy-family host link").',
       );
       process.exit(1);
     }
-    const targetUrl = `${normalizeBaseUrl(creds.url)}/api/admin/backup.sqlite`;
+    const targetUrl = `${normalizeBaseUrl(resolvedUrl)}/api/admin/backup.sqlite`;
     const res = await fetch(targetUrl, {
       method: 'GET',
-      headers: { 'X-Admin-Key': creds.adminKey },
+      headers: { 'X-Admin-Key': resolvedKey },
       redirect: 'error',
     });
     if (!res.ok) {

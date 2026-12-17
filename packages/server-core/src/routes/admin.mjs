@@ -250,6 +250,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     }
     const devicesByMember = new Map();
     for (const d of deviceRows || []) {
+      if (d.retired_at != null) continue;
       const list = devicesByMember.get(d.member_id) || [];
       list.push({
         deviceId: d.device_id,
@@ -271,6 +272,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     const versionDeviceCounts = new Map();
     const versionSet = new Set([SERVER_VERSION, ...RECENT_CLIENT_VERSIONS]);
     for (const d of deviceRows || []) {
+      if (d.retired_at != null) continue;
       const ver = safeVersion(d.client_version);
       if (ver) {
         versionSet.add(ver);
@@ -521,10 +523,10 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       { sql: 'UPDATE members SET token_hash = ? WHERE id = ?', params: [tokenHash, id] },
       { sql: 'DELETE FROM web_sessions WHERE member_id = ?', params: [id] },
       { sql: 'DELETE FROM web_tickets WHERE member_id = ?', params: [id] },
-      // Reset active device slots & stale coverage on invite rotation (preserving usage_buckets & device_odometers)
-      // so a member who switched computers after hitting the 8-device cap can immediately re-enroll.
-      { sql: 'DELETE FROM member_devices WHERE member_id = ?', params: [id] },
-      { sql: 'DELETE FROM device_sync_coverage WHERE member_id = ?', params: [id] },
+      // Soft-retire active device slots on invite rotation (preserving client_version, downgraded_at,
+      // usage_buckets & device_odometers so weekly pool coverage doesn't stall and upgrade re-baselines
+      // can never be replayed) so a member who switched computers after hitting the 8-device cap can re-enroll.
+      { sql: 'UPDATE member_devices SET retired_at = ? WHERE member_id = ? AND retired_at IS NULL', params: [now, id] },
       { sql: 'DELETE FROM device_version_state WHERE member_id = ?', params: [id] },
     ]);
 
@@ -557,8 +559,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     const member = await db.get('SELECT id FROM members WHERE id = ?', [id]);
     if (!member) return adminJsonRes({ error: 'Member not found.' }, 404);
     await runBatchedWrites(db, [
-      { sql: 'DELETE FROM member_devices WHERE member_id = ? AND device_id = ?', params: [id, targetDeviceId] },
-      { sql: 'DELETE FROM device_sync_coverage WHERE member_id = ? AND device_id = ?', params: [id, targetDeviceId] },
+      { sql: 'UPDATE member_devices SET retired_at = ? WHERE member_id = ? AND device_id = ?', params: [now, id, targetDeviceId] },
       { sql: 'DELETE FROM device_version_state WHERE member_id = ? AND device_id = ?', params: [id, targetDeviceId] },
     ]);
     return adminJsonRes({ ok: true, memberId: id, deviceId: targetDeviceId, removed: true });

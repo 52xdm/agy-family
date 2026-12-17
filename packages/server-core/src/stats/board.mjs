@@ -481,6 +481,7 @@ export async function buildBoardPayload(
 
   const knownDevicesByMember = new Map();
   for (const kd of knownDeviceRows || []) {
+    if (kd.retired_at != null) continue;
     const entry = knownDevicesByMember.get(kd.member_id) || { ids: new Set(), latest: null, list: [] };
     if (kd.device_id) entry.ids.add(kd.device_id);
     if (!entry.latest) entry.latest = kd;
@@ -1201,7 +1202,7 @@ export async function buildMemberDetailPayload(
   const knownDeviceMap = new Map();
   for (const kd of allDevices.filter((d) => d.member_id === member.id)) {
     knownDeviceMap.set(kd.device_id, kd);
-    if (!deviceMap.has(kd.device_id)) {
+    if (!deviceMap.has(kd.device_id) && kd.retired_at == null) {
       deviceMap.set(kd.device_id, {
         deviceId: kd.device_id,
         ...emptySourceTotals(),

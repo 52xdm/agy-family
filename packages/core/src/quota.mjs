@@ -222,7 +222,10 @@ function normalizeMasterBinding(raw, { defaultUnscopedOrigin = undefined } = {})
   const boundAtNum = Number(raw.boundAt);
   const ambiguous = !url && Boolean(raw.ambiguous);
   const rawOrigin = raw.unscopedOrigin || defaultUnscopedOrigin;
-  const unscopedOrigin = !url && !ambiguous && (rawOrigin === 'no-host' || rawOrigin === 'legacy') ? rawOrigin : undefined;
+  const unscopedOrigin =
+    !url && !ambiguous && (rawOrigin === 'no-host' || rawOrigin === 'no-host-verified' || rawOrigin === 'legacy')
+      ? rawOrigin
+      : undefined;
   return {
     ...(url ? { url } : {}),
     ...(hostId ? { hostId } : {}),
@@ -361,14 +364,15 @@ export function resolveMasterConfigForBoard({
       return { binding: pending, status: 'implicit-single', needsPin: false };
     }
     if (effectiveCount === 1 && !otherPinned) {
-      const isLegacy = reg.isLegacyV1 || pending.unscopedOrigin === 'legacy';
-      if (isLegacy) {
+      const canImplicitSingle =
+        reg.isLegacyV1 || pending.unscopedOrigin === 'legacy' || pending.unscopedOrigin === 'no-host-verified';
+      if (canImplicitSingle) {
         if (!norm || (effectiveSoleUrl && sameBoardUrl(norm, effectiveSoleUrl))) {
           return { binding: pending, status: 'implicit-single', needsPin: Boolean(norm) };
         }
         return { binding: null, status: 'unbound' };
       }
-      // Unconfirmed v2 `no-host` entries cannot be distinguished structurally from
+      // Unconfirmed preview v2 `no-host` entries cannot be distinguished structurally from
       // invalid preview-version records; require explicit confirmation via bind/unlink.
       return { binding: null, status: 'ambiguous-legacy', ambiguousBinding: pending };
     }
@@ -574,7 +578,9 @@ export function upsertMasterConfig(
   if (String(entry?.url || '').trim()) {
     normalizeBaseUrl(entry.url);
   }
-  const norm = normalizeMasterBinding(entry, { defaultUnscopedOrigin: entry?.url ? undefined : 'no-host' });
+  const norm = normalizeMasterBinding(entry, {
+    defaultUnscopedOrigin: entry?.url ? undefined : effectiveCount === 0 ? 'no-host-verified' : 'no-host',
+  });
   if (!norm?.emailHash) throw new Error('Specify a valid master email or sign in with "agy-family login".');
 
   let movedFrom = null;

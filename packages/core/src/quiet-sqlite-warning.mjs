@@ -1,7 +1,10 @@
 // Suppress Node.js 22.x ExperimentalWarning specifically for built-in node:sqlite
 // without hiding any other warnings. Must run before lazily loading node:sqlite.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { chmodSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { dirname } from 'node:path';
 
 let cachedSqlite = null;
 
@@ -40,4 +43,102 @@ export async function loadSqliteAsync() {
     cachedSqlite = await import('node:sqlite');
   }
   return cachedSqlite;
+}
+
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+export function sleepSyncMs(ms) {
+  if (ms > 0) Atomics.wait(SLEEP_BUF, 0, 0, ms);
+}
+
+const lockContext = new AsyncLocalStorage();
+const heldLocks = new Map(); // key -> Promise that settles when holder releases
+
+function isMissingSqliteModuleError(err) {
+  const code = String(err?.code || '');
+  return code === 'ERR_UNKNOWN_BUILTIN_MODULE' || code === 'MODULE_NOT_FOUND' || code === 'ERR_MODULE_NOT_FOUND';
+}
+
+function isSqliteBusyError(err) {
+  const msg = String(err?.message || '').toLowerCase();
+  return err?.errcode === 5 || err?.errcode === 6 || err?.code === 'SQLITE_BUSY' || msg.includes('database is locked') || msg.includes('database is busy');
+}
+
+// Re-entrant (per AsyncLocalStorage call context) cross-process SQLite file lock.
+// Unrelated concurrent async callers in the same process wait on the holder instead of interleaving.
+// Only falls back to unlocked execution when `node:sqlite` is unavailable; retries SQLITE_BUSY briefly and throws instead of failing open.
+export function withSqliteFileLock(lockPath, run, { busyTimeoutMs = 5000, busyRetries = 1, retryDelayMs = 300 } = {}) {
+  const key = String(lockPath || '');
+  const activeSet = lockContext.getStore();
+  if (activeSet?.has(key)) return run();
+  if (heldLocks.has(key)) {
+    const prev = heldLocks.get(key);
+    return prev.then(() => withSqliteFileLock(key, run, { busyTimeoutMs, busyRetries, retryDelayMs }));
+  }
+  let DatabaseSync;
+  try {
+    ({ DatabaseSync } = loadSqliteSync());
+  } catch (err) {
+    if (isMissingSqliteModuleError(err)) return run();
+    throw err;
+  }
+  const dir = dirname(key);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let db = null;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      db = new DatabaseSync(key);
+      try {
+        chmodSync(key, 0o600);
+      } catch {
+        // Ignore chmod failures on non-POSIX systems.
+      }
+      db.exec(`PRAGMA busy_timeout=${Math.max(100, Number(busyTimeoutMs) || 5000)}; BEGIN IMMEDIATE;`);
+      break;
+    } catch (err) {
+      if (db) {
+        try { db.close(); } catch {}
+        db = null;
+      }
+      if (isSqliteBusyError(err) && attempt < busyRetries) {
+        sleepSyncMs(retryDelayMs * (attempt + 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+  let resolveHeld;
+  const heldPromise = new Promise((r) => { resolveHeld = r; });
+  heldLocks.set(key, heldPromise);
+  const nextSet = new Set(activeSet || []);
+  nextSet.add(key);
+  const release = (commit) => {
+    if (heldLocks.get(key) === heldPromise) heldLocks.delete(key);
+    try {
+      db.exec(commit ? 'COMMIT' : 'ROLLBACK');
+    } catch {
+      try { db.exec('ROLLBACK'); } catch {}
+    }
+    try { db.close(); } catch {}
+    resolveHeld();
+  };
+  try {
+    const result = lockContext.run(nextSet, run);
+    if (result && typeof result.then === 'function') {
+      return result.then(
+        (val) => {
+          release(true);
+          return val;
+        },
+        (err) => {
+          release(false);
+          throw err;
+        },
+      );
+    }
+    release(true);
+    return result;
+  } catch (err) {
+    release(false);
+    throw err;
+  }
 }

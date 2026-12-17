@@ -54,6 +54,7 @@ import {
   syncLocalPricingCache,
   uninstallStatusLineTap,
   upsertMasterConfig,
+  withSqliteFileLock,
   writeActiveAccountCache,
 } from '../../core/src/index.mjs';
 import { quotaRefreshHint, requestQuota, runQuotaAuthCommand } from '../src/quota-refresh.mjs';
@@ -224,16 +225,51 @@ function assertFlagsHaveValues(args, names) {
   }
 }
 
-function splitPositionalAndFlags(slice, valueFlags = new Set()) {
+function readSingleFlag(args, names, label = names[0]) {
+  const list = Array.isArray(names) ? names : [names];
+  assertFlagsHaveValues(args, list);
+  const values = [];
+  for (const name of list) {
+    for (const v of readAllFlags(args, name)) {
+      values.push(String(v || '').trim());
+    }
+  }
+  if (values.length === 0) return '';
+  const unique = [...new Set(values)];
+  if (unique.length > 1) {
+    throw new Error(`Conflicting options: received multiple values for ${label}. Specify only one target.`);
+  }
+  return unique[0];
+}
+
+function validateCommandArgs(slice, { valueFlags = new Set(), boolFlags = new Set(), command = '' } = {}) {
   const positional = [];
   const flags = [];
   for (let i = 0; i < slice.length; i++) {
     const a = slice[i];
     if (a.startsWith('-')) {
       const eq = a.indexOf('=');
-      const flagName = eq >= 0 ? a.slice(0, eq) : a;
-      flags.push(flagName);
-      if (eq < 0 && valueFlags.has(flagName)) i += 1;
+      const hasEq = eq >= 0;
+      const flagName = hasEq ? a.slice(0, eq) : a;
+      if (boolFlags.has(flagName)) {
+        if (hasEq) {
+          throw new Error(`Option ${flagName} is a boolean flag and does not accept a value ("${a}").`);
+        }
+        flags.push(flagName);
+      } else if (valueFlags.has(flagName)) {
+        if (hasEq) {
+          if (!a.slice(eq + 1).trim()) throw new Error(`Option ${flagName} requires a value.`);
+        } else {
+          const next = slice[i + 1];
+          if (next === undefined || next.startsWith('--') || !String(next).trim()) {
+            throw new Error(`Option ${flagName} requires a value.`);
+          }
+          i += 1;
+        }
+        flags.push(flagName);
+      } else {
+        throw new Error(`Unknown option for "${command}": ${flagName}.`);
+      }
     } else {
       positional.push(a);
     }
@@ -1118,24 +1154,51 @@ async function bindMasterAccountLocally({
       throw new Error(`Master bindings changed concurrently during ${stage}; aborted without overwriting.`);
     }
   };
-  const commitInLock = (reg, masterReg, entry) => {
+  const commitInLock = (reg, masterReg, entry, { pushedRemote = false } = {}) => {
     const activeHost = resolveHostEntry('', { home });
     const installedStop =
       !noHook &&
       masterReg.bindings.length === 0 &&
       !readClientMemberships(home).memberships.length &&
       configureMasterStopHook({ home, cliPath: THIS_CLI_PATH });
-    const up = upsertMasterConfig(entry, {
-      home,
-      force: Boolean(force),
-      activeUrl: activeHost?.url || '',
-      installedStop: installedStop || masterReg.installedStop,
-      hosts: reg.hosts,
+    const willReplaceDiffHash = resolveEffectiveMasterBindings({ home, hosts: reg.hosts, masterReg }).some((b) => {
+      const bh = normalizeSha256Hex(b?.emailHash || '');
+      if (!bh || bh === resolvedHash) return false;
+      if (normTargetUrl) {
+        if (b.url && sameBoardUrl(b.url, normTargetUrl)) return true;
+        if (!b.url && !b.ambiguous && reg.hosts.length === 0) return true;
+        return false;
+      }
+      return !b.url && !b.ambiguous;
     });
-    if (up.replacedHashes?.length > 0) {
-      cleanupUnreferencedMasterAuth({ home, removedHashes: up.replacedHashes, hadInstalledStop: false });
+    const runCommit = () => {
+      const up = upsertMasterConfig(entry, {
+        home,
+        force: Boolean(force),
+        activeUrl: activeHost?.url || '',
+        installedStop: installedStop || masterReg.installedStop,
+        hosts: reg.hosts,
+      });
+      if (up.replacedHashes?.length > 0) {
+        cleanupUnreferencedMasterAuth({ home, removedHashes: up.replacedHashes, hadInstalledStop: false });
+      }
+      return { ...up, installedStop };
+    };
+    if (!willReplaceDiffHash) return runCommit();
+    // Pre-acquire quota-profiles.lock.db BEFORE mutating master.json (strict lock order:
+    // client-config.lock.db -> quota-profiles.lock.db) so a busy profile lock never drops
+    // the old binding hash and makes a subsequent retry unable to clean up the displaced auth.
+    const profileLockPath = join(home, '.config', 'agy-family', 'quota-profiles.lock.db');
+    try {
+      return withSqliteFileLock(profileLockPath, runCommit, { busyTimeoutMs: 5000, busyRetries: 0 });
+    } catch (err) {
+      if (pushedRemote) {
+        throw new Error(
+          `Remote target board accepted the quota upload (cannot be recalled), but local commit/cleanup failed (${err.message}). Local bindings were left unchanged; retry once the other process finishes.`,
+        );
+      }
+      throw err;
     }
-    return { ...up, installedStop };
   };
 
   const plan = withClientConfigLock(home, () => {
@@ -1211,10 +1274,12 @@ async function bindMasterAccountLocally({
         throw err;
       }
     });
+    let pushedRemote = false;
     if (quota && quota.emailHash === resolvedHash) {
       let pushRes;
       try {
         pushRes = await pushMasterQuotaToServer({ url: normTargetUrl, adminKey: targetKey, quota });
+        pushedRemote = true;
       } catch (err) {
         cleanupLateCache();
         throw err;
@@ -1228,7 +1293,7 @@ async function bindMasterAccountLocally({
       const liveMasterReg = readMasterRegistry({ home });
       try {
         assertHostAndSnapshots(liveReg, liveMasterReg, plan, 'commit');
-        return { deferCommit: true, ...commitInLock(liveReg, liveMasterReg, plan.entry) };
+        return { deferCommit: true, ...commitInLock(liveReg, liveMasterReg, plan.entry, { pushedRemote }) };
       } catch (err) {
         cleanupLateCache();
         throw err;
@@ -1424,9 +1489,8 @@ async function main() {
     const refreshQuota = args.includes('--refresh-quota') || args.includes('--refresh');
     const noProbe = args.includes('--no-probe');
     const trustHosted = args.includes('--trust-hosted');
-    assertFlagsHaveValues(args, ['--group', '--host', '--membership-id']);
-    const groupSelector = readFlag(args, '--group') || readFlag(args, '--host');
-    const membershipIdSelector = readFlag(args, '--membership-id');
+    const groupSelector = readSingleFlag(args, ['--group', '--host'], '--group/--host');
+    const membershipIdSelector = readSingleFlag(args, ['--membership-id'], '--membership-id');
     const memberOnly = args.includes('--member-only') || Boolean(membershipIdSelector);
     const daysIdx = args.indexOf('--days');
     const lookbackDays = daysIdx >= 0 ? Number(args[daysIdx + 1]) || 31 : 31;
@@ -2814,36 +2878,61 @@ async function main() {
   }
 
   if (cmd === 'master') {
-    const action = (args[1] || 'status').toLowerCase();
+    const hasSubcommand = Boolean(args[1] && !args[1].startsWith('-'));
+    const action = (hasSubcommand ? args[1] : 'status').toLowerCase();
+    const actionArgs = args.slice(hasSubcommand ? 2 : 1);
     const isQuiet = args.includes('--quiet');
     const isAfterTurn = args.includes('--after-turn');
     const isNoProbe = args.includes('--no-probe');
     const silentBg = action === 'sync' && isQuiet && (isAfterTurn || isNoProbe);
+    const isUnlink = action === 'unlink' || action === 'remove' || action === 'clear';
+    const actionSchemas = {
+      unlink: { valueFlags: new Set(['--group', '--host', '--url']), boolFlags: new Set(['--legacy', '--all', '--quiet']) },
+      sync: { valueFlags: new Set(['--group', '--host', '--url', '--admin-key']), boolFlags: new Set(['--all', '--quiet', '--after-turn', '--no-probe', '--refresh']) },
+      bind: { valueFlags: new Set(['--group', '--host', '--url', '--admin-key', '--email']), boolFlags: new Set(['--force', '-f', '--no-hook', '--yes', '--no-wizard', '--no-probe', '--quiet']) },
+      status: { valueFlags: new Set(['--group', '--host', '--url', '--admin-key']), boolFlags: new Set(['--no-probe', '--quiet', '--json']) },
+      set: {
+        valueFlags: new Set(['--group', '--host', '--url', '--admin-key', '--gemini-5h', '--gemini-weekly', '--3p-5h', '--claude-5h', '--3p-weekly', '--claude-weekly', '--tier', '--label']),
+        boolFlags: new Set(['--quiet']),
+      },
+    };
+    const schemaKey = isUnlink ? 'unlink' : action;
+    const schema = actionSchemas[schemaKey];
+    let parsedAction;
+    let groupSelector = '';
+    let adminKeyOverride = '';
+    const urlOverrides = [];
     try {
-      assertFlagsHaveValues(args, ['--url', '--admin-key', '--group', '--host', '--email']);
+      if (!schema) {
+        throw new Error(`Unknown "master" subcommand "${args[1]}". Expected one of: status, bind, sync, set, unlink.`);
+      }
+      parsedAction = validateCommandArgs(actionArgs, { ...schema, command: `master ${schemaKey}` });
+      if (!isUnlink && parsedAction.positional.length > 0) {
+        throw new Error(`Unexpected argument "${parsedAction.positional[0]}" for "master ${schemaKey}". Use --group <group> or --url <url>.`);
+      }
+      if (parsedAction.positional.some((p) => !String(p).trim())) {
+        throw new Error(`Empty positional argument is not allowed for "master ${schemaKey}".`);
+      }
+      groupSelector = readSingleFlag(actionArgs, ['--group', '--host'], '--group/--host');
+      adminKeyOverride = readSingleFlag(actionArgs, ['--admin-key'], '--admin-key');
+      if (schemaKey === 'bind') readSingleFlag(actionArgs, ['--email'], '--email');
+      const rawUrlOverrides = readAllFlags(actionArgs, '--url');
+      for (const rawU of rawUrlOverrides) {
+        urlOverrides.push(normalizeBaseUrl(rawU));
+      }
+      if (urlOverrides.length > 1 && action !== 'sync') {
+        const uniqueUrls = [...new Set(urlOverrides)];
+        if (uniqueUrls.length > 1) {
+          throw new Error('Conflicting options: multiple --url flags are only supported with "agy-family master sync".');
+        }
+        urlOverrides.length = 1;
+      }
     } catch (err) {
       if (silentBg) return;
       console.error(`Error: ${err.message}`);
       process.exit(1);
     }
-    const rawUrlOverrides = readAllFlags(args, '--url');
-    const urlOverrides = [];
-    for (const rawU of rawUrlOverrides) {
-      try {
-        urlOverrides.push(normalizeBaseUrl(rawU));
-      } catch (err) {
-        if (silentBg) return;
-        console.error(`Error: ${err.message}`);
-        process.exit(1);
-      }
-    }
-    if (urlOverrides.length > 1 && action !== 'sync') {
-      console.error('Error: Multiple --url flags are only supported with "agy-family master sync".');
-      process.exit(1);
-    }
     const urlOverride = urlOverrides[0] || '';
-    const adminKeyOverride = readFlag(args, '--admin-key');
-    const groupSelector = readFlag(args, '--group') || readFlag(args, '--host');
     if (groupSelector && urlOverrides.length > 1) {
       console.error('Error: Cannot combine --group with multiple --url flags.');
       process.exit(1);
@@ -2868,28 +2957,19 @@ async function main() {
     const targetLabel = host?.id || targetUrl;
     const targetKey = adminKeyOverride || savedBoardCredentials(targetUrl, { host }).adminKey;
 
-    if (action === 'unlink' || action === 'remove' || action === 'clear') {
-      const { positional: unlinkPos, flags: unlinkFlags } = splitPositionalAndFlags(
-        args.slice(2),
-        new Set(['--group', '--host', '--url']),
-      );
-      const allowedUnlinkFlags = new Set(['--group', '--host', '--url', '--legacy', '--all', '--quiet']);
-      const unknownFlag = unlinkFlags.find((f) => !allowedUnlinkFlags.has(f));
-      if (unknownFlag) {
-        console.error(`Error: Unknown option for "master unlink": ${unknownFlag}.`);
-        process.exit(1);
-      }
-      const unlinkAll = args.includes('--all');
+    if (isUnlink) {
+      const unlinkPos = parsedAction.positional;
+      const unlinkAll = actionArgs.includes('--all');
       const hasExplicitTarget = Boolean(groupSelector || urlOverride);
-      const hasPosLegacy = unlinkPos.length === 1 && unlinkPos[0].toLowerCase() === 'legacy';
-      const invalidPos = unlinkPos.filter((p) => p.toLowerCase() !== 'legacy');
+      const hasPosLegacy = unlinkPos.length === 1 && unlinkPos[0].trim().toLowerCase() === 'legacy';
+      const invalidPos = unlinkPos.filter((p) => p.trim().toLowerCase() !== 'legacy');
       if (invalidPos.length > 0 || unlinkPos.length > 1 || (hasPosLegacy && hasExplicitTarget)) {
         console.error(
           `Error: Unexpected argument "${invalidPos[0] || unlinkPos[1] || unlinkPos[0]}". Use --group <group>, --url <url>, --legacy, or --all.`,
         );
         process.exit(1);
       }
-      const unlinkLegacy = args.includes('--legacy') || hasPosLegacy;
+      const unlinkLegacy = actionArgs.includes('--legacy') || hasPosLegacy;
       if ([hasExplicitTarget, unlinkLegacy, unlinkAll].filter(Boolean).length > 1) {
         console.error('Error: Conflicting target options for "master unlink". Specify only one of --group/--url, --legacy, or --all.');
         process.exit(1);
@@ -3418,9 +3498,13 @@ async function main() {
       return;
     }
     if (action === 'link') {
-      assertFlagsHaveValues(args, ['--url', '--admin-key', '--name', '--db-name', '--db-id', '--title']);
-      const rawUrl = readFlag(args, '--url');
-      const adminKey = readFlag(args, '--admin-key');
+      validateCommandArgs(args.slice(2), {
+        valueFlags: new Set(['--url', '--admin-key', '--name', '--db-name', '--db-id', '--title']),
+        boolFlags: new Set(['--force', '-f']),
+        command: 'host link',
+      });
+      const rawUrl = readSingleFlag(args.slice(2), ['--url'], '--url');
+      const adminKey = readSingleFlag(args.slice(2), ['--admin-key'], '--admin-key');
       if (!rawUrl || !adminKey) {
         console.error(
           'Usage: agy-family host link --url <https://...> --admin-key <adm_...> [--name <alias>] [--force] [--db-name <db>] [--db-id <uuid>] [--title <title>]',
@@ -3493,18 +3577,16 @@ async function main() {
       return;
     }
     if (action === 'unlink' || action === 'remove') {
-      assertFlagsHaveValues(args, ['--group', '--host']);
-      const { positional: huPos, flags: huFlags } = splitPositionalAndFlags(
-        args.slice(2),
-        new Set(['--group', '--host']),
-      );
-      const allowedHuFlags = new Set(['--group', '--host']);
-      const unknownHuFlag = huFlags.find((f) => !allowedHuFlags.has(f));
-      if (unknownHuFlag) {
-        console.error(`Error: Unknown option for "host unlink": ${unknownHuFlag}. Use --group <group> or a positional group name.`);
+      const { positional: huPos } = validateCommandArgs(args.slice(2), {
+        valueFlags: new Set(['--group', '--host']),
+        boolFlags: new Set(),
+        command: 'host unlink',
+      });
+      const groupFlag = readSingleFlag(args.slice(2), ['--group', '--host'], '--group/--host');
+      if (huPos.some((p) => !String(p).trim())) {
+        console.error('Error: Target group name for "host unlink" cannot be empty.');
         process.exit(1);
       }
-      const groupFlag = readFlag(args, '--group') || readFlag(args, '--host');
       if ((groupFlag && huPos.length > 0) || huPos.length > 1) {
         console.error('Error: Too many arguments for "host unlink". Specify a single group name or --group <group>.');
         process.exit(1);

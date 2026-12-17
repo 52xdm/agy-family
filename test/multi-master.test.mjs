@@ -546,7 +546,7 @@ test('multi-master: legacy v1 migration handles 1->2 pin, 2->1 unlink without au
     upsertHostEntry({ id: 'board-y', url: by.url, adminKey: by.adminKey }, { home: dev.home });
     writeFileSync(
       masterConfigPath(dev.home),
-      JSON.stringify({ version: 2, bindings: [{ url: '', emailHash: HASH_X, maskedEmail: 'ma***@example.test', ambiguous: true, boundAt: 1000 }] }),
+      JSON.stringify({ version: 2, bindings: [{ emailHash: HASH_X, maskedEmail: 'ma***@example.test', ambiguous: true, boundAt: 1000 }] }),
     );
     await dev.cli(['master', 'bind', '--group', 'board-y', '--email', EMAIL_X, '--no-hook']);
     const raw = JSON.parse(readFileSync(masterConfigPath(dev.home), 'utf8'));
@@ -866,7 +866,7 @@ test('multi-master: review edge cases (no-arg unlink on unbound active host, sta
       version: 2,
       activeKey: bo.url,
       bindings: [
-        { url: '', emailHash: HASH_X, maskedEmail: 'ma***@example.test', ambiguous: true, boundAt: 1000 },
+        { emailHash: HASH_X, maskedEmail: 'ma***@example.test', ambiguous: true, boundAt: 1000 },
         { url: bl.url, hostId: 'legacy', emailHash: HASH_Y, maskedEmail: 'ma***@example.test', boundAt: 1001 },
       ],
     }),
@@ -1465,4 +1465,43 @@ test('multi-master: review-6386732949 regressions (statusline isolation, primary
   await d5.cli(['master', 'sync', '--url', b1.url, '--url', b2.url, '--quiet', '--no-probe']);
   assert.equal((await b1.overview()).masterSubscriptionQuota?.gemini?.weeklyPct, 71);
   assert.equal((await b2.overview()).masterSubscriptionQuota?.gemini?.weeklyPct, 24);
+
+  // 6) login rejects when ambiguous unfrozen v1 coexists with an unbound member seat (no email)
+  const d6 = makeDevice(t, 'amb-unbound-seat');
+  upsertHostEntry({ id: 'board-x', url: b1.url, adminKey: b1.adminKey }, { home: d6.home });
+  upsertHostEntry({ id: 'board-y', url: b2.url, adminKey: b2.adminKey }, { home: d6.home });
+  writeFileSync(masterConfigPath(d6.home), JSON.stringify({ emailHash: HASH_X }));
+  const unboundSeat = await b1.addMember({ name: 'Unbound', role: 'member' });
+  await joinFamilyBoard(unboundSeat.inviteUri, { home: d6.home });
+  d6.setChosenLogin(EMAIL_P);
+  const ambSeatLogin = await d6.cli(['login'], { allowFail: true });
+  assert.equal(ambSeatLogin.ok, false);
+  assert.equal(listQuotaProfiles({ home: d6.home }).length, 0);
+
+  // 7) busy quota-profiles.lock.db during replacement preserves master.json so retry cleans up old Y auth & cache
+  const { DatabaseSync } = await import('node:sqlite');
+  const d7 = makeDevice(t, 'busy-cleanup');
+  const cx = await startBoard(t, 'CX', 'fixture-cx');
+  const cy = await startBoard(t, 'CY', 'fixture-cy');
+  await d7.cli(['host', 'link', '--name', 'board-x', '--url', cx.url, '--admin-key', cx.adminKey]);
+  await d7.cli(['host', 'link', '--name', 'board-y', '--url', cy.url, '--admin-key', cy.adminKey]);
+  for (const [id, e] of [['board-x', EMAIL_X], ['board-y', EMAIL_Y]]) {
+    await d7.cli(['master', 'bind', '--group', id, '--email', e, '--no-hook']);
+    d7.setChosenLogin(e);
+    await d7.cli(['login']);
+    ingestStatusLineQuotaPayload({ email: e, quota: { 'gemini-weekly': { remaining_fraction: 0.71 } } }, { home: d7.home });
+  }
+  const holder = new DatabaseSync(join(clientConfigDir(d7.home), 'quota-profiles.lock.db'));
+  holder.exec('BEGIN IMMEDIATE;');
+  d7.setActive(EMAIL_X);
+  const moveArgs = ['master', 'bind', '--group', 'board-y', '--email', EMAIL_X, '--force', '--no-hook'];
+  const firstMove = await d7.cli(moveArgs, { allowFail: true });
+  holder.close();
+  assert.equal(firstMove.ok, false);
+  assert.match(firstMove.stderr, /Remote target board accepted|local commit\/cleanup failed/i);
+  assert.equal(JSON.parse(readFileSync(masterConfigPath(d7.home), 'utf8')).bindings.length, 2);
+  const retryMove = await d7.cli(moveArgs, { allowFail: true });
+  assert.equal(retryMove.ok, true);
+  assert.deepEqual(listQuotaProfiles({ home: d7.home }).map((p) => p.emailHash), [HASH_X]);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(localQuotaCachePath(d7.home), 'utf8')).accounts || {}), [HASH_X]);
 });

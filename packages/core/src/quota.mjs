@@ -24,8 +24,9 @@ import {
   writeActiveAccountCache,
 } from './account.mjs';
 import { normalizeBaseUrl, sameBoardUrl } from './invite.mjs';
-import { loadSqliteSync } from './quiet-sqlite-warning.mjs';
+import { sleepSyncMs, withSqliteFileLock } from './quiet-sqlite-warning.mjs';
 import { normalizeQuotaSource, QUOTA_WINDOWS } from './quota-windows.mjs';
+export { withSqliteFileLock };
 import { isCurrentQuotaProfile, quotaProfileEnv } from './quota-profiles.mjs';
 import { readAntigravitySystemCredentialSecret, resolvePowerShellBinary } from './system-credential.mjs';
 
@@ -132,11 +133,6 @@ function readJsonSafe(filePath) {
   }
 }
 
-const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
-function sleepSyncMs(ms) {
-  if (ms > 0) Atomics.wait(SLEEP_BUF, 0, 0, ms);
-}
-
 const WIN32_RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 export function renameFileAtomic(
   src,
@@ -155,86 +151,6 @@ export function renameFileAtomic(
       sleepFn(baseDelayMs * (1 << attempt));
       attempt += 1;
     }
-  }
-}
-
-const activeSqliteLocks = new Set();
-function isMissingSqliteModuleError(err) {
-  const code = String(err?.code || '');
-  return code === 'ERR_UNKNOWN_BUILTIN_MODULE' || code === 'MODULE_NOT_FOUND' || code === 'ERR_MODULE_NOT_FOUND';
-}
-
-function isSqliteBusyError(err) {
-  const msg = String(err?.message || '').toLowerCase();
-  return err?.errcode === 5 || err?.errcode === 6 || err?.code === 'SQLITE_BUSY' || msg.includes('database is locked') || msg.includes('database is busy');
-}
-
-// Re-entrant cross-process SQLite file lock. Only falls back to unlocked execution when
-// `node:sqlite` is unavailable; retries SQLITE_BUSY briefly and throws instead of failing open.
-export function withSqliteFileLock(lockPath, run, { busyTimeoutMs = 5000, busyRetries = 2, retryDelayMs = 400 } = {}) {
-  const key = String(lockPath || '');
-  if (activeSqliteLocks.has(key)) return run();
-  let DatabaseSync;
-  try {
-    ({ DatabaseSync } = loadSqliteSync());
-  } catch (err) {
-    if (isMissingSqliteModuleError(err)) return run();
-    throw err;
-  }
-  const dir = dirname(key);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  let db = null;
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      db = new DatabaseSync(key);
-      try {
-        chmodSync(key, 0o600);
-      } catch {
-        // Ignore chmod failures on non-POSIX systems.
-      }
-      db.exec(`PRAGMA busy_timeout=${Math.max(100, Number(busyTimeoutMs) || 5000)}; BEGIN IMMEDIATE;`);
-      break;
-    } catch (err) {
-      if (db) {
-        try { db.close(); } catch {}
-        db = null;
-      }
-      if (isSqliteBusyError(err) && attempt < busyRetries) {
-        sleepSyncMs(retryDelayMs * (attempt + 1));
-        continue;
-      }
-      throw err;
-    }
-  }
-  activeSqliteLocks.add(key);
-  const release = (commit) => {
-    activeSqliteLocks.delete(key);
-    try {
-      db.exec(commit ? 'COMMIT' : 'ROLLBACK');
-    } catch {
-      try { db.exec('ROLLBACK'); } catch {}
-    }
-    try { db.close(); } catch {}
-  };
-  try {
-    const result = run();
-    if (result && typeof result.then === 'function') {
-      return result.then(
-        (val) => {
-          release(true);
-          return val;
-        },
-        (err) => {
-          release(false);
-          throw err;
-        },
-      );
-    }
-    release(true);
-    return result;
-  } catch (err) {
-    release(false);
-    throw err;
   }
 }
 
@@ -293,7 +209,9 @@ function normalizeMasterBinding(raw, { defaultUnscopedOrigin = undefined } = {})
   const maskedEmail = String(raw.maskedEmail || (emailAddress ? maskEmailHint(emailAddress) : '') || '').trim();
   const agyBarKey = raw.agyBarKey ? String(raw.agyBarKey).trim().toLowerCase() : '';
   const planTier = raw.planTier ? String(raw.planTier).trim() : '';
-  const rawUrlTrimmed = String(raw.url || '').trim();
+  const hasExplicitUrlProp = Object.prototype.hasOwnProperty.call(raw, 'url') && raw.url !== undefined && raw.url !== null;
+  if (hasExplicitUrlProp && (typeof raw.url !== 'string' || !raw.url.trim())) return null;
+  const rawUrlTrimmed = hasExplicitUrlProp ? raw.url.trim() : '';
   const url = safeNormalizeBoardUrl(rawUrlTrimmed);
   // Never silently strip a non-empty unnormalizable URL into an unscoped binding.
   if (rawUrlTrimmed && !url) return null;
@@ -443,10 +361,16 @@ export function resolveMasterConfigForBoard({
       return { binding: pending, status: 'implicit-single', needsPin: false };
     }
     if (effectiveCount === 1 && !otherPinned) {
-      if (!norm || (effectiveSoleUrl && sameBoardUrl(norm, effectiveSoleUrl))) {
-        return { binding: pending, status: 'implicit-single', needsPin: Boolean(norm) };
+      const isLegacy = reg.isLegacyV1 || pending.unscopedOrigin === 'legacy';
+      if (isLegacy) {
+        if (!norm || (effectiveSoleUrl && sameBoardUrl(norm, effectiveSoleUrl))) {
+          return { binding: pending, status: 'implicit-single', needsPin: Boolean(norm) };
+        }
+        return { binding: null, status: 'unbound' };
       }
-      return { binding: null, status: 'unbound' };
+      // Unconfirmed v2 `no-host` entries cannot be distinguished structurally from
+      // invalid preview-version records; require explicit confirmation via bind/unlink.
+      return { binding: null, status: 'ambiguous-legacy', ambiguousBinding: pending };
     }
     if (effectiveCount >= 2 || otherPinned) {
       return { binding: null, status: 'ambiguous-legacy', ambiguousBinding: pending };
@@ -732,7 +656,10 @@ export function updateMasterBindingHostId({ home = homedir(), url = '', hostId =
 
 export function isMasterBindingAmbiguous(binding, hostCount = 0) {
   if (!binding) return false;
-  return Boolean(binding.ambiguous || (!binding.url && Number(hostCount) >= 2));
+  if (binding.ambiguous) return true;
+  if (binding.url) return false;
+  const count = Number(hostCount) || 0;
+  return count >= 2 || (count >= 1 && binding.unscopedOrigin === 'no-host');
 }
 
 export function formatMasterBindingLabel(binding, allBindings = []) {

@@ -302,4 +302,51 @@ test('multi-master portable: CLI rejects invalid URLs, respects host unlink --gr
   assert.equal(sq.ok, false);
   const sqBg = await runCli(homeU, ['master', 'sync', '--url', 'https://board-x.example', '--quiet', '--no-probe']);
   assert.equal(sqBg.ok, true);
+
+  // Conflicting --group/--host, repeated --group, blank positional, boolean=false, --groupp, extra positional on sync
+  for (const args of [
+    ['master', 'unlink', '--group', 'board-x', '--host', 'board-y'],
+    ['master', 'unlink', '--host', 'board-y', '--group', 'board-x'],
+    ['master', 'unlink', '--group', 'board-x', '--group', 'board-y'],
+    ['master', 'unlink', '--all=false'],
+    ['master', 'unlink', '--legacy=false'],
+    ['master', 'sync', 'board-x', '--no-probe'],
+    ['master', 'sync', '--groupp', 'board-x', '--no-probe'],
+    ['host', 'unlink', ''],
+    ['host', 'unlink', '   '],
+    ['host', 'unlink', '--group', 'board-x', '--host', 'board-y'],
+    ['master', 'unknown-sub'],
+  ]) {
+    const r = await runCli(homeU, args);
+    assert.equal(r.ok, false, `expected failure for ${JSON.stringify(args)}`);
+  }
+
+  // Explicit whitespace/empty url in v2 master.json and unconfirmed no-host v2 are NOT treated as implicit-single
+  const homeV2 = makeTempHome(t, 'agf-port-v2bad-');
+  const hV2 = [{ id: 'board-x', url: 'https://board-x.example', adminKey: 'k-x' }];
+  upsertHostEntry(hV2[0], { home: homeV2 });
+  for (const badUrl of ['   ', '', 'https://board-x.example/?tab=1', 'not-a-url']) {
+    writeFileSync(masterConfigPath(homeV2), JSON.stringify({ version: 2, bindings: [{ emailHash: HASH_Y, url: badUrl }] }));
+    assert.equal(readMasterRegistry({ home: homeV2 }).bindings.length, 0);
+  }
+  writeFileSync(masterConfigPath(homeV2), JSON.stringify({ version: 2, bindings: [{ emailHash: HASH_Y, unscopedOrigin: 'no-host' }] }));
+  assert.equal(resolveMasterConfigForBoard({ home: homeV2, url: 'https://board-x.example', hosts: hV2 }).status, 'ambiguous-legacy');
+  const syncNoHost = await runCli(homeV2, ['master', 'sync', '--no-probe']);
+  assert.equal(syncNoHost.ok, false);
+  // Explicit confirmation via master unlink --legacy succeeds
+  const clearNoHost = await runCli(homeV2, ['master', 'unlink', '--legacy']);
+  assert.equal(clearNoHost.ok, true);
+  assert.equal(existsSync(masterConfigPath(homeV2)), false);
+
+  // Independent concurrent async callers on withSqliteFileLock serialize instead of interleaving
+  const homeAsync = makeTempHome(t, 'agf-port-async-');
+  const lockFile = join(homeAsync, 'mutex.db');
+  const events = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const p = withSqliteFileLock(lockFile, async () => { events.push('first'); await gate; events.push('done'); });
+  const q = withSqliteFileLock(lockFile, () => { events.push('second'); });
+  release();
+  await Promise.all([p, q]);
+  assert.deepEqual(events, ['first', 'done', 'second']);
 });

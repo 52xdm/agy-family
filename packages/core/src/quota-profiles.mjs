@@ -5,7 +5,7 @@ import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync,
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { maskEmailHint, normalizeSha256Hex } from './account.mjs';
-import { loadSqliteSync } from './quiet-sqlite-warning.mjs';
+import { withSqliteFileLock } from './quiet-sqlite-warning.mjs';
 
 const profileId = /^session-[a-f0-9]{32}$/;
 const indexFile = /^[a-f0-9]{64}\.json$/;
@@ -35,14 +35,7 @@ function rootFor(home, create = false) {
 function mutateIndex(root, action) {
   const file = root + '.lock.db';
   if (lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw Error('Unsafe quota profile lock.');
-  const { DatabaseSync } = loadSqliteSync();
-  const db = new DatabaseSync(file);
-  try {
-    db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
-    return action();
-  } finally {
-    db.close();
-  }
+  return withSqliteFileLock(file, action, { busyTimeoutMs: 5000, busyRetries: 0 });
 }
 
 export function discardProfileDir(dir) {

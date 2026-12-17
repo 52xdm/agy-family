@@ -92,8 +92,14 @@ export async function runQuotaAuthCommand(action, options, home = homedir()) {
   const allMasters = listMasterConfigs({ home });
   const hasAmbiguousMaster = allMasters.some((m) => isMasterBindingAmbiguous(m, hostCount));
   const allowedEmailHashes = [
-    ...allMasters.filter((m) => !isMasterBindingAmbiguous(m, hostCount)).map((m) => m.emailHash),
-    ...readClientMemberships(home).memberships.map((m) => m.expectedEmailHash),
+    ...new Set(
+      [
+        ...allMasters.filter((m) => !isMasterBindingAmbiguous(m, hostCount)).map((m) => m.emailHash),
+        ...readClientMemberships(home).memberships.map((m) => m.expectedEmailHash),
+      ]
+        .map((h) => normalizeSha256Hex(h || ''))
+        .filter(Boolean),
+    ),
   ];
   if (allowedEmailHashes.length === 0 && hasAmbiguousMaster) {
     throw new Error(

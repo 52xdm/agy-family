@@ -327,6 +327,12 @@ export function resolveMasterConfigForBoard({
   return { binding: null, status: 'unbound' };
 }
 
+function freezeBinding(binding) {
+  const frozen = { ...binding, ambiguous: true };
+  delete frozen.unscopedOrigin;
+  return frozen;
+}
+
 export function freezeLegacyMasterIfAmbiguous({ home = homedir(), hostCount = 0 } = {}) {
   if (hostCount < 2) return false;
   const reg = readMasterRegistry({ home });
@@ -335,9 +341,7 @@ export function freezeLegacyMasterIfAmbiguous({ home = homedir(), hostCount = 0 
   const nextBindings = reg.bindings.map((b) => {
     if (!b.url && !b.ambiguous) {
       changed = true;
-      const frozen = { ...b, ambiguous: true };
-      delete frozen.unscopedOrigin;
-      return frozen;
+      return freezeBinding(b);
     }
     return b;
   });
@@ -354,9 +358,7 @@ export function syncMasterActiveMirror({ home = homedir(), url = '', hostCount =
   const nextBindings = reg.bindings.map((b) => {
     if (hostCount >= 2 && !b.url && !b.ambiguous) {
       changed = true;
-      const frozen = { ...b, ambiguous: true };
-      delete frozen.unscopedOrigin;
-      return frozen;
+      return freezeBinding(b);
     }
     return b;
   });
@@ -400,8 +402,7 @@ export function reconcileMasterBeforeHostAdd({
           changed = true;
           continue;
         }
-        const frozen = { ...b, ambiguous: true };
-        delete frozen.unscopedOrigin;
+        const frozen = freezeBinding(b);
         nextBindings.push(frozen);
         markedAmbiguous = frozen;
         changed = true;
@@ -419,16 +420,14 @@ export function reconcileMasterBeforeHostAdd({
           changed = true;
           continue;
         }
-        const frozen = { ...b, ambiguous: true };
-        delete frozen.unscopedOrigin;
+        const frozen = freezeBinding(b);
         nextBindings.push(frozen);
         markedAmbiguous = frozen;
         changed = true;
         continue;
       }
       if (prevCount >= 2) {
-        const frozen = { ...b, ambiguous: true };
-        delete frozen.unscopedOrigin;
+        const frozen = freezeBinding(b);
         nextBindings.push(frozen);
         markedAmbiguous = frozen;
         changed = true;
@@ -470,8 +469,7 @@ export function reconcileMasterBeforeHostRemove({
     }
     if (!b.url && !b.ambiguous) {
       if (prevCount >= 2) {
-        const frozen = { ...b, ambiguous: true };
-        delete frozen.unscopedOrigin;
+        const frozen = freezeBinding(b);
         nextBindings.push(frozen);
         markedAmbiguous = frozen;
         changed = true;
@@ -504,9 +502,7 @@ export function upsertMasterConfig(
   let movedFrom = null;
   const baseBindings = reg.bindings.map((b) => {
     if (effectiveCount >= 2 && !b.url && !b.ambiguous && normalizeSha256Hex(b.emailHash) !== norm.emailHash) {
-      const frozen = { ...b, ambiguous: true };
-      delete frozen.unscopedOrigin;
-      return frozen;
+      return freezeBinding(b);
     }
     return b;
   });

@@ -343,7 +343,12 @@ function sameBindingSnapshot(a, b) {
   return a.url === b.url && a.emailHash === b.emailHash && a.boundAt === b.boundAt && a.ambiguous === b.ambiguous;
 }
 
-function cleanupUnreferencedMasterAuth({ home = homedir(), removedHashes = [], hadInstalledStop = false } = {}) {
+function cleanupUnreferencedMasterAuth({
+  home = homedir(),
+  removedHashes = [],
+  hadInstalledStop = false,
+  cacheOnly = false,
+} = {}) {
   return withClientConfigLock(home, () => {
     const remainingMasters = listMasterConfigs({ home });
     const { memberships } = readClientMemberships(home);
@@ -359,14 +364,16 @@ function cleanupUnreferencedMasterAuth({ home = homedir(), removedHashes = [], h
     const cleanRemoved = [...new Set(removedHashes.map((h) => normalizeSha256Hex(h)).filter(Boolean))];
     const dropped = cleanRemoved.filter((h) => !keep.has(h));
     const preserved = cleanRemoved.filter((h) => keep.has(h));
-    for (const h of dropped) {
-      removeQuotaProfile({ home, emailHash: h });
+    if (!cacheOnly) {
+      for (const h of dropped) {
+        removeQuotaProfile({ home, emailHash: h });
+      }
     }
     if (dropped.length > 0) {
       pruneQuotaCacheAccounts({ home, emailHashes: dropped });
     }
     let statusLine = { restored: false, hadChained: false };
-    if (remainingMasters.length === 0 && memberships.length === 0) {
+    if (!cacheOnly && remainingMasters.length === 0 && memberships.length === 0) {
       if (hadInstalledStop) configureMasterStopHook({ home, remove: true });
       statusLine = uninstallStatusLineTap({ home });
     }
@@ -465,7 +472,10 @@ async function runMasterQuotaSync({
   if (!noProbe && (live || automatic)) {
     probe = await requestQuota({ home, expectedEmailHash: mCfg.emailHash, automatic: !live, requests, quiet });
     if (live && !probe.captured) {
-      await report({ action: 'finish', id, reason: probe.reason });
+      const still = verifyStillValid();
+      if (still.hostStillValid && still.bindingStillValid) {
+        await report({ action: 'finish', id, reason: probe.reason });
+      }
       return null;
     }
   }
@@ -474,7 +484,7 @@ async function runMasterQuotaSync({
   const postCheck = withClientConfigLock(home, () => {
     const state = verifyStillValid();
     if ((!state.hostStillValid || !state.bindingStillValid) && probe?.captured) {
-      cleanupUnreferencedMasterAuth({ home, removedHashes: [mCfg.emailHash], hadInstalledStop: false });
+      cleanupUnreferencedMasterAuth({ home, removedHashes: [mCfg.emailHash], cacheOnly: true });
     }
     return state;
   });
@@ -1005,9 +1015,54 @@ async function bindMasterAccountLocally({
     );
   }
 
+  const boardMgrMatches = Boolean(
+    boardMgr?.expected_email_hash && normalizeSha256Hex(boardMgr.expected_email_hash) === resolvedHash,
+  );
   const home = homedir();
   const normTargetUrl = safeNormUrl(targetUrl || '');
   const now = Date.now();
+  const listConflictSnapshots = (masterReg) =>
+    normTargetUrl
+      ? masterReg.bindings
+          .filter((b) => b.url && !sameBoardUrl(b.url, normTargetUrl) && normalizeSha256Hex(b.emailHash) === resolvedHash)
+          .map((b) => bindingSnapshot(b))
+          .sort((a, b) => a.url.localeCompare(b.url))
+      : [];
+  const sameSnapshotList = (a, b) =>
+    a.length === b.length && a.every((item, idx) => sameBindingSnapshot(item, b[idx]));
+  const assertHostAndSnapshots = (reg, masterReg, expected, stage = 'bind') => {
+    if (!explicitAdminKey && normTargetUrl && expected.prevHostKey) {
+      const liveHost = reg.hosts.find((h) => sameBoardUrl(h.url, normTargetUrl)) || null;
+      if (!liveHost || liveHost.adminKey !== expected.prevHostKey) {
+        throw new Error(
+          `Target hosted board "${hostId || normTargetUrl}" was unlinked or its admin key changed during ${stage}; aborted.`,
+        );
+      }
+    }
+    const curConflicts = listConflictSnapshots(masterReg);
+    const curTarget = normTargetUrl
+      ? masterReg.bindings.find((b) => b.url && sameBoardUrl(b.url, normTargetUrl)) || null
+      : null;
+    if (!sameSnapshotList(curConflicts, expected.prevConflicts) || !sameBindingSnapshot(bindingSnapshot(curTarget), expected.prevTarget)) {
+      throw new Error(`Master bindings changed concurrently during ${stage}; aborted without overwriting.`);
+    }
+  };
+  const commitInLock = (reg, masterReg, entry) => {
+    const activeHost = resolveHostEntry('', { home });
+    const installedStop =
+      !noHook &&
+      masterReg.bindings.length === 0 &&
+      !readClientMemberships(home).memberships.length &&
+      configureMasterStopHook({ home, cliPath: THIS_CLI_PATH });
+    const up = upsertMasterConfig(entry, {
+      home,
+      force: Boolean(force),
+      activeUrl: activeHost?.url || '',
+      installedStop: installedStop || masterReg.installedStop,
+      hosts: reg.hosts,
+    });
+    return { ...up, installedStop };
+  };
 
   const plan = withClientConfigLock(home, () => {
     const reg = readHostsRegistry({ home });
@@ -1021,8 +1076,6 @@ async function bindMasterAccountLocally({
       }
     }
     const resolvedHostId = hostId || matchedHost?.id || '';
-    const activeHost = resolveHostEntry('', { home });
-    const activeUrl = activeHost?.url || '';
     const entry = {
       ...(normTargetUrl ? { url: normTargetUrl, hostId: resolvedHostId } : {}),
       emailHash: resolvedHash,
@@ -1030,53 +1083,73 @@ async function bindMasterAccountLocally({
       maskedEmail: resolvedMask,
       boundAt: now,
     };
-    const conflict = normTargetUrl
-      ? prevReg.bindings.find(
+    const conflictBindings = normTargetUrl
+      ? prevReg.bindings.filter(
           (b) => b.url && !sameBoardUrl(b.url, normTargetUrl) && normalizeSha256Hex(b.emailHash) === resolvedHash,
-        ) || null
-      : null;
+        )
+      : [];
+    if (conflictBindings.length > 0 && !force) {
+      const first = conflictBindings[0];
+      const err = new Error(
+        `Master account ${resolvedMask || `#${resolvedHash.slice(0, 6)}`} is already bound to "${first.hostId || first.url}" (${first.url}). Pass --force to move it.`,
+      );
+      err.code = 'MASTER_BINDING_CONFLICT';
+      err.conflict = first;
+      throw err;
+    }
     const existingTarget = normTargetUrl
       ? prevReg.bindings.find((b) => b.url && sameBoardUrl(b.url, normTargetUrl)) || null
       : null;
-    if (force && (conflict || existingTarget) && probeLive && normTargetUrl && targetKey) {
+    const isReplacingOrMoving = Boolean(
+      conflictBindings.length > 0 || (existingTarget && normalizeSha256Hex(existingTarget.emailHash) !== resolvedHash),
+    );
+    if (isReplacingOrMoving && normTargetUrl && targetKey) {
       return {
         deferCommit: true,
         entry,
-        prevSource: bindingSnapshot(conflict),
+        prevConflicts: listConflictSnapshots(prevReg),
         prevTarget: bindingSnapshot(existingTarget),
         prevHostKey: targetKey,
       };
     }
-    const installedStop =
-      !noHook &&
-      prevReg.bindings.length === 0 &&
-      !readClientMemberships(home).memberships.length &&
-      configureMasterStopHook({ home, cliPath: THIS_CLI_PATH });
-    const up = upsertMasterConfig(entry, {
-      home,
-      force,
-      activeUrl,
-      installedStop: installedStop || prevReg.installedStop,
-      hosts: reg.hosts,
-    });
-    return { deferCommit: false, ...up, installedStop };
+    return { deferCommit: false, ...commitInLock(reg, prevReg, entry) };
   });
 
   let commit = plan;
   if (plan.deferCommit) {
-    // Verify forced cross-board migration against the board WITHOUT claiming its pending refresh
-    // or mutating master.json first, so an explicit rejection leaves both original bindings intact.
-    console.log('ℹ Verifying forced migration against target board before updating local bindings...');
-    const probe = await requestQuota({ home, expectedEmailHash: resolvedHash, automatic: false, quiet: false });
+    // Plain replacements and forced cross-board moves share one verification path:
+    // do not claim pending refresh or mutate master.json until the target accepts.
+    // Re-check host, key, source conflicts, and target binding after probe (before POST)
+    // and again before commit. An HTTP request already emitted on the wire cannot be recalled.
+    console.log('ℹ Verifying binding change against target board before updating local bindings...');
+    const probe = probeLive
+      ? await requestQuota({ home, expectedEmailHash: resolvedHash, automatic: false, quiet: false })
+      : null;
     const quota = extractLocalSubscriptionQuota({ home, masterConfig: plan.entry });
+    const cleanupLateCache = () => {
+      if (probe?.captured) {
+        cleanupUnreferencedMasterAuth({ home, removedHashes: [resolvedHash], cacheOnly: true });
+      }
+    };
+    withClientConfigLock(home, () => {
+      try {
+        assertHostAndSnapshots(readHostsRegistry({ home }), readMasterRegistry({ home }), plan, 'verification');
+        if (!boardMgrMatches && (!quota || quota.emailHash !== resolvedHash)) {
+          throw new Error(
+            `Cannot verify target board acceptance for ${displayAcct} without a verified quota reading or confirmed board manager binding. Existing bindings were left unchanged.`,
+          );
+        }
+      } catch (err) {
+        cleanupLateCache();
+        throw err;
+      }
+    });
     if (quota && quota.emailHash === resolvedHash) {
       let pushRes;
       try {
         pushRes = await pushMasterQuotaToServer({ url: normTargetUrl, adminKey: targetKey, quota });
       } catch (err) {
-        if (probe?.captured) {
-          cleanupUnreferencedMasterAuth({ home, removedHashes: [resolvedHash], hadInstalledStop: false });
-        }
+        cleanupLateCache();
         throw err;
       }
       if (pushRes?.masterSubscriptionQuota) {
@@ -1086,39 +1159,13 @@ async function bindMasterAccountLocally({
     commit = withClientConfigLock(home, () => {
       const liveReg = readHostsRegistry({ home });
       const liveMasterReg = readMasterRegistry({ home });
-      const liveHost = liveReg.hosts.find((h) => sameBoardUrl(h.url, normTargetUrl)) || null;
-      if (!explicitAdminKey && (!liveHost || liveHost.adminKey !== plan.prevHostKey)) {
-        if (probe?.captured) {
-          cleanupUnreferencedMasterAuth({ home, removedHashes: [resolvedHash], hadInstalledStop: false });
-        }
-        throw new Error(
-          `Target hosted board "${hostId || normTargetUrl}" was unlinked or its admin key changed during migration; aborted.`,
-        );
+      try {
+        assertHostAndSnapshots(liveReg, liveMasterReg, plan, 'commit');
+        return { deferCommit: true, ...commitInLock(liveReg, liveMasterReg, plan.entry) };
+      } catch (err) {
+        cleanupLateCache();
+        throw err;
       }
-      const curSource = plan.prevSource
-        ? liveMasterReg.bindings.find((b) => b.url && sameBoardUrl(b.url, plan.prevSource.url)) || null
-        : null;
-      const curTarget = liveMasterReg.bindings.find((b) => b.url && sameBoardUrl(b.url, normTargetUrl)) || null;
-      if (
-        (plan.prevSource && !sameBindingSnapshot(bindingSnapshot(curSource), plan.prevSource)) ||
-        !sameBindingSnapshot(bindingSnapshot(curTarget), plan.prevTarget)
-      ) {
-        throw new Error('Master bindings changed concurrently during migration; aborted without overwriting.');
-      }
-      const activeHost = resolveHostEntry('', { home });
-      const installedStop =
-        !noHook &&
-        liveMasterReg.bindings.length === 0 &&
-        !readClientMemberships(home).memberships.length &&
-        configureMasterStopHook({ home, cliPath: THIS_CLI_PATH });
-      const up = upsertMasterConfig(plan.entry, {
-        home,
-        force: true,
-        activeUrl: activeHost?.url || '',
-        installedStop: installedStop || liveMasterReg.installedStop,
-        hosts: liveReg.hosts,
-      });
-      return { deferCommit: true, ...up, installedStop };
     });
   }
 
@@ -2666,6 +2713,12 @@ async function main() {
         : resolveHostEntry('');
     if (groupSelector && !host) {
       console.error(formatHostSelectorError(groupSelector));
+      process.exit(1);
+    }
+    if (groupSelector && urlOverride && host?.url && !sameBoardUrl(host.url, urlOverride)) {
+      console.error(
+        `Conflicting target options: --group "${groupSelector}" resolves to ${host.url}, which differs from --url ${urlOverride}. Specify only one target.`,
+      );
       process.exit(1);
     }
     const targetUrl = urlOverride ? safeNormUrl(urlOverride) || urlOverride.replace(/\/+$/, '') : host?.url || '';

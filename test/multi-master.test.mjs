@@ -900,3 +900,225 @@ test('multi-master: review edge cases (no-arg unlink on unbound active host, sta
   const lsV1 = await devV1.cli(['ls', '--offline']);
   assert.match(lsV1.stdout, /主号余量采集.*待确认/);
 });
+
+async function startRecordingProxy(t, upstreamUrl, { overview500 = false } = {}) {
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    calls.push({ method: req.method, path });
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    if (overview500 && req.method === 'GET' && path === '/api/admin/overview') {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'simulated overview failure' }));
+      return;
+    }
+    const headers = { ...req.headers };
+    delete headers.host;
+    delete headers['content-length'];
+    const up = await fetch(`${upstreamUrl}${req.url}`, {
+      method: req.method,
+      headers,
+      body: chunks.length > 0 ? Buffer.concat(chunks) : undefined,
+    });
+    const body = Buffer.from(await up.arrayBuffer());
+    res.writeHead(up.status, { 'Content-Type': up.headers.get('content-type') || 'application/json' });
+    res.end(body);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  return { url: `http://127.0.0.1:${server.address().port}`, calls };
+}
+
+function readBindingPairs(home) {
+  if (!existsSync(masterConfigPath(home))) return [];
+  const raw = JSON.parse(readFileSync(masterConfigPath(home), 'utf8'));
+  return (raw.bindings || [])
+    .map((b) => [b.hostId || b.url, b.emailHash === HASH_X ? 'X' : b.emailHash === HASH_Y ? 'Y' : b.emailHash])
+    .sort((a, b) => a[0].localeCompare(b[0]));
+}
+
+function hasCachedAccount(home, emailHash) {
+  const p = localQuotaCachePath(home);
+  if (!existsSync(p)) return false;
+  return Boolean(JSON.parse(readFileSync(p, 'utf8')).accounts?.[emailHash]);
+}
+
+test('multi-master: unified verification blocks stale uploads, late-cache resurrection, unverified moves, plain-replace 409 mutations, and conflicting flags', { skip: process.platform === 'win32' }, async (t) => {
+  // Concurrent unlink / third-source during probe (both overview 500 and healthy overview)
+  for (const overview500 of [true, false]) {
+    const mode = overview500 ? 'ov500' : 'healthy';
+
+    for (const kind of ['host-target', 'master-source', 'host-source']) {
+      const dev = makeDevice(t, `${kind}-${mode}`);
+      const bx = await startBoard(t, 'X', 'fixture-key-rx');
+      const by = await startBoard(t, 'Y', 'fixture-key-ry');
+      const px = await startRecordingProxy(t, bx.url, { overview500 });
+      const py = await startRecordingProxy(t, by.url, { overview500 });
+      await bx.addMember({ name: 'MgrX', role: 'manager', email: EMAIL_X, quotaPct: 100 });
+      await by.addMember({ name: 'MgrY', role: 'manager', email: EMAIL_X, quotaPct: 100 });
+      await dev.cli(['host', 'link', '--name', 'board-x', '--url', px.url, '--admin-key', bx.adminKey]);
+      await dev.cli(['host', 'link', '--name', 'board-y', '--url', py.url, '--admin-key', by.adminKey]);
+      // Seed board-x -> X and board-y -> Y locally (simulating prior binding before manager rotated to X)
+      writeFileSync(
+        masterConfigPath(dev.home),
+        JSON.stringify({
+          version: 2,
+          activeKey: py.url,
+          bindings: [
+            { url: px.url, hostId: 'board-x', emailHash: HASH_X, maskedEmail: 'ma***@example.test', boundAt: 1000 },
+            { url: py.url, hostId: 'board-y', emailHash: HASH_Y, maskedEmail: 'ma***@example.test', boundAt: 1001 },
+          ],
+        }),
+      );
+      rmSync(localQuotaCachePath(dev.home), { force: true });
+      await by.requestRefresh();
+      py.calls.length = 0;
+
+      dev.setActive(EMAIL_X);
+      writeFileSync(dev.delayFlag, '5000');
+      const moving = dev.spawnCli(['master', 'bind', '--group', 'board-y', '--email', EMAIL_X, '--force', '--no-hook']);
+      await waitFor(() => existsSync(dev.startedFlag), { label: `${kind}-${mode} probe start` });
+      if (kind === 'host-target') {
+        await dev.cli(['host', 'unlink', 'board-y']);
+      } else if (kind === 'master-source') {
+        await dev.cli(['master', 'unlink', '--group', 'board-x']);
+      } else {
+        await dev.cli(['host', 'unlink', 'board-x']);
+      }
+      writeFileSync(dev.releaseFlag, '1');
+      await assert.rejects(() => moving, `${kind}-${mode} must abort on concurrent unlink`);
+
+      const postCalls = py.calls.filter((c) => c.method === 'POST' && c.path === '/api/admin/master-quota');
+      assert.equal(postCalls.length, 0, `${kind}-${mode} must not POST master-quota after unlink`);
+      const ovY = await by.overview();
+      assert.equal(ovY.masterSubscriptionQuota?.gemini?.weeklyPct ?? null, null, `${kind}-${mode} must not update board-y quota`);
+      assert.equal(ovY.quotaRefresh?.state, 'pending', `${kind}-${mode} must leave board-y refresh pending`);
+      if (kind === 'host-target') {
+        assert.deepEqual(readBindingPairs(dev.home), [['board-x', 'X']]);
+      } else {
+        assert.deepEqual(readBindingPairs(dev.home), [['board-y', 'Y']]);
+        assert.equal(hasCachedAccount(dev.home, HASH_X), false, `${kind}-${mode} must not resurrect unreferenced X cache`);
+      }
+    }
+
+    // third-source: prevSource was initially empty; board-x -> X added concurrently during probe
+    const dev3 = makeDevice(t, `third-${mode}`);
+    const bx3 = await startBoard(t, 'X3', 'fixture-key-3x');
+    const by3 = await startBoard(t, 'Y3', 'fixture-key-3y');
+    const px3 = await startRecordingProxy(t, bx3.url, { overview500 });
+    const py3 = await startRecordingProxy(t, by3.url, { overview500 });
+    await by3.addMember({ name: 'MgrY', role: 'manager', email: EMAIL_X, quotaPct: 100 });
+    await dev3.cli(['host', 'link', '--name', 'board-x', '--url', px3.url, '--admin-key', bx3.adminKey]);
+    await dev3.cli(['host', 'link', '--name', 'board-y', '--url', py3.url, '--admin-key', by3.adminKey]);
+    writeFileSync(
+      masterConfigPath(dev3.home),
+      JSON.stringify({
+        version: 2,
+        activeKey: py3.url,
+        bindings: [{ url: py3.url, hostId: 'board-y', emailHash: HASH_Y, maskedEmail: 'ma***@example.test', boundAt: 1001 }],
+      }),
+    );
+    py3.calls.length = 0;
+
+    dev3.setActive(EMAIL_X);
+    writeFileSync(dev3.delayFlag, '5000');
+    const replacing = dev3.spawnCli(['master', 'bind', '--group', 'board-y', '--email', EMAIL_X, '--force', '--no-hook']);
+    await waitFor(() => existsSync(dev3.startedFlag), { label: `third-${mode} probe start` });
+    // Concurrently persist board-x -> X while probe is in flight
+    writeFileSync(
+      masterConfigPath(dev3.home),
+      JSON.stringify({
+        version: 2,
+        activeKey: py3.url,
+        bindings: [
+          { url: px3.url, hostId: 'board-x', emailHash: HASH_X, maskedEmail: 'ma***@example.test', boundAt: 2000 },
+          { url: py3.url, hostId: 'board-y', emailHash: HASH_Y, maskedEmail: 'ma***@example.test', boundAt: 1001 },
+        ],
+      }),
+    );
+    writeFileSync(dev3.releaseFlag, '1');
+    await assert.rejects(() => replacing, `third-${mode} must abort when concurrent source binding appears`);
+    assert.equal(py3.calls.filter((c) => c.path === '/api/admin/master-quota').length, 0);
+    assert.equal((await by3.overview()).masterSubscriptionQuota?.gemini?.weeklyPct ?? null, null);
+    assert.deepEqual(readBindingPairs(dev3.home), [['board-x', 'X'], ['board-y', 'Y']]);
+  }
+
+  // noquota: forced move with overview 500 and no quota reading for X must fail and leave both bindings & refreshes pending
+  const devNq = makeDevice(t, 'noquota');
+  const bxNq = await startBoard(t, 'XNq', 'fixture-key-nqx');
+  const byNq = await startBoard(t, 'YNq', 'fixture-key-nqy');
+  const pyNq = await startRecordingProxy(t, byNq.url, { overview500: true });
+  await bxNq.requestRefresh();
+  await byNq.requestRefresh();
+  await devNq.cli(['host', 'link', '--name', 'board-x', '--url', bxNq.url, '--admin-key', bxNq.adminKey]);
+  await devNq.cli(['host', 'link', '--name', 'board-y', '--url', pyNq.url, '--admin-key', byNq.adminKey]);
+  writeFileSync(
+    masterConfigPath(devNq.home),
+    JSON.stringify({
+      version: 2,
+      activeKey: pyNq.url,
+      bindings: [
+        { url: bxNq.url, hostId: 'board-x', emailHash: HASH_X, maskedEmail: 'ma***@example.test', boundAt: 1000 },
+        { url: pyNq.url, hostId: 'board-y', emailHash: HASH_Y, maskedEmail: 'ma***@example.test', boundAt: 1001 },
+      ],
+    }),
+  );
+  devNq.setActive(EMAIL_P); // no quota for X
+  pyNq.calls.length = 0;
+  const nqRes = await devNq.cli(['master', 'bind', '--group', 'board-y', '--email', EMAIL_X, '--force', '--no-hook'], { allowFail: true });
+  assert.equal(nqRes.ok, false);
+  assert.deepEqual(pyNq.calls.map((c) => c.path), ['/api/admin/overview']);
+  assert.deepEqual(readBindingPairs(devNq.home), [['board-x', 'X'], ['board-y', 'Y']]);
+  assert.equal((await bxNq.overview()).quotaRefresh?.state, 'pending');
+  assert.equal((await byNq.overview()).quotaRefresh?.state, 'pending');
+
+  // plain-reject: non-forced overwrite rejected with 409 preserves board-y -> Y and pending refresh without calling /refresh
+  const devPr = makeDevice(t, 'plain-reject');
+  const byPr = await startBoard(t, 'YPr', 'fixture-key-pry');
+  await byPr.addMember({ name: 'MgrY', role: 'manager', email: EMAIL_Y, quotaPct: 100 });
+  await byPr.requestRefresh();
+  const pyPr = await startRecordingProxy(t, byPr.url, { overview500: true });
+  await devPr.cli(['host', 'link', '--name', 'board-y', '--url', pyPr.url, '--admin-key', byPr.adminKey]);
+  writeFileSync(
+    masterConfigPath(devPr.home),
+    JSON.stringify({
+      version: 2,
+      activeKey: pyPr.url,
+      bindings: [{ url: pyPr.url, hostId: 'board-y', emailHash: HASH_Y, maskedEmail: 'ma***@example.test', boundAt: 1001 }],
+    }),
+  );
+  devPr.setActive(EMAIL_X);
+  pyPr.calls.length = 0;
+  const prRes = await devPr.cli(['master', 'bind', '--group', 'board-y', '--email', EMAIL_X, '--no-hook'], { allowFail: true });
+  assert.equal(prRes.ok, false);
+  assert.equal(pyPr.calls.filter((c) => c.path.includes('/refresh')).length, 0);
+  assert.deepEqual(readBindingPairs(devPr.home), [['board-y', 'Y']]);
+  assert.equal((await byPr.overview()).quotaRefresh?.state, 'pending');
+
+  // conflict-flags: --group and --url pointing to different boards are rejected before side effects
+  const devCf = makeDevice(t, 'conflict-flags');
+  const bxCf = await startBoard(t, 'XCf', 'fixture-key-cfx');
+  const byCf = await startBoard(t, 'YCf', 'fixture-key-cfy');
+  await devCf.cli(['host', 'link', '--name', 'board-x', '--url', bxCf.url, '--admin-key', bxCf.adminKey]);
+  await devCf.cli(['host', 'link', '--name', 'board-y', '--url', byCf.url, '--admin-key', byCf.adminKey]);
+  writeFileSync(
+    masterConfigPath(devCf.home),
+    JSON.stringify({
+      version: 2,
+      activeKey: byCf.url,
+      bindings: [
+        { url: bxCf.url, hostId: 'board-x', emailHash: HASH_X, maskedEmail: 'ma***@example.test', boundAt: 1000 },
+        { url: byCf.url, hostId: 'board-y', emailHash: HASH_Y, maskedEmail: 'ma***@example.test', boundAt: 1001 },
+      ],
+    }),
+  );
+  const cfRes = await devCf.cli(['master', 'unlink', '--group', 'board-x', '--url', byCf.url], { allowFail: true });
+  assert.equal(cfRes.ok, false);
+  assert.match(cfRes.stderr, /Conflicting target options/);
+  assert.deepEqual(readBindingPairs(devCf.home), [['board-x', 'X'], ['board-y', 'Y']]);
+  // Matching --group and --url (with trailing slash) succeeds
+  const cfOk = await devCf.cli(['master', 'unlink', '--group', 'board-x', '--url', `${bxCf.url}/`]);
+  assert.equal(cfOk.ok, true);
+  assert.deepEqual(readBindingPairs(devCf.home), [['board-y', 'Y']]);
+});

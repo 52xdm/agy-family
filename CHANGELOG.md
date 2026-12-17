@@ -2,6 +2,12 @@
 
 All notable changes to **agy-family** are documented in this file.
 
+## [0.7.17] - 2026-12-17
+
+- Fixed [#35](https://github.com/xy-tuoren/agy-family/issues/35) via PR [#36](https://github.com/xy-tuoren/agy-family/pull/36) (plus boundary hardening): each weekly pool (`gemini-weekly` / `3p-weekly`) now retains one internal trusted prior-cycle reference rate (`quota_pool_changes.baseline_json`, D1 migration `0021_weekly_pool_baseline.sql`) so new-cycle drops before first full-family coverage are isolated into `pendingCoveragePct` rather than inflating synced members' provisional share (~2× on Ultra).
+- Hardened weekly baseline watermarks and invalidation: resetless `100%` idle readings no longer carry prior-week rolling spend into `covered_usd` (and pre-existing rows self-heal on first drop), `pricingCache` rate changes and `#34` retroactive fork re-baselines invalidate stale baselines, concurrent earlier coverage checkpoints no longer block newer rebound/tier-switch invalidations, synthetic new-cycle starts suppress `acute` lag snapshots consistently, and adjacent-cycle matching tolerates upstream reset jitter and DST spring-forward (`-75m`).
+- Improved Windows ConPTY background quota probe reliability by expanding the `win32` `hardKill` headroom (`+10s`) for PowerShell + C# `Add-Type` compilation under heavy CPU/Defender contention.
+
 ## [0.7.16] - 2026-12-16
 
 - Improved the Upgrade modal Deploy Hook shortcut ("去配置 Hook →" / "Edit"): deterministically opens the Rules tab, expands Advanced Settings, scrolls to the Deploy Hook URL field, focuses and selects the input (including immediately after unlocking Admin), and adds a direct Edit shortcut when a Deploy Hook is already configured.

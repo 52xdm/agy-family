@@ -328,6 +328,29 @@ export function resolveMasterConfigForBoard({
   return { binding: null, status: 'unbound' };
 }
 
+function getSoleHost(hosts) {
+  if (!Array.isArray(hosts) || hosts.length !== 1) return null;
+  const sole = hosts[0];
+  const url = safeNormalizeBoardUrl(sole?.url || '');
+  return url ? { id: sole?.id || '', url } : null;
+}
+
+export function resolveEffectiveMasterBindings({ home = homedir(), hosts = undefined, masterReg = null } = {}) {
+  const reg = masterReg || readMasterRegistry({ home });
+  const sole = getSoleHost(hosts);
+  if (!sole || reg.bindings.length === 0) return reg.bindings;
+  const resolved = resolveMasterConfigForBoard({ home, url: sole.url, hosts, masterReg: reg });
+  if (resolved.status !== 'implicit-single' || !resolved.binding) return reg.bindings;
+  return reg.bindings.map((b) => {
+    if (b === resolved.binding) {
+      const pinned = { ...b, url: sole.url, ...(sole.id ? { hostId: sole.id } : {}) };
+      delete pinned.unscopedOrigin;
+      return pinned;
+    }
+    return b;
+  });
+}
+
 function freezeBinding(binding) {
   const frozen = { ...binding, ambiguous: true };
   delete frozen.unscopedOrigin;
@@ -501,7 +524,7 @@ export function upsertMasterConfig(
   if (!norm?.emailHash) throw new Error('Specify a valid master email or sign in with "agy-family login".');
 
   let movedFrom = null;
-  const baseBindings = reg.bindings.map((b) => {
+  const baseBindings = resolveEffectiveMasterBindings({ home, hosts, masterReg: reg }).map((b) => {
     if (effectiveCount >= 2 && !b.url && !b.ambiguous && normalizeSha256Hex(b.emailHash) !== norm.emailHash) {
       return freezeBinding(b);
     }
@@ -526,7 +549,7 @@ export function upsertMasterConfig(
       if (b.url && sameBoardUrl(b.url, norm.url)) return false;
       if (conflict && b.url && sameBoardUrl(b.url, conflict.url)) return false;
       if (!b.url && normalizeSha256Hex(b.emailHash) === norm.emailHash) return false;
-      if (!b.url && !b.ambiguous && effectiveCount <= 1) return false;
+      if (!b.url && !b.ambiguous && effectiveCount === 0) return false;
       return true;
     });
     nextBindings.push(norm);

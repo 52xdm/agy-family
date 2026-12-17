@@ -1250,3 +1250,145 @@ test('multi-master: pre-overview snapshot blocks overview-phase races and implic
     }
   }
 });
+
+test('multi-master: single-host implicit v1 source behaves identically to pinned v2 when binding unregistered --url', { skip: process.platform === 'win32' }, async (t) => {
+  const scenarios = ['pinned', 'same', 'same-force-ok', 'same-force-noquota', 'different', 'reject', 'reject-force', 'concurrent-source-unlink'];
+  for (const scenario of scenarios) {
+    const dev = makeDevice(t, `v1src-${scenario}`);
+    const bx = await startBoard(t, 'X', 'fixture-key-vx');
+    const by = await startBoard(t, 'Y', 'fixture-key-vy');
+    const ov500 = scenario === 'reject' || scenario === 'reject-force' || scenario === 'same-force-noquota';
+    const pauseOv = scenario === 'concurrent-source-unlink';
+    const events = [];
+    let arm = false;
+    let release;
+    let hit;
+    const block = new Promise((r) => { release = r; });
+    const seen = new Promise((r) => { hit = r; });
+    const proxy = createServer(async (req, res) => {
+      const op = new URL(req.url, 'http://127.0.0.1').pathname.split('/').at(-1);
+      if (arm) events.push(op);
+      if (arm && pauseOv && op === 'overview') {
+        hit();
+        await block;
+      }
+      if (arm && ov500 && op === 'overview') {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end('{}');
+        return;
+      }
+      const chunks = [];
+      for await (const ch of req) chunks.push(ch);
+      const up = await fetch(`${by.url}${req.url}`, {
+        method: req.method,
+        headers: { 'content-type': 'application/json', 'x-admin-key': by.adminKey },
+        body: chunks.length > 0 ? Buffer.concat(chunks) : undefined,
+      });
+      if (arm) events.push(`${op} status ${up.status}`);
+      res.writeHead(up.status, { 'Content-Type': 'application/json' });
+      res.end(await up.text());
+    });
+    await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+    t.after(() => { release(); proxy.close(); });
+    const pyUrl = `http://127.0.0.1:${proxy.address().port}`;
+
+    upsertHostEntry({ id: 'board-x', url: bx.url, adminKey: bx.adminKey }, { home: dev.home });
+    if (scenario === 'pinned') {
+      assert.equal((await dev.cli(['master', 'bind', '--group', 'board-x', '--email', EMAIL_X, '--no-hook'])).ok, true);
+    } else {
+      writeFileSync(masterConfigPath(dev.home), JSON.stringify({ emailHash: HASH_X, maskedEmail: 'ma***@example.test', boundAt: 1000 }));
+    }
+    if (scenario !== 'same-force-noquota') {
+      dev.setChosenLogin(EMAIL_X);
+      await dev.cli(['login']);
+      ingestStatusLineQuotaPayload({ email: EMAIL_X, quota: { 'gemini-weekly': { remaining_fraction: 0.71 } } }, { home: dev.home });
+    }
+    if (scenario === 'reject' || scenario === 'reject-force') {
+      await by.addMember({ name: 'MgrY', role: 'manager', email: EMAIL_Y, quotaPct: 100 });
+    }
+    await bx.requestRefresh();
+    await by.requestRefresh();
+    arm = true;
+
+    const email = scenario === 'different' ? EMAIL_Y : EMAIL_X;
+    dev.setActive(scenario === 'same-force-noquota' ? EMAIL_P : email);
+    const useForce = scenario === 'same-force-ok' || scenario === 'same-force-noquota' || scenario === 'reject-force' || scenario === 'concurrent-source-unlink';
+    const pendingBind = dev.cli(
+      ['master', 'bind', '--url', pyUrl, '--admin-key', by.adminKey, '--email', email, '--no-hook', ...(useForce ? ['--force'] : [])],
+      { allowFail: true },
+    );
+    if (pauseOv) {
+      await Promise.race([seen, new Promise((_, rej) => setTimeout(() => rej(new Error('overview timeout')), 5000).unref())]);
+      assert.equal((await dev.cli(['master', 'unlink', '--group', 'board-x'])).ok, true);
+      events.push('unlinked board-x');
+      release();
+    }
+    const res = await pendingBind;
+    const ovY = await by.overview();
+    const rawExists = existsSync(masterConfigPath(dev.home));
+    const raw = rawExists ? JSON.parse(readFileSync(masterConfigPath(dev.home), 'utf8')) : null;
+    const sourceSync = scenario === 'same-force-ok' || scenario === 'concurrent-source-unlink' || scenario === 'same-force-noquota'
+      ? null
+      : await dev.cli(['master', 'sync', '--group', 'board-x', '--no-probe'], { allowFail: true });
+    const profiles = listQuotaProfiles({ home: dev.home }).map((p) => p.emailHash);
+    const cacheKeys = existsSync(localQuotaCachePath(dev.home))
+      ? Object.keys(JSON.parse(readFileSync(localQuotaCachePath(dev.home), 'utf8')).accounts || {})
+      : [];
+
+    if (scenario === 'pinned' || scenario === 'same') {
+      assert.equal(res.ok, false);
+      assert.match(res.stderr, /--force/);
+      assert.deepEqual(events, ['overview', 'overview status 200']);
+      assert.equal(sourceSync.ok, true);
+      assert.equal(ovY.quotaRefresh?.state, 'pending');
+      assert.equal(ovY.masterSubscriptionQuota?.gemini?.weeklyPct ?? null, null);
+      assert.deepEqual(profiles, [HASH_X]);
+    } else if (scenario === 'same-force-ok') {
+      assert.equal(res.ok, true);
+      assert.equal(ovY.masterSubscriptionQuota?.gemini?.weeklyPct, 71);
+      assert.deepEqual(raw.bindings.map((b) => b.url), [pyUrl]);
+      assert.equal(ovY.quotaRefresh?.state, 'pending');
+      assert.equal((await bx.overview()).quotaRefresh?.state, 'pending');
+    } else if (scenario === 'same-force-noquota') {
+      assert.equal(res.ok, false);
+      assert.deepEqual(events, ['overview']);
+      assert.equal(raw.version, undefined);
+      assert.equal(raw.emailHash, HASH_X);
+      assert.equal(ovY.quotaRefresh?.state, 'pending');
+      assert.equal((await bx.overview()).quotaRefresh?.state, 'pending');
+    } else if (scenario === 'different') {
+      assert.equal(res.ok, true);
+      assert.equal(ovY.masterSubscriptionQuota?.gemini?.weeklyPct, 24);
+      assert.deepEqual(raw.bindings.map((b) => b.url).sort(), [bx.url, pyUrl].sort());
+      assert.equal(raw.emailHash, HASH_X);
+      assert.equal(sourceSync.ok, true);
+    } else if (scenario === 'reject') {
+      assert.equal(res.ok, false);
+      assert.match(res.stderr, /--force/);
+      assert.deepEqual(events, ['overview']);
+      assert.equal(raw.version, undefined);
+      assert.equal(raw.emailHash, HASH_X);
+      assert.equal(ovY.quotaRefresh?.state, 'pending');
+      assert.equal(sourceSync.ok, true);
+      assert.deepEqual(profiles, [HASH_X]);
+      assert.deepEqual(cacheKeys, [HASH_X]);
+    } else if (scenario === 'reject-force') {
+      assert.equal(res.ok, false);
+      assert.deepEqual(events, ['overview', 'master-quota', 'master-quota status 409']);
+      assert.equal(raw.version, undefined);
+      assert.equal(raw.emailHash, HASH_X);
+      assert.equal(ovY.quotaRefresh?.state, 'pending');
+      assert.equal(sourceSync.ok, true);
+      assert.deepEqual(profiles, [HASH_X]);
+      assert.deepEqual(cacheKeys, [HASH_X]);
+    } else if (scenario === 'concurrent-source-unlink') {
+      assert.equal(res.ok, false);
+      assert.deepEqual(events, ['overview', 'unlinked board-x', 'overview status 200']);
+      assert.equal(rawExists, false);
+      assert.deepEqual(profiles, []);
+      assert.deepEqual(cacheKeys, []);
+      assert.equal(ovY.masterSubscriptionQuota?.gemini?.weeklyPct ?? null, null);
+      assert.equal(ovY.quotaRefresh?.state, 'pending');
+    }
+  }
+});

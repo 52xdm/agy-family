@@ -40,6 +40,7 @@ import {
   readQuotaProfileLogin,
   readRecentCliSession,
   rememberServerSyncInterval,
+  resolveEffectiveMasterBindings,
   resolveMasterConfigForBoard,
   resolveSyncIntervalSeconds,
   readLocalPricingSources,
@@ -1022,17 +1023,24 @@ async function bindMasterAccountLocally({
   const home = homedir();
   const normTargetUrl = safeNormUrl(targetUrl || '');
   const now = Date.now();
-  const listConflictSnapshots = (masterReg) =>
+  const listConflictBindings = (reg, masterReg) =>
     normTargetUrl
-      ? masterReg.bindings
-          .filter((b) => b.url && !sameBoardUrl(b.url, normTargetUrl) && normalizeSha256Hex(b.emailHash) === resolvedHash)
-          .map((b) => bindingSnapshot(b))
-          .sort((a, b) => a.url.localeCompare(b.url))
+      ? resolveEffectiveMasterBindings({ home, hosts: reg.hosts, masterReg }).filter(
+          (b) => b.url && !sameBoardUrl(b.url, normTargetUrl) && normalizeSha256Hex(b.emailHash) === resolvedHash,
+        )
       : [];
+  const listConflictSnapshots = (reg, masterReg) =>
+    listConflictBindings(reg, masterReg)
+      .map((b) => bindingSnapshot(b))
+      .sort((a, b) => a.url.localeCompare(b.url));
   const sameSnapshotList = (a, b) =>
     a.length === b.length && a.every((item, idx) => sameBindingSnapshot(item, b[idx]));
   const resolveTargetBinding = (reg, masterReg) =>
-    normTargetUrl ? resolveBoardMaster({ home, url: normTargetUrl, reg, masterReg }).binding : null;
+    normTargetUrl
+      ? resolveEffectiveMasterBindings({ home, hosts: reg.hosts, masterReg }).find(
+          (b) => b.url && sameBoardUrl(b.url, normTargetUrl),
+        ) || null
+      : null;
   const assertHostAndSnapshots = (reg, masterReg, expected, stage = 'bind') => {
     if (!explicitAdminKey && normTargetUrl && expected.prevHostKey) {
       const liveHost = reg.hosts.find((h) => sameBoardUrl(h.url, normTargetUrl)) || null;
@@ -1042,7 +1050,7 @@ async function bindMasterAccountLocally({
         );
       }
     }
-    const curConflicts = listConflictSnapshots(masterReg);
+    const curConflicts = listConflictSnapshots(reg, masterReg);
     const curTarget = resolveTargetBinding(reg, masterReg);
     if (!sameSnapshotList(curConflicts, expected.prevConflicts) || !sameBindingSnapshot(bindingSnapshot(curTarget), expected.prevTarget)) {
       throw new Error(`Master bindings changed concurrently during ${stage}; aborted without overwriting.`);
@@ -1070,14 +1078,10 @@ async function bindMasterAccountLocally({
     const prevReg = readMasterRegistry({ home });
     const baseReg = initialSnapshot?.hostsReg || reg;
     const baseMasterReg = initialSnapshot?.masterReg || prevReg;
-    const conflictBindings = normTargetUrl
-      ? baseMasterReg.bindings.filter(
-          (b) => b.url && !sameBoardUrl(b.url, normTargetUrl) && normalizeSha256Hex(b.emailHash) === resolvedHash,
-        )
-      : [];
+    const conflictBindings = listConflictBindings(baseReg, baseMasterReg);
     const existingTarget = resolveTargetBinding(baseReg, baseMasterReg);
     const expected = {
-      prevConflicts: listConflictSnapshots(baseMasterReg),
+      prevConflicts: listConflictSnapshots(baseReg, baseMasterReg),
       prevTarget: bindingSnapshot(existingTarget),
       prevHostKey: targetKey,
     };

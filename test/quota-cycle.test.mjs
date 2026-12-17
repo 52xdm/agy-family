@@ -6,6 +6,7 @@ import { createApp } from '../packages/server-core/src/index.mjs';
 import { ensureSchema } from '../packages/server-core/src/schema.mjs';
 import { invalidateWeeklyBaselines, recordCoveredWatermarks, recordPoolChanges } from '../packages/server-core/src/usage-coverage.mjs';
 import { computeSubscriptionQuotaAllocation } from '../packages/server-core/src/stats/quota-reconcile.mjs';
+import { syncServerPricingCache } from '../packages/server-core/src/stats/pricing-format.mjs';
 
 const hour = 3_600_000;
 const week = 168 * hour;
@@ -61,7 +62,7 @@ test('#35: only a trusted adjacent weekly sample can explain missing coverage', 
   assert.equal(pending(current, { ...row, baseline_json: '{' }), 0);
   assert.equal(pending({ ...current, planTier: 'Google AI Pro' }, row), 0);
   assert.equal(pending(current, row, [36, 18], { membersRaw: members.slice(0, 2).concat({ id: 'D' }) }), 0);
-  for (const [delay, expected] of [[-600000, 8.5], [-600001, 0], [2 * hour, 8.5], [week - 180000, 0]]) {
+  for (const [delay, expected] of [[-15 * 60_000, 8.5], [-60 * 60_000, 8.5], [-75 * 60_000, 8.5], [-75 * 60_000 - 1, 0], [2 * hour, 8.5], [week - 180000, 0]]) {
     const end = reset + week + delay;
     assert.equal(pending(quota(end - week + 8 * hour, end, 84), { ...row, reset_at: end, observed_at: end - week + 8 * hour }), expected);
   }
@@ -446,6 +447,209 @@ for (const [scenario, pct, concurrent] of [
     assert.deepEqual([row.remaining_pct, row.observed_at, row.reset_at], [pct, at, end]);
     assert.deepEqual([row.covered_pct, row.covered_at, row.covered_usd],
       pct === 20 ? [30, t0, 840] : [null, null, null]);
-    assert.deepEqual(JSON.parse(row.baseline_json), { invalidatedAt: t0 + 5 * 60_000 });
+    assert.deepEqual(JSON.parse(row.baseline_json), { invalidatedAt: Math.max(t0 + 5 * 60_000, at) });
   });
 }
+
+test('#35 refinement: resetless 100% idle watermark in reset hour never carries prior-week spend', async t => {
+  const db = createSqliteAdapter();
+  t.after(() => db.close());
+  await ensureSchema(db);
+  await recordPoolChanges(db, null, previous);
+  await save(db, previous, await rows(db), [320, 320, 320]);
+
+  // Idle resetless 100% reading at 00:50 UTC (same clock hour as 00:45 UTC reset),
+  // where assessQuotaWindows sums last week's 7-day rolling spend ($960).
+  const idleAt = reset + 5 * 60_000;
+  const idleQuota = quota(idleAt, null, 100);
+  await recordPoolChanges(db, previous, idleQuota);
+  const idleChanges = await rows(db);
+  const idleAlloc = computeSubscriptionQuotaAllocation({
+    masterSubscriptionQuota: idleQuota,
+    devices: members.map(({ id }) => ({ member_id: id, device_id: id, last_seen_at: idleAt, through_at: idleAt })),
+    changes: idleChanges,
+    buckets: members.map(({ id }) => ({
+      member_id: id, device_id: id, model: 'Gemini 4 Carbon', steps: 10,
+      bucket_hour_ms: Math.floor((reset - hour) / hour) * hour, input_tokens: 320 * 250_000,
+    })),
+    membersRaw: members,
+    now: idleAt,
+  });
+  assert.equal(idleAlloc.quotaWindows.find(w => w.pool === 'gemini-weekly').usd, 960);
+  await recordCoveredWatermarks(
+    db,
+    { members, masterSubscriptionQuota: idleQuota, summary: { quotaWindows: idleAlloc.quotaWindows } },
+    { changes: idleChanges },
+  );
+  const [afterIdle] = await rows(db);
+  assert.equal(afterIdle.covered_pct, 100);
+  assert.equal(afterIdle.covered_usd, 0);
+
+  // Even a pre-upgrade poisoned resetless row (covered_usd = 960) heals to 0 on first Week-2 drop.
+  await db.run("UPDATE quota_pool_changes SET covered_usd = 960 WHERE pool = 'gemini-weekly'");
+  const dropAt = reset + 10 * 60_000;
+  const firstDrop = quota(dropAt, reset + week, 50);
+  await recordPoolChanges(db, idleQuota, firstDrop);
+  const afterDropRows = await rows(db);
+  assert.equal(afterDropRows[0].covered_pct, 100);
+  assert.equal(afterDropRows[0].covered_usd, 0);
+
+  // Member A burns $360 in Week 2 while C is offline: cannot bypass provisional attribution.
+  const alloc = allocate(firstDrop, afterDropRows, [360, 0]);
+  assert.equal(alloc.pools.gemini.pendingCoveragePct, 0);
+  assert.equal(alloc.byMemberId.get('A').gemini.memberPoolPct, 50);
+});
+
+test('#35 refinement: acute drop snapshot is suppressed under synthetic prior-cycle waterline during coverage lag', async t => {
+  const db = createSqliteAdapter();
+  t.after(() => db.close());
+  await ensureSchema(db);
+  await recordPoolChanges(db, null, previous);
+  await save(db, previous, await rows(db), [320, 320, 320]);
+  await recordPoolChanges(db, previous, current);
+  const changes = await rows(db);
+  const res = allocate(current, changes, [36, 18], {
+    dropSnapshots: [{
+      id: `acute:gemini:${reset + hour}:${reset + 2 * hour}`,
+      pool: 'gemini',
+      mode: 'acute',
+      drop_pct: 12,
+      remaining_pct: 84,
+      reported_usd: 0,
+      detected_at: reset + 2 * hour,
+    }],
+  }).pools.gemini;
+  assert.equal(res.unattributedPct, 0);
+  assert.equal(res.unattributedSuspected, false);
+  assert.equal(res.pendingCoveragePct, 8.5);
+  assert.equal(res.attributedConsumedPct, 7.5);
+});
+
+test('#35 refinement: concurrent earlier coverage sample does not block a newer rebound invalidation', async t => {
+  const db = createSqliteAdapter();
+  t.after(() => db.close());
+  await ensureSchema(db);
+  const t1 = previous.observedAt - 3000;
+  const t15 = previous.observedAt - 2000;
+  const t2 = previous.observedAt;
+  const q1 = quota(t1, reset, 30);
+  const q15 = quota(t15, reset, 25);
+  const q2Rebound = { ...q15, observedAt: t2, gemini: { ...q15.gemini, weeklyPct: 40 } };
+
+  await recordPoolChanges(db, null, q1);
+  await save(db, q1, await rows(db), [280, 280, 280]);
+  const snapshotBeforeRebound = await rows(db);
+
+  // T1.5 advances coverage and updates baseline_json before T2's rebound commits.
+  await recordPoolChanges(db, q1, q15);
+  await save(db, q15, await rows(db), [300, 300, 300]);
+  const sampleAtT15 = JSON.parse((await rows(db))[0].baseline_json);
+  assert.equal(sampleAtT15.usdPerPct, 12);
+
+  // T2 rebound read `snapshotBeforeRebound` earlier; it must still invalidate sampleAtT15.
+  await recordPoolChanges({ all: async () => snapshotBeforeRebound, batch: db.batch }, q1, q2Rebound);
+  const [afterRebound] = await rows(db);
+  assert.equal(afterRebound.remaining_pct, 40);
+  assert.deepEqual(JSON.parse(afterRebound.baseline_json), { invalidatedAt: t2 });
+});
+
+test('#35 refinement: pricingCache rate change and #34 fork re-baseline invalidate weekly baselines', async t => {
+  let now = previous.observedAt;
+  const { db, sync, a, b, c } = await weeklyFamily(t, () => now);
+  await sync(a, 320);
+  await sync(c, 320);
+  await sync(b, 320, previous);
+  assert.equal(JSON.parse((await rows(db))[0].baseline_json).usdPerPct, 12);
+
+  // 1) Remote pricingCache update with changed model rates invalidates baseline; unchanged refresh does not.
+  now += 2000;
+  const ratesBody = JSON.stringify({
+    google: {
+      models: {
+        'gemini-4-carbon': { cost: { input: 8, output: 20, cache_read: 0.8 } },
+        'gemini-4-hydrogen': { cost: { input: 2.5, output: 15, cache_read: 0.25 } },
+        'gemini-3-pro': { cost: { input: 2, output: 12, cache_read: 0.2 } },
+        'gemini-3-flash': { cost: { input: 0.5, output: 3, cache_read: 0.05 } },
+        'claude-opus-5-5': { cost: { input: 5, output: 25, cache_read: 0.5 } },
+      },
+    },
+  });
+  const res1 = await syncServerPricingCache(db, {
+    source: 'models.dev',
+    force: true,
+    now,
+    fetchFn: async () => new Response(ratesBody, { status: 200 }),
+  });
+  assert.equal(res1.updated, true);
+  assert.deepEqual(JSON.parse((await rows(db))[0].baseline_json), { invalidatedAt: now });
+
+  // Re-learn baseline at new pricing, then verify a 304/unchanged pricing sync preserves it.
+  now += 5000;
+  const nextDrop = quota(now, reset, 15);
+  await sync(a, 340);
+  await sync(c, 340);
+  await sync(b, 340, nextDrop);
+  const learnedBefore304 = (await rows(db))[0].baseline_json;
+  assert.ok(JSON.parse(learnedBefore304).usdPerPct > 0);
+  now += 2000;
+  const res2 = await syncServerPricingCache(db, {
+    source: 'models.dev',
+    force: true,
+    now,
+    fetchFn: async () => new Response(ratesBody, { status: 200 }),
+  });
+  assert.equal(res2.updated, true);
+  assert.equal((await rows(db))[0].baseline_json, learnedBefore304);
+
+  // 2) Retroactive #34 native fork re-baseline invalidates baseline learned on inflated buckets.
+  now += 5000;
+  const bucketHour = Math.floor(previous.observedAt / hour) * hour;
+  // Seed client_version < 0.7.15 on device so #34 one-time native fork correction triggers on 0.7.16 sync.
+  await db.run(
+    "UPDATE member_devices SET client_version = '0.7.14' WHERE member_id = ? AND device_id = 'fixture-device'",
+    [a.member.id],
+  );
+  await db.run(
+    "UPDATE usage_buckets SET source = 'desktop', steps = 100, input_tokens = 80000000 WHERE member_id = ? AND device_id = 'fixture-device'",
+    [a.member.id],
+  );
+  await db.run(
+    "UPDATE device_odometers SET max_db_files = 10, max_all_time_steps = 100, max_all_time_tokens = 80000000 WHERE member_id = ? AND device_id = 'fixture-device'",
+    [a.member.id],
+  );
+  const db2App = createApp({
+    db,
+    adminKey: 'fixture',
+    publicBaseUrl: 'https://weekly.example.test',
+    nowFn: () => now,
+    fetchFn: async () => { throw new Error('Unexpected network request'); },
+  });
+  const syncRes = await db2App(new Request('https://weekly.example.test/api/sync', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + a.token },
+    body: JSON.stringify({
+      deviceId: 'fixture-device',
+      client: { version: '0.7.16' },
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 14,
+      odometer: { dbFiles: 10, allTimeSteps: 10, allTimeTokens: 8_000_000 },
+      nativeForks: {
+        removedSteps: 90,
+        removedTokens: 72_000_000,
+        affected: 1,
+        complete: true,
+      },
+      buckets: [{
+        source: 'desktop',
+        hourMs: bucketHour,
+        model: 'Gemini 4 Carbon',
+        inputTokens: 8_000_000,
+        steps: 10,
+        forkCopies: [72_000_000, 0, 0, 0, 90],
+      }],
+    }),
+  }));
+  assert.equal(syncRes.status, 200);
+  assert.deepEqual(JSON.parse((await rows(db))[0].baseline_json), { invalidatedAt: now });
+});

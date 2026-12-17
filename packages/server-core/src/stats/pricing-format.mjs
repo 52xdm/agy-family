@@ -10,6 +10,8 @@ import {
   PRICING_TTL_MS,
 } from '../../../core/src/pricing.mjs';
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
+import { runBatchedWrites } from '../http-utils.mjs';
+import { invalidateWeeklyBaselines } from '../usage-coverage.mjs';
 
 export const HOUR_MS = 60 * 60 * 1000;
 export const DAY_MS = 24 * HOUR_MS;
@@ -124,11 +126,20 @@ export async function syncServerPricingCache(
 
   const res = await fetchRemotePricingCache({ existing, source, force, now, fetchFn });
   if (res.cache) {
-    await db.run(
-      `INSERT INTO settings (key, value, updated_at) VALUES ('pricingCache', ?, ?)
-       ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-      [JSON.stringify(res.cache), now],
+    const stmts = [
+      {
+        sql: `INSERT INTO settings (key, value, updated_at) VALUES ('pricingCache', ?, ?)
+              ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        params: [JSON.stringify(res.cache), now],
+      },
+    ];
+    const ratesChanged = Boolean(
+      res.updated && JSON.stringify(existing?.rates || null) !== JSON.stringify(res.cache.rates || null),
     );
+    if (ratesChanged) {
+      await invalidateWeeklyBaselines(db, stmts, now);
+    }
+    await runBatchedWrites(db, stmts);
   }
   return {
     ok: res.ok,

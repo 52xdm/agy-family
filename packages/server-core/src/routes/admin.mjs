@@ -781,7 +781,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         stmts.push({ sql: 'DELETE FROM web_sessions WHERE member_id = ?', params: [id] });
         stmts.push({ sql: 'DELETE FROM web_tickets WHERE member_id = ?', params: [id] });
       }
-      if (purgedBeforeCutoff || nextActive !== existing.active || nextExpectedHash !== (existing.expected_email_hash || null)) {
+      if ((body.purgeBeforeUsageSince && nextUsageSince !== null) || purgedBeforeCutoff || nextActive !== existing.active || nextExpectedHash !== (existing.expected_email_hash || null)) {
         await invalidateWeeklyBaselines(db, stmts, now);
       }
       await runBatchedWrites(db, stmts);
@@ -934,8 +934,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       });
     }
     if (body?.customPricing !== undefined) {
-      const previous = await db.get("SELECT value FROM settings WHERE key = 'customPricing'");
-      if ((previous?.value ?? 'null') !== JSON.stringify(body.customPricing)) await invalidateWeeklyBaselines(db, stmts, now);
+      await invalidateWeeklyBaselines(db, stmts, now);
     }
     await runBatchedWrites(db, stmts);
     const updated = await loadSettings(db, envDefaults);

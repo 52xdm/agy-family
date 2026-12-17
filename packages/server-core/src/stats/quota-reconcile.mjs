@@ -984,7 +984,9 @@ function parseSnapshotWindowMs(snap) {
   };
 }
 
-function computePoolUnattributedPct({ poolKey, info, buckets, dropSnapshots, memberIdSet, classify, costOf, planTier }) {
+function computePoolUnattributedPct({
+  poolKey, info, buckets, dropSnapshots, memberIdSet, classify, costOf, planTier, effectiveCoveredPct = null,
+}) {
   const consumed = roundPct(100 - info.remainingPct);
   if (consumed <= 0) return { pct: 0, intervals: [] };
   const intervals = [];
@@ -1012,13 +1014,18 @@ function computePoolUnattributedPct({ poolKey, info, buckets, dropSnapshots, mem
     // Ignore snapshots from an earlier cycle before a reset back to 100%.
     if (remPct < info.remainingPct - 0.5) continue;
     // During `coverage` lag, suppress `acute` snapshots ONLY if they sit inside the uncovered
-    // post-watermark band `[remainingPct, coveredPct)` (which `computePoolPendingCoveragePct` handles).
-    // Pre-watermark acute drops or pools without a covered watermark stay preserved in `unattributedPct`.
+    // post-watermark band `[remainingPct, coveredPct)` (which `computePoolPendingCoveragePct` handles),
+    // including a synthetic 100% start backed by a trusted prior-cycle rate (#35).
+    const covPct = effectiveCoveredPct != null && Number.isFinite(Number(effectiveCoveredPct))
+      ? Number(effectiveCoveredPct)
+      : info.coveredPct != null && Number.isFinite(Number(info.coveredPct))
+        ? Number(info.coveredPct)
+        : null;
     if (
       isAcute &&
       info.reason === 'coverage' &&
-      info.coveredPct != null &&
-      remPct < Number(info.coveredPct) - 0.5
+      covPct != null &&
+      remPct < covPct - 0.5
     ) {
       continue;
     }
@@ -1117,7 +1124,7 @@ function computePoolPendingCoveragePct({ poolKey, info, denom, planTier, previou
   if (!(uncoveredDropPct > 0)) return 0;
   const consumed = roundPct(100 - info.remainingPct);
   // A full reading before the first included hour can still contain last week's rolling costs.
-  const beforeStart = info.coveredPct === 100 && info.coveredAt < info.cycleStartMs;
+  const beforeStart = info.coveredPct != null && Number(info.coveredPct) >= 99.5 && info.coveredAt < info.cycleStartMs;
   const coveredUsd = beforeStart ? 0 : Math.max(0, Number(info.coveredUsd) || 0);
   const deltaUsd = Math.max(0, roundUsd((Number(denom?.usd) || 0) - coveredUsd));
   const baselineRate = resolvePoolBaselineUsdPerPct({ info, planTier, poolKey, refPct: uncoveredDropPct, previousRate });
@@ -1177,6 +1184,18 @@ export function computeSubscriptionQuotaAllocation({
     for (const m of members) {
       if (poolQuotas[poolKey].get(m.id)?.quotaPct !== 0) positiveShareMembers++;
     }
+    const previousRate =
+      !unlimited &&
+      info.reason === 'coverage' &&
+      (masterSubscriptionQuota.windowSource?.[winKey] || masterSubscriptionQuota.source) !== 'manual'
+        ? previousWeeklyRate(changes.find((r) => r.pool === winKey), info, planTier, members)
+        : null;
+    const effectiveCoveredPct =
+      info.coveredPct != null && Number.isFinite(Number(info.coveredPct))
+        ? Number(info.coveredPct)
+        : previousRate && (denom.usd > 0 || (!denom.tokens && !denom.steps))
+          ? 100
+          : null;
     const unattrRes = unlimited
       ? { pct: 0, intervals: [] }
       : computePoolUnattributedPct({
@@ -1188,6 +1207,7 @@ export function computeSubscriptionQuotaAllocation({
           classify: classifyModel,
           costOf,
           planTier,
+          effectiveCoveredPct,
         });
     const unattributedPct = unattrRes.pct;
     const pendingCoveragePct = unlimited
@@ -1198,8 +1218,7 @@ export function computeSubscriptionQuotaAllocation({
           denom,
           planTier,
           unattributedPct,
-          previousRate: info.reason === 'coverage' && (masterSubscriptionQuota.windowSource?.[winKey] || masterSubscriptionQuota.source) !== 'manual'
-            ? previousWeeklyRate(changes.find(r => r.pool === winKey), info, planTier, members) : null,
+          previousRate,
           unattributedIntervals: unattrRes.intervals,
         });
     const attributedConsumedPct = roundPct(Math.max(0, consumed - unattributedPct - pendingCoveragePct));

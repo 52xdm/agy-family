@@ -61,7 +61,7 @@ import {
   reconcileFamilySubscriptionQuota,
   roundUsd,
 } from '../stats.mjs';
-import { acceptedCoverage, recordCoveredWatermarks, recordPoolChanges } from '../usage-coverage.mjs';
+import { acceptedCoverage, invalidateWeeklyBaselines, recordCoveredWatermarks, recordPoolChanges } from '../usage-coverage.mjs';
 import { sendDedupedAlert } from '../webhooks.mjs';
 import { matchesNativeFork, nativeForkUpgrade } from '../native-fork-upgrade.mjs';
 
@@ -589,6 +589,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     }
 
     let correctedNativeBuckets = 0;
+    let rebaselinedDownward = false;
     // Check existing buckets for monotonic rollback attempts (prefetched in batchRead)
     if (normalizedBuckets.length > 0) {
       const existingRows = preReadByKey.existingBuckets || [];
@@ -623,7 +624,10 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         }
         const skipDedupUpgradeRollback = isHostedDedupUpgrade && (nb.source === 't3code' || nb.source === 'acp');
         const correctNative = matchesNativeFork(nativeUpgrade, nb, ex, buckets[nb.index]?.forkCopies);
-        if (correctNative) correctedNativeBuckets++;
+        if (correctNative) {
+          correctedNativeBuckets++;
+          rebaselinedDownward = true;
+        }
         if (ex && !skipDedupUpgradeRollback && !correctNative) {
           const stepDrop = nb.steps < Number(ex.steps || 0);
           const inDrop = nb.inputTokens < Number(ex.input_tokens || 0);
@@ -655,6 +659,13 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         }
 
         const rebaselineThisBucket = canRebaselineHostedBuckets && (nb.source === 't3code' || nb.source === 'acp');
+        if (
+          rebaselineThisBucket &&
+          ex &&
+          (nb.steps < prevSteps || curTok < prevTok || nb.estUsd < prevEstUsd)
+        ) {
+          rebaselinedDownward = true;
+        }
         writeStmts.push({
           sql: correctNative ? REBASELINE_NATIVE_BUCKET_SQL : rebaselineThisBucket ? REBASELINE_BUCKET_SQL : UPSERT_BUCKET_SQL,
           params: [
@@ -1112,6 +1123,9 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       }
     }
 
+    if (rebaselinedDownward) {
+      await invalidateWeeklyBaselines(db, writeStmts, now);
+    }
     const prevMasterQuota = masterQuotaUpdated
       ? reconcileFamilySubscriptionQuota(preReadByKey.subQuotas || [], preReadByKey.activeMembers || [], now)
           .masterSubscriptionQuota

@@ -4,6 +4,15 @@ import { quotaWindowProblem } from '../../core/src/quota-windows.mjs';
 
 const HOUR = 3_600_000;
 const RESET_TOLERANCE = 10 * 60_000;
+// Allow upstream resetAt jitter (+/-15 min across two cycles) and DST spring-forward (167h week)
+// while remaining >166 hours away from a same-cycle sample (-168h).
+const ADJACENT_RESET_EARLY_TOLERANCE = 75 * 60_000;
+const baselineInvalidatedAtExpr = (col = 'baseline_json') => `CASE
+  WHEN NOT json_valid(${col}) THEN 0
+  WHEN json_type(${col}, '$.invalidatedAt') = 'integer'
+    AND json_extract(${col}, '$.invalidatedAt') BETWEEN 1 AND 8640000000000000
+  THEN json_extract(${col}, '$.invalidatedAt')
+  ELSE 0 END`;
 const windows = [
   ['gemini-weekly', 'gemini', 'weekly', 168], ['3p-weekly', 'thirdParty', 'weekly', 168],
   ['gemini-5h', 'gemini', 'fiveHour', 5], ['3p-5h', 'thirdParty', 'fiveHour', 5],
@@ -20,18 +29,18 @@ export function acceptedCoverage(body, { accountStatus, count, blocked, now }) {
   return Math.min(at, now);
 }
 
-// Only administrative changes need this schema check. Keep the reset in the same batch as the edit.
+// Only administrative / re-baseline changes need this schema check. Keep the reset in the same batch as the edit.
 export async function invalidateWeeklyBaselines(db, stmts, now) {
-  const columns = await db.all('PRAGMA table_info(quota_pool_changes)');
+  let columns = [];
+  try {
+    columns = (await db.all('PRAGMA table_info(quota_pool_changes)')) || [];
+  } catch {
+    return;
+  }
   if (columns.some(c => c.name === 'baseline_json')) stmts.push({
     // Compare at commit time: an older admin request may finish last. Keep only the
     // timestamp, never the rate, and ignore malformed or out-of-range date values.
-    sql: `UPDATE quota_pool_changes SET baseline_json = json_object('invalidatedAt', max(CAST(? AS INTEGER), CASE
-            WHEN NOT json_valid(baseline_json) THEN 0
-            WHEN json_type(baseline_json, '$.invalidatedAt') = 'integer'
-              AND json_extract(baseline_json, '$.invalidatedAt') BETWEEN 1 AND 8640000000000000
-            THEN json_extract(baseline_json, '$.invalidatedAt')
-            ELSE 0 END))
+    sql: `UPDATE quota_pool_changes SET baseline_json = json_object('invalidatedAt', max(CAST(? AS INTEGER), ${baselineInvalidatedAtExpr('baseline_json')}))
           WHERE pool IN ('gemini-weekly', '3p-weekly')`,
     params: [now],
   });
@@ -53,9 +62,10 @@ export function previousWeeklyRate(row, info, planTier, members) {
       !Number.isFinite(sample.usdPerPct) || sample.usdPerPct <= 0 ||
       JSON.stringify(sample.memberIds) !== JSON.stringify(members.map(m => m.id).sort())) return null;
 
-  // Compare exact reset times, not hour-rounded bucket boundaries. Allow idle time but not a skipped week.
+  // Compare exact reset times, not hour-rounded bucket boundaries. Allow upstream jitter,
+  // DST spring-forward, and idle time, while rejecting same-cycle (-168h) or skipped-week samples.
   const idle = info.resetAt - 168 * HOUR - sample.resetAt;
-  return idle >= -RESET_TOLERANCE && idle < 168 * HOUR - RESET_TOLERANCE ? sample.usdPerPct : null;
+  return idle >= -ADJACENT_RESET_EARLY_TOLERANCE && idle < 168 * HOUR - RESET_TOLERANCE ? sample.usdPerPct : null;
 }
 
 export async function recordPoolChanges(db, before, after) {
@@ -82,8 +92,11 @@ export async function recordPoolChanges(db, before, after) {
     const rebound = prior && sameReset(prior.reset_at, reset) && pct > prior.remaining_pct + 0.5;
     const invalidate = period === 'weekly' && prior && 'baseline_json' in prior &&
       (tierChanged || rebound) && at > (baseline?.invalidatedAt || 0);
-    const guard = 'baseline_json IS ? AND observed_at < ? AND coalesce(covered_at, 0) < ?';
-    const guardParams = invalidate ? [prior.baseline_json, at, at] : [];
+    // Commit-time monotonicity guard: an older concurrent `recordCoveredWatermarks` (< at)
+    // must not block a newer rebound/tier-switch invalidation, while any newer observation,
+    // newer coverage checkpoint, or newer admin invalidation (>= at) stays protected.
+    const guard = `quota_pool_changes.observed_at < ? AND coalesce(quota_pool_changes.covered_at, 0) < ? AND (${baselineInvalidatedAtExpr('quota_pool_changes.baseline_json')}) < ?`;
+    const guardParams = invalidate ? [at, at, at] : [];
     // A plan-only change must not move the last-drop clock that devices are catching up to.
     if (invalidate && prior.remaining_pct === pct && sameReset(prior.reset_at, reset)) {
       updates.push({
@@ -118,7 +131,9 @@ export async function recordPoolChanges(db, before, after) {
               previous_at=excluded.previous_at,
               covered_pct=CASE WHEN ${sameCycleExpr} THEN quota_pool_changes.covered_pct ELSE NULL END,
               covered_at=CASE WHEN ${sameCycleExpr} THEN quota_pool_changes.covered_at ELSE NULL END,
-              covered_usd=CASE WHEN ${sameCycleExpr} THEN quota_pool_changes.covered_usd ELSE NULL END${rateUpdate}
+              covered_usd=CASE WHEN ${sameCycleExpr} THEN CASE
+                WHEN quota_pool_changes.remaining_pct >= 99.5 AND quota_pool_changes.reset_at IS NULL AND excluded.reset_at IS NOT NULL THEN 0
+                ELSE quota_pool_changes.covered_usd END ELSE NULL END${rateUpdate}
             WHERE excluded.observed_at >= quota_pool_changes.observed_at AND (excluded.remaining_pct != quota_pool_changes.remaining_pct
               OR abs(coalesce(excluded.reset_at, 0) - coalesce(quota_pool_changes.reset_at, 0)) > ?)`,
       params: [
@@ -174,24 +189,28 @@ export async function recordCoveredWatermarks(db, board, { skipPools = null, cha
         quotaWindowProblem(board.masterSubscriptionQuota, w.pool)) continue;
     const pct = Number(w.remainingPct);
     const obsAt = Number(w.observedAt);
-    const usd = Math.max(0, Math.round((Number(w.usd) || 0) * 10_000) / 10_000);
-    if (!Number.isFinite(pct) || !Number.isFinite(obsAt) || obsAt <= 0) continue;
     const resetAt = w.resetAt ? Number(w.resetAt) : null;
+    // A resetless 100% idle reading uses a 7-day rolling bucket window in `assessQuotaWindows`;
+    // never persist last week's rolling spend as `covered_usd` on a fresh 100% watermark.
+    const rawUsd = Math.max(0, Math.round((Number(w.usd) || 0) * 10_000) / 10_000);
+    const usd = resetAt == null && pct >= 99.5 ? 0 : rawUsd;
+    if (!Number.isFinite(pct) || !Number.isFinite(obsAt) || obsAt <= 0) continue;
     // Never overwrite `covered_usd` for an already-recorded `covered_at` (prevents post-observation
     // same-hour spend from inflating `covered_usd` before the next quota drop arrives).
     if (w.coveredAt != null && obsAt <= w.coveredAt && (w.coveredPct == null || pct >= w.coveredPct - 0.5)) {
       continue;
     }
     // Only learn from a measured, fully covered weekly drop. Older databases keep the original SQL.
-    const row = changes.find(r => r.pool === w.pool);
-    const quota = board.masterSubscriptionQuota;
+    const row = Array.isArray(changes) ? changes.find(r => r.pool === w.pool) : null;
+    const quota = board?.masterSubscriptionQuota;
+    const membersList = Array.isArray(board?.members) ? board.members : [];
     const consumed = Math.round((100 - pct) * 10) / 10;
     const learn = row && 'baseline_json' in row && obsAt > (readBaseline(row)?.invalidatedAt || 0) &&
-      Number.isSafeInteger(resetAt) && resetAt > obsAt && resetAt - obsAt <= 168 * HOUR + RESET_TOLERANCE && consumed >= 5 &&
+      Number.isSafeInteger(resetAt) && resetAt > obsAt && resetAt - obsAt <= 169 * HOUR + RESET_TOLERANCE && consumed >= 5 &&
       usd > 0 && Number.isFinite(usd) && w.memberCount > 0 && w.coveredMembers === w.memberCount &&
-      quota.planTier && (quota.windowSource?.[w.pool] || quota.source) !== 'manual';
+      membersList.length > 0 && quota?.planTier && (quota.windowSource?.[w.pool] || quota.source) !== 'manual';
     const sample = learn ? JSON.stringify({
-      resetAt, planTier: quota.planTier, memberIds: board.members.map(m => m.id).sort(), usdPerPct: usd / consumed,
+      resetAt, planTier: quota.planTier, memberIds: membersList.map(m => m.id).sort(), usdPerPct: usd / consumed,
     }) : null;
     // A later drop or invalidation blocks rate learning, but the earlier ready checkpoint
     // can still explain the covered portion of this cycle (#30).

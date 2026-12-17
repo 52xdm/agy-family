@@ -1795,3 +1795,126 @@ test('a manager who only bound quota gets a throttled IDE Stop sync without join
   handleStop(options);
   assert.equal(workers.length, 1);
 });
+
+test('scanner cacheDirty skip, last-sync-error sanitization & surfacing, departed quota-cache pruning, and /family doctor', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const {
+    hashEmailSha256,
+    ingestStatusLineQuotaPayload,
+    localQuotaCachePath,
+    scanLocalUsage,
+  } = await import('../packages/core/src/index.mjs');
+  const { drainPendingSync, readLastSyncError, wakePendingSync } = await import('../packages/cli/src/pending-sync.mjs');
+  const { removeClientMembership, writeClientMemberships } = await import('../packages/cli/src/client-state.mjs');
+  const { runFamilyDoctor } = await import('../packages/cli/src/doctor.mjs');
+  const { makeStepMetadata } = await import('./fixtures/usage.mjs');
+
+  const home = mkdtempSync(join(tmpdir(), 'agf-stage4-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+
+  // 1. scanLocalUsage cacheDirty is true on initial scan, false on warm unchanged scan, and true when a DB changes
+  const convDir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(convDir, { recursive: true });
+  const dbFile = join(convDir, 'conv-1.db');
+  const db = new DatabaseSync(dbFile);
+  db.exec('CREATE TABLE steps(step_type INTEGER, status INTEGER, metadata BLOB)');
+  db.prepare('INSERT INTO steps VALUES(15, 3, ?)').run(makeStepMetadata({ tsMs: Date.now() - 60_000, input: 1200 }));
+  db.close();
+
+  const coldScan = await scanLocalUsage({ home });
+  assert.equal(coldScan.cacheDirty, true);
+  assert.equal(coldScan.scannedDbs, 1);
+
+  const warmScan = await scanLocalUsage({ home, fileCache: coldScan.nextCache });
+  assert.equal(warmScan.cacheDirty, false);
+  assert.equal(warmScan.scannedDbs, 0);
+  assert.equal(warmScan.cachedDbs, 1);
+
+  // 2. drainPendingSync persists redacted last-sync-error and clears it once sync completes
+  const cfg = { id: 'primary', url: 'https://family.example', token: 'agf_supersecret123456', memberName: 'Alice' };
+  let spawnedWorker = '';
+  wakePendingSync({
+    home,
+    cfg,
+    cliPath: '/bin/cli.mjs',
+    enqueue: true,
+    spawnFn(_exe, args) {
+      spawnedWorker = args[2];
+      return { pid: process.pid, unref() {} };
+    },
+  });
+  assert.ok(spawnedWorker);
+
+  let attempts = 0;
+  let fakeClock = Date.now();
+  await drainPendingSync({
+    home,
+    worker: spawnedWorker,
+    now: () => fakeClock,
+    wait: async (ms) => {
+      fakeClock += ms + 200_000;
+    },
+    getConfig: () => cfg,
+    sync: async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error('HTTP 502 with Bearer agf_supersecret123456 upstream gateway timeout');
+      }
+      return { usageSyncComplete: true };
+    },
+  });
+  assert.equal(attempts, 2);
+  assert.equal(readLastSyncError({ home }), null, 'successful retry clears last-sync-error.json');
+
+  // Verify token redaction when an error remains active
+  const { recordLastSyncError } = await import('../packages/cli/src/pending-sync.mjs');
+  recordLastSyncError({
+    home,
+    error: 'Failed auth with Bearer agf_secret_token_999 and adm_admin_secret_111',
+    now: fakeClock,
+  });
+  const savedErr = readLastSyncError({ home });
+  assert.ok(savedErr);
+  assert.equal(savedErr.message.includes('agf_secret_token_999'), false);
+  assert.equal(savedErr.message.includes('adm_admin_secret_111'), false);
+
+  // 3. /family doctor & runFamilyDoctor detect the active sync warning and local conversation DB
+  const emailA = 'alice-family@example.test';
+  const hashA = hashEmailSha256(emailA);
+  installAntigravityIntegration({ home, executable: process.execPath, cliPath: '/bin/cli.mjs' });
+  writeClientMemberships(home, {
+    activeId: 'primary',
+    memberships: [{ ...cfg, expectedEmailHash: hashA, boardTitle: 'Alice 家庭组' }],
+  });
+  ingestStatusLineQuotaPayload(
+    { email: emailA, quota: { 'gemini-weekly': { remaining_fraction: 0.75 } } },
+    { home },
+  );
+
+  const docReport = await runFamilyDoctor({
+    home,
+    inspectIntegration: inspectAntigravityIntegration,
+    fetchFn: async () => new Response(JSON.stringify({ ok: true, version: HOOK_CLIENT_VERSION, runtime: 'cloudflare-workers' }), { status: 200 }),
+  });
+  assert.equal(docReport.status, 'warn');
+  assert.ok(docReport.warnings.some((w) => w.includes('最近一次后台同步失败')));
+  assert.equal(docReport.checks.find((c) => c.id === 'conversations')?.totalDbs, 1);
+
+  const slashDoc = await handlePreInvocation(
+    { invocationNum: 0, lastUserInput: '/family doctor' },
+    {
+      home,
+      fetchFn: async () => new Response(JSON.stringify({ ok: true, version: HOOK_CLIENT_VERSION }), { status: 200 }),
+    },
+  );
+  assert.equal(slashDoc.terminationBehavior, 'terminate');
+  assert.match(slashDoc.injectSteps[0].errorMessage.userMessage, /agy-family doctor/);
+
+  // 4. Leaving the membership prunes the departed account from quota-cache.json
+  assert.ok(JSON.parse(readFileSync(localQuotaCachePath(home), 'utf8')).accounts?.[hashA]);
+  removeClientMembership(home, '', { all: true });
+  const cacheAfterLeave = existsSync(localQuotaCachePath(home))
+    ? JSON.parse(readFileSync(localQuotaCachePath(home), 'utf8'))
+    : { accounts: {} };
+  assert.equal(cacheAfterLeave.accounts?.[hashA], undefined, 'departed family account quota cache must be pruned on leave');
+});

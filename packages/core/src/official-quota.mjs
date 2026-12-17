@@ -1,7 +1,7 @@
 // Keep Google sign-in and refresh inside the installed, unmodified agy executable.
 // Only static arguments cross this boundary. Never surface subprocess output/errors.
 import { execFile, spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -34,6 +34,16 @@ const exec = promisify(execFile);
 const failure = (reason) => ({ captured: false, reason, quota: null });
 const signedOut = /^(?:error:\s*)?(?:not signed in|signed out|not logged in|no active login)\b/im;
 const isSignedOut = (text) => signedOut.test(text) && !/^\s*Signed in as\b/im.test(text);
+const agyVersionMemo = new Map();
+
+function readBinaryFingerprint(binPath) {
+  try {
+    const st = statSync(binPath);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return '';
+  }
+}
 
 function classifyFailure(err, fallback, profile = null) {
   if (err?.code === 'PROFILE_REPLACED') return 'account-changed';
@@ -74,11 +84,20 @@ async function withAgy(
       job.child?.stdin?.end();
       return job;
     };
-    const versionInfo = await call(['--version']);
-    const version = (versionInfo.stdout || versionInfo.stderr || '').trim();
-    const match = /^(?:(?:agy|Antigravity CLI) (?:version )?)?v?(\d+)\.(\d+)\.(\d+)$/i.exec(version);
-    if (!match) return failure('unknown-version');
-    const [major, minor, patch] = match.slice(1).map(Number);
+    const binFp = run === exec ? readBinaryFingerprint(bin) : '';
+    let parsedVer = binFp ? agyVersionMemo.get(`${bin}|${binFp}`) : null;
+    if (!parsedVer) {
+      const versionInfo = await call(['--version']);
+      const version = (versionInfo.stdout || versionInfo.stderr || '').trim();
+      const match = /^(?:(?:agy|Antigravity CLI) (?:version )?)?v?(\d+)\.(\d+)\.(\d+)$/i.exec(version);
+      if (!match) return failure('unknown-version');
+      parsedVer = match.slice(1).map(Number);
+      if (binFp) {
+        if (agyVersionMemo.size >= 16) agyVersionMemo.clear();
+        agyVersionMemo.set(`${bin}|${binFp}`, parsedVer);
+      }
+    }
+    const [major, minor, patch] = parsedVer;
     const supports = (p) => major > 1 || (major === 1 && (minor > 5 || (minor === 5 && patch >= p)));
     // Never send a slash command via print mode. Old builds may submit it as a model request.
     if (!supports(22)) return failure('old-version');

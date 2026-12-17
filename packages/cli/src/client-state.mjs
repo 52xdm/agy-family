@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { readJsonSafe, writeJsonAtomic as writeCoreJsonAtomic } from '../../core/src/fs-json.mjs';
 import {
   bucketFingerprint, bucketKey, decodeInviteInput, fetchMemberIdentity, getOrCreateSharedDeviceId,
-  hasLocalHostedConversationDbs, listMasterConfigs, normalizeSha256Hex, pushSyncPayload, removeQuotaProfile, sameBoardUrl, toHourBucketMs,
+  hasLocalHostedConversationDbs, listMasterConfigs, normalizeSha256Hex, pruneQuotaCacheAccounts, pushSyncPayload, removeQuotaProfile, sameBoardUrl, toHourBucketMs,
 } from '../../core/src/index.mjs';
 
 import { captureUnconfirmed, pruneReplayRecords, reconcileReplayTotals } from './replay-totals.mjs';
@@ -26,6 +26,7 @@ const MEMBERSHIP_RESET_FILES = [
   'last-reminder.json',
   'last-version-reminder.json',
   'lock-state.json',
+  'last-sync-error.json',
   'last-member-quota-push.json',
   'last-idle-coverage-push.json',
 ];
@@ -376,13 +377,19 @@ function pruneDepartedQuotaAuth(home, departedHashes = []) {
     } catch {
       // Ignore unreadable master config.
     }
-    for (const emailHash of cleanDeparted) {
-      if (!keep.has(emailHash)) {
-        try {
-          removeQuotaProfile({ home, emailHash });
-        } catch {
-          // Best-effort cleanup when quota-profiles lock is busy; never clobber an active reference or fail leave.
-        }
+    const toRemove = [...cleanDeparted].filter((emailHash) => !keep.has(emailHash));
+    for (const emailHash of toRemove) {
+      try {
+        removeQuotaProfile({ home, emailHash });
+      } catch {
+        // Best-effort cleanup when quota-profiles lock is busy; never clobber an active reference or fail leave.
+      }
+    }
+    if (toRemove.length > 0) {
+      try {
+        pruneQuotaCacheAccounts({ home, emailHashes: toRemove });
+      } catch {
+        // Best-effort cleanup of departed quota-cache entries.
       }
     }
     const authPath = join(clientConfigDir(home), 'family-quota-auth.json');

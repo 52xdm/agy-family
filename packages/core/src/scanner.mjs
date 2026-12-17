@@ -366,6 +366,7 @@ export async function scanLocalUsage({
 
   const prevCache = fileCache && typeof fileCache === 'object' ? fileCache : {};
   const nextCache = {};
+  const prevCacheMeta = new Map();
   const entries = [];
   const filesRead = [];
   const summaries = new Map();
@@ -449,28 +450,31 @@ export async function scanLocalUsage({
         // Ignore transient disappearance.
       }
     }
-    let filenames = [];
+    let fileEntries = [];
     let migratingFiles = [];
+    let dirNames = new Set();
     try {
       const files = readdirSync(dir, { withFileTypes: true });
-      const names = new Set(files.map((file) => file.name));
+      dirNames = new Set(files.map((file) => file.name));
       for (const file of files) {
         if (!file.name.endsWith('.db')) continue;
-        if (!file.isFile() && !file.isSymbolicLink()) continue;
-        if (isHosted && file.isSymbolicLink()) continue;
+        const isSymlink = file.isSymbolicLink();
+        if (!file.isFile() && !isSymlink) continue;
+        if (isHosted && isSymlink) continue;
         // Track staged Orca migration files so excluded/non-oauth/other-account Orca roots
         // still reserve their inodes before any native hard-link alias is visited.
-        if (source === 'orca' && names.has(file.name + '.migrating')) {
+        if (source === 'orca' && dirNames.has(file.name + '.migrating')) {
           migratingFiles.push(file.name);
           continue;
         }
-        filenames.push(file.name);
+        fileEntries.push({ name: file.name, isSymlink });
       }
       if (matchesFilter) readableRoots++;
     } catch (err) {
       rootError(err, source);
       continue;
     }
+    const filenames = fileEntries.map((f) => f.name);
 
     if (cleanExpected && isHosted) {
       const rootAuth = inspectHostedRootAuth(authDir);
@@ -522,17 +526,23 @@ export async function scanLocalUsage({
       }
     }
 
-    for (const file of filenames) {
+    for (const { name: file, isSymlink } of fileEntries) {
       const fullPath = join(dir, file);
       let stat;
       let fileId = fullPath;
       let fileSource = source;
       try {
         stat = statSync(fullPath);
-        const biStat = statSync(fullPath, { bigint: true });
-        fileId = biStat.ino ? `${biStat.dev}:${biStat.ino}` : realpathSync.native(fullPath);
+        if (stat.ino && Number.isSafeInteger(stat.ino) && process.platform !== 'win32') {
+          fileId = `${stat.dev}:${stat.ino}`;
+        } else {
+          const biStat = statSync(fullPath, { bigint: true });
+          fileId = biStat.ino ? `${biStat.dev}:${biStat.ino}` : realpathSync.native(fullPath);
+        }
         if (seenFileIds.has(fileId)) continue;
-        if (!isHosted) {
+        // Parent `dir` was already checked for hosted path classification above; only individual
+        // file symlinks inside a native directory can point out to an external hosted store.
+        if (!isHosted && isSymlink) {
           const realFile = realpathSync.native(fullPath);
           const inferredFileHosted = inferHostedSourceFromRealPath(realFile, true);
           if (inferredFileHosted) {
@@ -583,13 +593,16 @@ export async function scanLocalUsage({
 
       let walMtimeMs = 0;
       let walSize = 0;
-      const walPath = `${fullPath}-wal`;
-      try {
-        const wStat = statSync(walPath);
-        walMtimeMs = wStat.mtimeMs;
-        walSize = wStat.size;
-      } catch (err) {
-        if (err.code !== 'ENOENT') complete = false;
+      // Only stat `<file>-wal` when `readdirSync` saw it (or when `file` is a symlink whose real `-wal` may live alongside target).
+      if (dirNames.has(`${file}-wal`) || isSymlink) {
+        const walPath = `${fullPath}-wal`;
+        try {
+          const wStat = statSync(walPath);
+          walMtimeMs = wStat.mtimeMs;
+          walSize = wStat.size;
+        } catch (err) {
+          if (err.code !== 'ENOENT') complete = false;
+        }
       }
 
       const birthtimeMs = stat.birthtimeMs > 0 ? stat.birthtimeMs : 0;
@@ -611,6 +624,11 @@ export async function scanLocalUsage({
         (cached.walSize ?? 0) === walSize &&
         cacheSourceMatches
       ) {
+        prevCacheMeta.set(fullPath, {
+          source: cached.source,
+          watermark: cached.watermark,
+          stepSessionsJson: cached.stepSessions ? JSON.stringify(cached.stepSessions) : '',
+        });
         const record = isHostedUsageSource(fileSource)
           ? { ...cached, source: fileSource, entries: [...cached.entries] }
           : { ...cached, source: fileSource };
@@ -682,10 +700,30 @@ export async function scanLocalUsage({
   // A source is exclusively token-verified only if none of its scanned roots relied on unverified trust.
   const pureVerifiedHostedSources = [...verifiedHostedSources].filter((src) => !unverifiedHostedSources.has(src));
 
+  const prevCacheKeys = Object.keys(prevCache);
+  const nextCacheKeys = Object.keys(nextCache);
+  let cacheDirty = scannedDbs > 0 || !complete || prevCacheKeys.length !== nextCacheKeys.length;
+  if (!cacheDirty) {
+    for (const k of nextCacheKeys) {
+      const snap = prevCacheMeta.get(k);
+      const cur = nextCache[k];
+      if (
+        !snap ||
+        cur.source !== snap.source ||
+        cur.watermark !== snap.watermark ||
+        (cur.stepSessions ? JSON.stringify(cur.stepSessions) : '') !== snap.stepSessionsJson
+      ) {
+        cacheDirty = true;
+        break;
+      }
+    }
+  }
+
   return {
     supported: true,
     readFailed: !complete,
     complete: complete && readableRoots > 0 && sourceFilter === 'all',
+    cacheDirty,
     hostedDiscoverySkipped,
     skippedHostedDbs,
     skippedHostedSources: [...skippedHostedSources].sort(),

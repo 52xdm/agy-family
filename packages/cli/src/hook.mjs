@@ -40,7 +40,8 @@ import {
 import { openUrlInSystemBrowser } from './browser.mjs';
 import { readHostsRegistry, resolveHostEntry, resolveHostStateDir, savedBoardCredentials } from './host.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
-import { wakePendingSync, withClientSyncLock } from './pending-sync.mjs';
+import { clearLastSyncError, recordLastSyncError, wakePendingSync, withClientSyncLock } from './pending-sync.mjs';
+import { formatDoctorReport, resolveActiveSyncError, runFamilyDoctor } from './doctor.mjs';
 import {
   assertCurrentClient,
   cancelAllPendingSyncs,
@@ -371,6 +372,9 @@ export function parseFamilySlashCommand(rawInput) {
   }
   if ((sub === 'ls' || sub === 'list' || sub === 'info' || sub === 'groups') && rest.length === 1) {
     return { kind: 'ls' };
+  }
+  if (sub === 'doctor' && rest.length === 1) {
+    return { kind: 'doctor' };
   }
   if (sub === 'open' && rest.length <= 3) {
     const a1 = rest[1] || '';
@@ -1516,6 +1520,16 @@ export async function handlePreInvocation(
     }
   }
 
+  if (cmd.kind === 'doctor') {
+    const report = await runFamilyDoctor({
+      home,
+      fetchFn,
+      inspectIntegration: inspectAntigravityIntegration,
+      now,
+    });
+    return buildZeroTokenResponse(formatDoctorReport(report));
+  }
+
   if (cmd.kind === 'ls') {
     const reg = readHostsRegistry({ home });
     const localAcct = readLocalActiveEmailHint({ home });
@@ -1572,6 +1586,10 @@ export async function handlePreInvocation(
           `- ${prefix}${sanitizePlainInline(mEntry.boardTitle || joinedUrl, 80)}${sameNote} — ${joinedUrl}`,
         );
         lines.push(`  成员：${sanitizePlainInline(mEntry.memberName || '(已绑定)', 40)}${acctNote}`);
+        const syncErr = resolveActiveSyncError(home, resolveMembershipStateDir(home, mEntry));
+        if (syncErr) {
+          lines.push(`  ⚠ 最近后台同步失败：${sanitizePlainInline(syncErr.message, 120)}`);
+        }
       });
     }
     lines.push('');
@@ -1841,8 +1859,13 @@ export async function handlePreInvocation(
       adminKey: effectiveAdminKey,
       fetchFn,
     });
-    const lastRes = readJsonSafe(join(resolveMembershipStateDir(home, cfg), 'last-result.json'));
+    const stateDir = resolveMembershipStateDir(home, cfg);
+    const lastRes = readJsonSafe(join(stateDir, 'last-result.json'));
     let text = formatStatusText(board, { ...cfg, _lastRes: lastRes });
+    const activeErr = resolveActiveSyncError(home, stateDir);
+    if (activeErr) {
+      text += `\n⚠ 最近后台自动同步失败：${sanitizePlainInline(activeErr.message, 140)}（输入 /family sync 立即重试）`;
+    }
     if (memberships.length > 1) {
       const idx = memberships.findIndex((m) => m.id === cfg.id);
       const matchTag =
@@ -1877,6 +1900,7 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
   const cache = readJsonSafe(scanCachePath);
   const prevHashes = readJsonSafe(syncedHashesPath);
   const prevLedger = readJsonSafe(accountLedgerPath);
+  const prevResult = readJsonSafe(lastResPath);
 
   const { payload, scan, nextSyncedHashes, attributedHashes, nextAccountLedger } = await buildSyncPayload({
     deviceId,
@@ -1889,6 +1913,7 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
     accountLedger: prevLedger,
     trustHostedSources: Boolean(cfg.trustHostedSources),
     fullSync,
+    resendNativeForks: !fullSync && prevResult?.resendNativeForks === true,
     lookbackDays,
     usageSince: cfg.usageSince ?? null,
     stateDir,
@@ -1900,7 +1925,9 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
   }
   assertCurrentClient(cfg, home);
   if (scan.readFailed) throw new Error('对话数据库未完整读取，等待重试。');
-  writeJsonAtomic(scanCachePath, scan.nextCache, 0o600);
+  if (scan.cacheDirty !== false || !existsSync(scanCachePath)) {
+    writeJsonAtomic(scanCachePath, scan.nextCache, { mode: 0o600, pretty: false });
+  }
   if (nextAccountLedger) {
     writeJsonAtomic(accountLedgerPath, nextAccountLedger, 0o600);
   }
@@ -1912,9 +1939,11 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
     if (isVersionBlockedError(err)) {
       recordVersionBlockResult({ home, stateDir, err });
     }
+    recordLastSyncError({ home, stateDir, error: err?.message || String(err), code: err?.code || '' });
     throw err;
   }
   assertCurrentClient(cfg, home);
+  clearLastSyncError({ home, stateDir });
   const localSavedAt = Date.now();
   writeJsonAtomic(lastResPath, { ...res, localSavedAt }, 0o600);
   writeLockStateFromSyncResult(res, { cfg, home, now: localSavedAt });

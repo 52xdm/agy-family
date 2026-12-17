@@ -62,7 +62,15 @@ import {
 import { quotaRefreshHint, requestQuota, runQuotaAuthCommand } from '../src/quota-refresh.mjs';
 import { QUOTA_STALE_MS, QUOTA_WINDOWS } from '../../core/src/quota-windows.mjs';
 import { openUrlInSystemBrowser } from '../src/browser.mjs';
-import { drainPendingSync, wakePendingSync, withClientConfigLock, withClientSyncLock } from '../src/pending-sync.mjs';
+import {
+  clearLastSyncError,
+  drainPendingSync,
+  recordLastSyncError,
+  wakePendingSync,
+  withClientConfigLock,
+  withClientSyncLock,
+} from '../src/pending-sync.mjs';
+import { formatDoctorReport, resolveActiveSyncError, runFamilyDoctor } from '../src/doctor.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
 import {
   assertCurrentClient,
@@ -89,7 +97,6 @@ import {
   writeLockStateFromSyncResult,
 } from '../src/client-state.mjs';
 import { formatCliVersionNotice, isVersionBlockedError, recordVersionBlockResult } from '../src/version-notice.mjs';
-import { startNodeServer } from '../../server-node/src/server.mjs';
 import {
   configureMasterStopHook,
   detectHookSurface,
@@ -321,6 +328,7 @@ One CLI for both joining a Google Family Group and hosting your own family group
 
 Overview & Quick Access:
   agy-family ls [--offline] [--json]            List all hosted & joined family groups, active Google account, members & hook status
+  agy-family doctor [--offline] [--json]        Diagnose runtime, hooks, statusLine chain, SQLite conversation DBs, sync queue & board health
   agy-family login [--status]                   Optional separate Google sign-in for quota across account switches
   agy-family logout [--email <address>|--all]   Remove a saved quota sign-in without changing the IDE
   agy-family open [group] [--joined] [--link] [--readonly] [--ttl 60]
@@ -356,6 +364,8 @@ Host Your Own Board (Family Manager — supports multiple family groups):
                                                 Create a member and print their ready-to-paste one-line join command
   agy-family serve [--port 8787] [--db path] [--admin-key <key>] [--title "..."]
                                                 Start a self-hosted Node.js + SQLite board server locally or on a VPS
+  agy-family backup [--out file.sqlite] [--db path | --url <url> --admin-key <key>]
+                                                Create a consistent WAL-safe SQLite snapshot locally or from a self-hosted server
 
 Privacy guarantee:
   Only read-only numeric SQLite metadata (hour bucket, model, token counts, est. USD) is scanned.
@@ -800,7 +810,10 @@ async function uploadUsage({
     return null;
   }
 
-  writePrivateJson(scanCachePath(home, cfg), scan.nextCache);
+  const cacheFile = scanCachePath(home, cfg);
+  if (scan.cacheDirty !== false || !existsSync(cacheFile)) {
+    writeJsonAtomic(cacheFile, scan.nextCache, { mode: 0o600, pretty: false });
+  }
   if (!cfg.url || !cfg.token) {
     throw new Error('Not joined to any family group yet. Run: agy-family join <agyfam://join?...>');
   }
@@ -824,9 +837,11 @@ async function uploadUsage({
     if (isVersionBlockedError(err)) {
       recordVersionBlockResult({ home, stateDir, err });
     }
+    recordLastSyncError({ home, stateDir, error: err?.message || String(err), code: err?.code || '' });
     throw err;
   }
   checkSession();
+  clearLastSyncError({ home, stateDir });
   const localSavedAt = Date.now();
   writePrivateJson(lastResultPath(home, cfg), { ...res, localSavedAt });
   writeLockStateFromSyncResult(res, { cfg, home, now: localSavedAt });
@@ -1461,8 +1476,8 @@ async function main() {
     !(cmd === 'sync' && args.includes('--dry-run')) &&
     !args.includes('--no-probe') &&
     !(cmd === 'master' && ['unlink', 'clear', 'remove'].includes(String(args[1] || '').toLowerCase())) &&
-    !['join', 'leave', 'uninstall', 'hook', 'update', 'upgrade', 'help', '--help', '-h', '--version', '-v'].includes(cmd) &&
-    !(cmd === 'hook-run' && (args[1] === 'stop' || args[1] === 'pre-invocation'))
+    !['join', 'leave', 'uninstall', 'hook', 'update', 'upgrade', 'doctor', 'help', '--help', '-h', '--version', '-v'].includes(cmd) &&
+    cmd !== 'hook-run'
   ) {
     try {
       if (inspectAntigravityIntegration().hookEnabled) {
@@ -1494,6 +1509,28 @@ async function main() {
 
   if (cmd === '--version' || cmd === '-v') {
     console.log(CLI_VERSION);
+    return;
+  }
+
+  if (cmd === 'doctor') {
+    const parsed = validateCommandArgs(args.slice(1), {
+      boolFlags: new Set(['--json', '--offline']),
+      command: 'doctor',
+    });
+    if (parsed.positional.length > 0) {
+      throw new Error(`Unexpected positional argument for "doctor": ${parsed.positional[0]}.`);
+    }
+    const report = await runFamilyDoctor({
+      home: homedir(),
+      offline: parsed.bools.has('--offline'),
+      inspectIntegration: inspectAntigravityIntegration,
+    });
+    if (parsed.bools.has('--json')) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatDoctorReport(report));
+    }
+    if (report.status === 'error') process.exit(1);
     return;
   }
 
@@ -1981,6 +2018,7 @@ async function main() {
           usageSince: mCfgItem.usageSince ?? null,
           deviceId: mCfgItem.deviceId || '',
           fetchError: joinedFetchError,
+          lastSyncError: resolveActiveSyncError(homedir(), resolveMembershipStateDir(homedir(), mCfgItem)),
         };
       }),
     );
@@ -2117,6 +2155,7 @@ async function main() {
         }
         if (ji.deviceId) console.log(`${pad}设备ID : ${ji.deviceId}`);
         if (ji.fetchError) console.log(`${pad}状态   : 无法连接 (${ji.fetchError})`);
+        if (ji.lastSyncError?.message) console.log(`${pad}同步告警 : ⚠ 最近后台同步失败 (${ji.lastSyncError.message})`);
       }
     }
 
@@ -3894,6 +3933,7 @@ async function main() {
     const keyStr = readFlag(args, '--admin-key');
     const titleStr = readFlag(args, '--title');
     const publicUrlStr = readFlag(args, '--public-url');
+    const { startNodeServer } = await import('../../server-node/src/server.mjs');
     const inst = await startNodeServer({
       installSignalHandlers: true,
       ...(portStr ? { port: Number(portStr) } : {}),

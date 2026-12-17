@@ -24,8 +24,16 @@ export function acceptedCoverage(body, { accountStatus, count, blocked, now }) {
 export async function invalidateWeeklyBaselines(db, stmts, now) {
   const columns = await db.all('PRAGMA table_info(quota_pool_changes)');
   if (columns.some(c => c.name === 'baseline_json')) stmts.push({
-    sql: "UPDATE quota_pool_changes SET baseline_json = ? WHERE pool IN ('gemini-weekly', '3p-weekly')",
-    params: [JSON.stringify({ invalidatedAt: now })],
+    // Compare at commit time: an older admin request may finish last. Keep only the
+    // timestamp, never the rate, and ignore malformed or out-of-range date values.
+    sql: `UPDATE quota_pool_changes SET baseline_json = json_object('invalidatedAt', max(CAST(? AS INTEGER), CASE
+            WHEN NOT json_valid(baseline_json) THEN 0
+            WHEN json_type(baseline_json, '$.invalidatedAt') = 'integer'
+              AND json_extract(baseline_json, '$.invalidatedAt') BETWEEN 1 AND 8640000000000000
+            THEN json_extract(baseline_json, '$.invalidatedAt')
+            ELSE 0 END))
+          WHERE pool IN ('gemini-weekly', '3p-weekly')`,
+    params: [now],
   });
 }
 
@@ -72,20 +80,20 @@ export async function recordPoolChanges(db, before, after) {
     const tier = baseline?.planTier || before?.planTier;
     const tierChanged = tier && after.planTier && tier !== after.planTier;
     const rebound = prior && sameReset(prior.reset_at, reset) && pct > prior.remaining_pct + 0.5;
-    const invalidate = period === 'weekly' && prior && 'baseline_json' in prior && (tierChanged || rebound);
+    const invalidate = period === 'weekly' && prior && 'baseline_json' in prior &&
+      (tierChanged || rebound) && at > (baseline?.invalidatedAt || 0);
     const guard = 'baseline_json IS ? AND observed_at < ? AND coalesce(covered_at, 0) < ?';
     const guardParams = invalidate ? [prior.baseline_json, at, at] : [];
-    if (invalidate) {
-      if (at <= (baseline?.invalidatedAt || 0)) continue;
-      // A plan-only change must not move the last-drop clock that devices are catching up to.
-      if (prior.remaining_pct === pct && sameReset(prior.reset_at, reset)) {
-        updates.push({
-          sql: `UPDATE quota_pool_changes SET baseline_json = ? WHERE pool = ? AND ${guard}`,
-          params: [JSON.stringify({ invalidatedAt: at }), pool, ...guardParams],
-        });
-        continue;
-      }
+    // A plan-only change must not move the last-drop clock that devices are catching up to.
+    if (invalidate && prior.remaining_pct === pct && sameReset(prior.reset_at, reset)) {
+      updates.push({
+        sql: `UPDATE quota_pool_changes SET baseline_json = ? WHERE pool = ? AND ${guard}`,
+        params: [JSON.stringify({ invalidatedAt: at }), pool, ...guardParams],
+      });
+      continue;
     }
+    // A rejected invalidation must not block a valid balance change or weekly reset.
+    const rateUpdate = invalidate ? `, baseline_json = CASE WHEN ${guard} THEN ? ELSE baseline_json END` : '';
     const measuredBefore = !prior || (prior.remaining_pct === prevPct && sameReset(prior.reset_at, prevReset));
     const comparable = measuredBefore && prevPct != null && prevPct > pct && prevAt < at &&
       (after.windowSource?.[pool] || after.source) !== 'manual' &&
@@ -110,18 +118,16 @@ export async function recordPoolChanges(db, before, after) {
               previous_at=excluded.previous_at,
               covered_pct=CASE WHEN ${sameCycleExpr} THEN quota_pool_changes.covered_pct ELSE NULL END,
               covered_at=CASE WHEN ${sameCycleExpr} THEN quota_pool_changes.covered_at ELSE NULL END,
-              covered_usd=CASE WHEN ${sameCycleExpr} THEN quota_pool_changes.covered_usd ELSE NULL END
-              ${invalidate ? ', baseline_json = ?' : ''}
+              covered_usd=CASE WHEN ${sameCycleExpr} THEN quota_pool_changes.covered_usd ELSE NULL END${rateUpdate}
             WHERE excluded.observed_at >= quota_pool_changes.observed_at AND (excluded.remaining_pct != quota_pool_changes.remaining_pct
-              OR abs(coalesce(excluded.reset_at, 0) - coalesce(quota_pool_changes.reset_at, 0)) > ?)
-              ${invalidate ? 'AND ' + guard : ''}`,
+              OR abs(coalesce(excluded.reset_at, 0) - coalesce(quota_pool_changes.reset_at, 0)) > ?)`,
       params: [
         pool, pct, reset, at, comparable ? prevPct : null, comparable ? prevAt : null,
         maxNoResetSpanMs, RESET_TOLERANCE,
         maxNoResetSpanMs, RESET_TOLERANCE,
         maxNoResetSpanMs, RESET_TOLERANCE,
-        ...(invalidate ? [JSON.stringify({ invalidatedAt: at })] : []),
-        RESET_TOLERANCE, ...guardParams,
+        ...(invalidate ? [...guardParams, JSON.stringify({ invalidatedAt: at })] : []),
+        RESET_TOLERANCE,
       ],
     });
     legacyUpdates.push({

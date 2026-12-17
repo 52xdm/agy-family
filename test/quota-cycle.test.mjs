@@ -102,6 +102,9 @@ test('#35: old schemas still advance and clear watermarks without backfilling a 
     const apply = file => db.raw.exec(readFileSync(new URL('../packages/worker/migrations/' + file, import.meta.url), 'utf8'));
     apply('0011_usage_coverage.sql');
     if (version === 18) apply('0018_pool_covered_watermark.sql');
+    const statements = [];
+    await invalidateWeeklyBaselines(db, statements, reset);
+    assert.deepEqual(statements, []);
     await recordPoolChanges(db, null, previous);
     await save(db, previous, await rows(db), [320, 320, 320]);
     if (version === 18) assert.equal((await rows(db))[0].covered_usd, 960);
@@ -113,12 +116,11 @@ test('#35: old schemas still advance and clear watermarks without backfilling a 
   }
 });
 
-test('#35: version rejection leaves the estimate provisional until a successful backfill', async t => {
+async function weeklyFamily(t, nowFn) {
   const db = createSqliteAdapter();
   t.after(() => db.close());
-  let now = previous.observedAt;
   const base = 'https://weekly.example.test';
-  const app = createApp({ db, adminKey: 'fixture', publicBaseUrl: base, nowFn: () => now,
+  const app = createApp({ db, adminKey: 'fixture', publicBaseUrl: base, nowFn,
     fetchFn: async () => { throw new Error('Unexpected network request'); } });
   async function request(path, method = 'GET', body, token, status = 200) {
     const res = await app(new Request(base + '/api/' + path, {
@@ -137,12 +139,18 @@ test('#35: version rejection leaves the estimate provisional until a successful 
   const [a, b, c] = people;
   const sync = (person, usd, q, blocked = false) => request('sync', 'POST', {
     deviceId: 'fixture-device', client: { version: blocked ? '0.7.10' : '0.7.16' },
-    syncedAt: now, usageThroughAt: now, lookbackDays: 14,
+    syncedAt: nowFn(), usageThroughAt: nowFn(), lookbackDays: 14,
     odometer: { dbFiles: 1, allTimeSteps: 100, allTimeTokens: 200_000_000 },
-    buckets: [{ source: 'cli', hourMs: Math.floor(now / hour) * hour, model: 'Gemini 4 Carbon', inputTokens: usd * 250_000, steps: 10 }],
-    subscriptionQuota: q && { planTier: q.planTier, observedAt: now, geminiWeeklyPct: q.gemini.weeklyPct, geminiWeeklyResetAt: q.gemini.weeklyResetAt },
+    buckets: [{ source: 'cli', hourMs: Math.floor(nowFn() / hour) * hour, model: 'Gemini 4 Carbon', inputTokens: usd * 250_000, steps: 10 }],
+    subscriptionQuota: q && { planTier: q.planTier, observedAt: nowFn(), geminiWeeklyPct: q.gemini.weeklyPct, geminiWeeklyResetAt: q.gemini.weeklyResetAt },
   }, person.token, blocked ? 426 : 200);
 
+  return { db, request, sync, a, b, c };
+}
+
+test('#35: version rejection leaves the estimate provisional until a successful backfill', async t => {
+  let now = previous.observedAt;
+  const { db, request, sync, a, b, c } = await weeklyFamily(t, () => now);
   await sync(a, 320);
   await sync(c, 320);
   await sync(b, 320, previous);
@@ -235,6 +243,7 @@ test('#35: a delayed tier change cannot erase newer samples or invalidate a diff
   await recordPoolChanges(db, previous, partial);
   const [gemini, thirdParty] = await rows(db);
   assert.equal(JSON.parse(gemini.baseline_json).invalidatedAt, at + 10);
+  assert.equal(gemini.observed_at, at);
   assert.deepEqual(thirdParty, trusted[1]);
   await recordPoolChanges(db, previous, { ...partial, observedAt: at + 5 });
   assert.deepEqual(await rows(db), [gemini, thirdParty]);
@@ -257,10 +266,15 @@ test('#35: a queued rebound loses to newer coverage, while a fresh rebound inval
   assert.deepEqual(await rows(db), trusted);
   const rebound = { ...previous, gemini: rise.gemini };
   await recordPoolChanges(db, previous, rebound);
-  assert.deepEqual(await rows(db), trusted);
-  await recordPoolChanges(db, previous, { ...rebound, observedAt: previous.observedAt + 1 });
+  const [replayed] = await rows(db);
+  assert.equal(replayed.remaining_pct, 40);
+  assert.deepEqual([replayed.observed_at, replayed.reset_at], [previous.observedAt, reset]);
+  assert.deepEqual([replayed.covered_pct, replayed.covered_at, replayed.covered_usd], [null, null, null]);
+  assert.equal(replayed.baseline_json, trusted[0].baseline_json);
+  await recordPoolChanges(db, rebound, { ...rebound, observedAt: previous.observedAt + 1,
+    gemini: { ...rebound.gemini, weeklyPct: 50 } });
   const [gemini, thirdParty] = await rows(db);
-  assert.equal(gemini.remaining_pct, 40);
+  assert.equal(gemini.remaining_pct, 50);
   assert.equal(JSON.parse(gemini.baseline_json).invalidatedAt, previous.observedAt + 1);
   assert.deepEqual(thirdParty, trusted[1]);
   await recordPoolChanges(db, rebound, current);
@@ -320,5 +334,118 @@ for (const event of ['later drop', 'admin invalidation']) {
     } else {
       assert.deepEqual(JSON.parse(row.baseline_json), { invalidatedAt: t2.observedAt });
     }
+  });
+}
+
+for (const delayed of [false, true]) {
+  test(`#35: admin price writes in ${delayed ? 'reverse' : 'request'} order reject an in-flight old rate`, async t => {
+    const start = previous.observedAt;
+    let now = start;
+    const { db, request, sync, a, b, c } = await weeklyFamily(t, () => now);
+    const price = input => request('admin/settings', 'PATCH', { customPricing: { 'gemini-4-carbon': { input, output: 20 } } });
+    await sync(a, 319);
+    await sync(c, 319);
+    await sync(b, 319, quota(start, reset, 21));
+
+    // Pause one matching batch after the route has captured its clock and settings.
+    function holdBatch(fragment) {
+      const batch = db.batch;
+      const entered = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      db.batch = async statements => {
+        if (statements.some(s => s.sql.includes(fragment))) {
+          db.batch = batch;
+          entered.resolve();
+          await release.promise;
+        }
+        return batch(statements);
+      };
+      return { entered: entered.promise, resume: release.resolve };
+    }
+
+    now = start + 2000;
+    const adminGate = delayed && holdBatch('SET baseline_json');
+    const firstEdit = delayed && price(2);
+    if (delayed) await adminGate.entered;
+    now = start + 3000;
+    await sync(a, 320);
+    await sync(c, 320);
+    const syncGate = holdBatch('subscription_quotas');
+    const inFlight = sync(b, 320, previous);
+    await syncGate.entered;
+    now = start + 5000;
+    await price(8);
+    if (delayed) {
+      adminGate.resume();
+      await firstEdit;
+    } else {
+      now = start + 6000;
+      await price(2);
+    }
+    syncGate.resume();
+    await inFlight;
+    const [row] = await rows(db);
+    assert.deepEqual([row.covered_pct, row.covered_at, row.covered_usd], [20, start + 3000, 960]);
+
+    // Both schedules end at the same price. Neither may use the obsolete $12 rate.
+    const lastEdit = now;
+    const pricing = await db.get("SELECT value FROM settings WHERE key = 'customPricing'");
+    assert.equal(JSON.parse(pricing.value)['gemini-4-carbon'].input, 2);
+    now = current.observedAt;
+    await sync(a, 36);
+    await sync(b, 18, current);
+    const alice = (await request('board')).members.find(m => m.id === a.member.id);
+    assert.deepEqual([alice.subscriptionUsage.gemini.memberPoolPct, alice.lock.locked], [10.7, true]);
+    assert.deepEqual(JSON.parse(row.baseline_json), { invalidatedAt: lastEdit });
+    await sync(c, 138);
+    assert.equal(JSON.parse((await rows(db))[0].baseline_json).usdPerPct, 6);
+  });
+}
+
+test('#35: admin invalidation discards samples and ignores malformed or non-time markers', async t => {
+  const db = createSqliteAdapter();
+  t.after(() => db.close());
+  await ensureSchema(db);
+  await recordPoolChanges(db, null, previous);
+  const stmts = [];
+  await invalidateWeeklyBaselines(db, stmts, reset);
+  for (const value of [null, '{', '{}', 'null', ...[null, false, String(reset + 1), reset + 0.5, [], {}, 9e15].map(invalidatedAt =>
+    JSON.stringify({ invalidatedAt, usdPerPct: 12 }))]) {
+    await db.run('UPDATE quota_pool_changes SET baseline_json = ?', [value]);
+    await db.batch(stmts);
+    for (const row of await rows(db)) assert.deepEqual(JSON.parse(row.baseline_json), { invalidatedAt: reset });
+  }
+  await db.run('UPDATE quota_pool_changes SET baseline_json = ?', [JSON.stringify({ invalidatedAt: reset + 1, usdPerPct: 12 })]);
+  await db.batch(stmts);
+  for (const row of await rows(db)) assert.deepEqual(JSON.parse(row.baseline_json), { invalidatedAt: reset + 1 });
+});
+
+for (const [scenario, pct, concurrent] of [
+  ['delayed rebound', 50, false], ['weekly reset', 100, false],
+  ['concurrent rebound', 50, true], ['concurrent tier change and drop', 20, true],
+]) {
+  test(`#35: admin invalidation does not block #30 pool changes during ${scenario}`, async t => {
+    const db = createSqliteAdapter();
+    t.after(() => db.close());
+    await ensureSchema(db);
+    const t0 = reset - (pct === 100 ? 3 * 60_000 : hour);
+    const initial = quota(t0, reset, 30);
+    await recordPoolChanges(db, null, initial);
+    await save(db, initial, await rows(db), [280, 280, 280]);
+    const before = await rows(db);
+    const at = t0 + (concurrent ? 6 : 3) * 60_000;
+    const end = pct === 100 ? reset + week : reset;
+    const next = quota(at, end, pct);
+    if (pct !== 50) next.planTier = 'Google AI Pro';
+    const stmts = [];
+    await invalidateWeeklyBaselines(db, stmts, t0 + 5 * 60_000);
+    await db.batch(stmts);
+    // Simulate an admin write committed after the observation read but before its batch.
+    await recordPoolChanges(concurrent ? { all: async () => before, batch: db.batch } : db, initial, next);
+    const [row] = await rows(db);
+    assert.deepEqual([row.remaining_pct, row.observed_at, row.reset_at], [pct, at, end]);
+    assert.deepEqual([row.covered_pct, row.covered_at, row.covered_usd],
+      pct === 20 ? [30, t0, 840] : [null, null, null]);
+    assert.deepEqual(JSON.parse(row.baseline_json), { invalidatedAt: t0 + 5 * 60_000 });
   });
 }

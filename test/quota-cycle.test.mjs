@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { createSqliteAdapter } from '../packages/server-node/src/db-sqlite.mjs';
 import { createApp } from '../packages/server-core/src/index.mjs';
 import { ensureSchema } from '../packages/server-core/src/schema.mjs';
-import { recordCoveredWatermarks, recordPoolChanges } from '../packages/server-core/src/usage-coverage.mjs';
+import { invalidateWeeklyBaselines, recordCoveredWatermarks, recordPoolChanges } from '../packages/server-core/src/usage-coverage.mjs';
 import { computeSubscriptionQuotaAllocation } from '../packages/server-core/src/stats/quota-reconcile.mjs';
 
 const hour = 3_600_000;
@@ -184,7 +184,11 @@ test('#35: version rejection leaves the estimate provisional until a successful 
     const invalidated = await rows(db);
     assert.equal(JSON.parse(invalidated[0].baseline_json).invalidatedAt, now);
     await save(db, newer, saved, [36, 18, 138]);
-    assert.deepEqual(await rows(db), invalidated);
+    const [covered] = await rows(db);
+    assert.equal(covered.baseline_json, invalidated[0].baseline_json);
+    assert.equal(covered.covered_at, now);
+    assert.equal(covered.covered_pct, newer.gemini.weeklyPct);
+    assert.equal(covered.covered_usd, 192);
     await save(db, newer, invalidated, [36, 18, 138]);
     assert.equal((await rows(db))[0].baseline_json, invalidated[0].baseline_json);
   }
@@ -282,3 +286,39 @@ test('#35: invalidation rechecks the covered time and the original sample at wri
   await delayed();
   assert.deepEqual(await rows(db), newer);
 });
+
+for (const event of ['later drop', 'admin invalidation']) {
+  test(`#35: ${event} blocks stale rate learning but preserves the #30 coverage checkpoint`, async t => {
+    const db = createSqliteAdapter();
+    t.after(() => db.close());
+    await ensureSchema(db);
+    const t1 = quota(reset - 2 * hour, reset, 80);
+    const t2 = quota(reset - hour, reset, 70);
+    await recordPoolChanges(db, null, t1);
+    const snapshot = await rows(db);
+    if (event === 'later drop') {
+      await recordPoolChanges(db, t1, t2);
+    } else {
+      const statements = [];
+      await invalidateWeeklyBaselines(db, statements, t2.observedAt);
+      await db.batch(statements);
+      // An older observation must not roll back the admin's invalidation time.
+      await recordPoolChanges(db, t1, { ...t1, observedAt: t1.observedAt + 1000, planTier: 'Google AI Pro' });
+    }
+    await save(db, t1, snapshot, [80, 80, 80]);
+    const [row] = await rows(db);
+    assert.deepEqual([row.covered_pct, row.covered_at, row.covered_usd], [80, t1.observedAt, 240]);
+    if (event === 'later drop') {
+      assert.equal(row.baseline_json, null);
+      assert.equal(allocate(t2, await rows(db), [120, 120]).pools.gemini.pendingCoveragePct, 10);
+      await save(db, t2, await rows(db), [120, 120, 120]);
+      const newer = await rows(db);
+      assert.equal(newer[0].covered_pct, 70);
+      assert.equal(JSON.parse(newer[0].baseline_json).usdPerPct, 12);
+      await save(db, t1, snapshot, [80, 80, 80]);
+      assert.deepEqual(await rows(db), newer);
+    } else {
+      assert.deepEqual(JSON.parse(row.baseline_json), { invalidatedAt: t2.observedAt });
+    }
+  });
+}

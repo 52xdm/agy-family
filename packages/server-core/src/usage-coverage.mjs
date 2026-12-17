@@ -187,14 +187,18 @@ export async function recordCoveredWatermarks(db, board, { skipPools = null, cha
     const sample = learn ? JSON.stringify({
       resetAt, planTier: quota.planTier, memberIds: board.members.map(m => m.id).sort(), usdPerPct: usd / consumed,
     }) : null;
-    // Compare with the exact board snapshot so a concurrent reset or invalidation wins.
+    // A later drop or invalidation blocks rate learning, but the earlier ready checkpoint
+    // can still explain the covered portion of this cycle (#30).
+    const rateUpdate = learn ? `, baseline_json = CASE
+              WHEN quota_pool_changes.baseline_json IS ? AND quota_pool_changes.observed_at <= excluded.observed_at
+              THEN ? ELSE quota_pool_changes.baseline_json END` : '';
     updates.push({
       sql: `INSERT INTO quota_pool_changes (pool, remaining_pct, reset_at, observed_at, covered_pct, covered_at, covered_usd)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(pool) DO UPDATE SET
               covered_pct = excluded.covered_pct,
               covered_at = excluded.covered_at,
-              covered_usd = excluded.covered_usd${learn ? ', baseline_json = ?' : ''}
+              covered_usd = excluded.covered_usd${rateUpdate}
             WHERE ((quota_pool_changes.reset_at IS NULL AND excluded.reset_at IS NULL)
               OR (quota_pool_changes.reset_at IS NOT NULL AND excluded.reset_at IS NOT NULL
                 AND abs(quota_pool_changes.reset_at - excluded.reset_at) <= ?))
@@ -202,10 +206,8 @@ export async function recordCoveredWatermarks(db, board, { skipPools = null, cha
               AND (quota_pool_changes.covered_at IS NULL
                 OR excluded.covered_at > quota_pool_changes.covered_at
                 OR (excluded.covered_at = quota_pool_changes.covered_at
-                  AND excluded.covered_pct < quota_pool_changes.covered_pct - 0.5))
-              ${learn ? 'AND quota_pool_changes.baseline_json IS ? AND quota_pool_changes.observed_at <= excluded.observed_at' : ''}`,
-      params: [w.pool, pct, resetAt, obsAt, pct, obsAt, usd, ...(learn ? [sample] : []), RESET_TOLERANCE,
-        ...(learn ? [row.baseline_json] : [])],
+                  AND excluded.covered_pct < quota_pool_changes.covered_pct - 0.5))`,
+      params: [w.pool, pct, resetAt, obsAt, pct, obsAt, usd, ...(learn ? [row.baseline_json, sample] : []), RESET_TOLERANCE],
     });
   }
   if (!updates.length) return;

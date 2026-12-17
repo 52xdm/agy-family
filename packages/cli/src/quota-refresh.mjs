@@ -6,8 +6,9 @@ import {
 } from '../../core/src/official-quota.mjs';
 import { hashEmailSha256, maskEmailHint, normalizeSha256Hex } from '../../core/src/account.mjs';
 import { listQuotaProfiles, removeAllQuotaProfiles, removeQuotaProfile } from '../../core/src/quota-profiles.mjs';
-import { readMasterConfig } from '../../core/src/quota.mjs';
+import { isMasterBindingAmbiguous, listMasterConfigs } from '../../core/src/quota.mjs';
 import { readClientMemberships } from './client-state.mjs';
+import { readHostsRegistry } from './host.mjs';
 
 export function quotaRefreshHint(reason) {
   switch (reason) {
@@ -87,11 +88,24 @@ export async function runQuotaAuthCommand(action, options, home = homedir()) {
     return;
   }
   if (options.length) throw new Error(usage);
-  const master = readMasterConfig({ home });
+  const hostCount = readHostsRegistry({ home }).hosts.length;
+  const allMasters = listMasterConfigs({ home });
+  const hasAmbiguousMaster = allMasters.some((m) => isMasterBindingAmbiguous(m, hostCount));
   const allowedEmailHashes = [
-    master?.emailHash,
-    ...readClientMemberships(home).memberships.map((m) => m.expectedEmailHash),
+    ...new Set(
+      [
+        ...allMasters.filter((m) => !isMasterBindingAmbiguous(m, hostCount)).map((m) => m.emailHash),
+        ...readClientMemberships(home).memberships.map((m) => m.expectedEmailHash),
+      ]
+        .map((h) => normalizeSha256Hex(h || ''))
+        .filter(Boolean),
+    ),
   ];
+  if (allowedEmailHashes.length === 0 && hasAmbiguousMaster) {
+    throw new Error(
+      'Legacy master binding is ambiguous across multiple hosted boards. Run "agy-family master bind --group <group>" or "agy-family master unlink --legacy" before signing in.',
+    );
+  }
   console.log('The official agy will save a separate Google sign-in in a private local folder for quota checks.');
   console.log('Choose the bound family account. To remove the local sign-in, run "agy-family logout".');
   const result = await authorizeQuotaProfile({ home, allowedEmailHashes });

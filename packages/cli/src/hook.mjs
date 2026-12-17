@@ -20,20 +20,24 @@ import {
   extractEmailFromHookPayload,
   fetchBoardSummary,
   fetchMemberLockStatus,
+  formatMasterBindingLabel,
   getOrCreateSharedDeviceId,
   hashEmailSha256,
   inspectStatusLineTap,
+  isMasterBindingAmbiguous,
+  listMasterConfigs,
+  normalizeBaseUrl,
   normalizeSha256Hex,
   noteAutoSyncCompleted,
   readLocalActiveEmailHint,
-  readMasterConfig,
   rememberServerSyncInterval,
   requestWebLoginTicket,
+  resolveMasterConfigForBoard,
   sameBoardUrl,
   writeActiveAccountCache,
 } from '../../core/src/index.mjs';
 import { openUrlInSystemBrowser } from './browser.mjs';
-import { readHostConfig, readHostsRegistry, resolveHostEntry, savedBoardCredentials } from './host.mjs';
+import { readHostsRegistry, resolveHostEntry, resolveHostStateDir, savedBoardCredentials } from './host.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
 import { wakePendingSync, withClientSyncLock } from './pending-sync.mjs';
 import {
@@ -1515,7 +1519,7 @@ export async function handlePreInvocation(
     const reg = readHostsRegistry({ home });
     const localAcct = readLocalActiveEmailHint({ home });
     const activeHash = hookEmailHash || localAcct?.emailHash || '';
-    const mCfg = readMasterConfig({ home });
+    const allMasters = listMasterConfigs({ home });
     const tapSt = inspectStatusLineTap({ home });
 
     const lines = ['agy-family 家庭组与账号总览', ''];
@@ -1530,8 +1534,14 @@ export async function handlePreInvocation(
     } else {
       reg.hosts.forEach((h, idx) => {
         const activeBadge = h.id === reg.active ? ' [当前默认]' : '';
+        const resolved = resolveMasterConfigForBoard({ home, url: h.url, hosts: reg.hosts });
+        const masterNote = resolved.binding
+          ? ` · 主号 ${formatMasterBindingLabel(resolved.binding, allMasters)}`
+          : resolved.status === 'ambiguous-legacy'
+            ? ' · 主号待确认（旧版）'
+            : '';
         lines.push(
-          `- [${idx + 1}] ${sanitizePlainInline(h.id, 40)}（${sanitizePlainInline(h.boardTitle || 'Antigravity 家庭组', 60)}）${activeBadge} — ${h.url || '(未知)'}`,
+          `- [${idx + 1}] ${sanitizePlainInline(h.id, 40)}（${sanitizePlainInline(h.boardTitle || 'Antigravity 家庭组', 60)}）${activeBadge}${masterNote} — ${h.url || '(未知)'}`,
         );
       });
     }
@@ -1565,9 +1575,13 @@ export async function handlePreInvocation(
     }
     lines.push('');
 
-    lines.push(
-      `主号余量采集：${mCfg ? `${mCfg.maskedEmail || '已绑定'}（${tapSt.installed ? (tapSt.chained ? '已激活 · 链式共存' : '已激活 · 独立') : '未安装 statusLine'}）` : '未绑定'}`,
-    );
+    const ambMasterCount = allMasters.filter((m) => isMasterBindingAmbiguous(m, reg.hosts.length)).length;
+    const activeMasterCount = allMasters.length - ambMasterCount;
+    const masterSummary =
+      activeMasterCount > 0 || ambMasterCount > 0
+        ? `${allMasters.length} 组绑定${ambMasterCount > 0 ? `（含 ${ambMasterCount} 条旧版待确认）` : ''}（${tapSt.installed ? (tapSt.chained ? '已激活 · 链式共存' : '已激活 · 独立') : '未安装 statusLine'}）`
+        : '未绑定';
+    lines.push(`主号余量采集：${masterSummary}`);
     lines.push('', '终端完整实时详情：agy-family ls · 切换默认家庭组：agy-family host use <组名或序号>');
     return buildZeroTokenResponse(lines.join('\n'));
   }
@@ -1949,30 +1963,54 @@ export function handleStop({ home = homedir(), executable = process.execPath, cl
     const { memberships } = readClientMemberships(home);
     if (!cliPath || !inspectAntigravityIntegration({ home }).hookEnabled) return {};
 
-    if (!memberships.some(m => m?.url && m?.token)) {
-      const host = readHostConfig({ home });
-      if (host?.url && host.adminKey && normalizeSha256Hex(readMasterConfig({ home })?.emailHash) &&
-          claimAutoSyncSlot({ home }).claimed) {
-        const child = spawnFn(executable, [cliPath, 'master', 'sync', '--quiet', '--after-turn'], {
-          detached: true, stdio: 'ignore', windowsHide: true,
-        });
-        child.on?.('error', () => {});
-        child.unref();
+    const joined = memberships.filter((m) => m?.url && m?.token);
+    for (const m of joined) {
+      wakePendingSync({
+        home,
+        cfg: m,
+        stateDir: resolveMembershipStateDir(home, m),
+        membershipId: m.id,
+        cliPath,
+        executable,
+        spawnFn,
+        enqueue: true,
+      });
+    }
+
+    // Wake each explicitly bound hosted board not already covered by a joined membership
+    // (drain-pending syncs the matching hosted board's master quota in one shared request pass).
+    const reg = readHostsRegistry({ home });
+    const hasJoined = joined.length > 0;
+    const dueUrls = [];
+    for (const host of reg.hosts) {
+      if (!host?.url || !host.adminKey) continue;
+      if (joined.some((m) => sameBoardUrl(m.url, host.url))) continue;
+      const resolved = resolveMasterConfigForBoard({ home, url: host.url, hosts: reg.hosts });
+      if (!resolved.binding || !normalizeSha256Hex(resolved.binding.emailHash)) continue;
+      const slotDir = reg.hosts.length === 1 && !hasJoined ? '' : resolveHostStateDir(home, host);
+      if (!claimAutoSyncSlot({ home, stateDir: slotDir }).claimed) continue;
+      let pinnedUrl = host.url;
+      try {
+        pinnedUrl = normalizeBaseUrl(host.url);
+      } catch {
+        continue;
       }
-    } else {
-      for (const m of memberships) {
-        if (!m?.url || !m?.token) continue;
-        wakePendingSync({
-          home,
-          cfg: m,
-          stateDir: resolveMembershipStateDir(home, m),
-          membershipId: m.id,
-          cliPath,
-          executable,
-          spawnFn,
-          enqueue: true,
-        });
-      }
+      if (!dueUrls.some((u) => sameBoardUrl(u, pinnedUrl))) dueUrls.push(pinnedUrl);
+    }
+    if (dueUrls.length > 0) {
+      // Batch all due master-only boards into one sequential detached process to avoid
+      // spawning concurrent probes/ConPTY instances and duplicating startup pending recovery.
+      const child = spawnFn(
+        executable,
+        [cliPath, 'master', 'sync', ...dueUrls.flatMap((u) => ['--url', u]), '--quiet', '--after-turn'],
+        {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+        },
+      );
+      child.on?.('error', () => {});
+      child.unref();
     }
   } catch {
     // Always fail open so Stop hooks never disrupt the user's conversation.

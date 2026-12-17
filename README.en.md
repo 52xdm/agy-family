@@ -139,7 +139,7 @@ Join with an invite bound to your family email. Managers can bind during deploym
 | --- | --- |
 | IDE only | Use the IDE normally. At the end of a turn the client syncs usage and, when needed, reads the official [statusLine](https://antigravity.google/docs/cli/statusline/) without sending a model prompt. |
 | You switch accounts or `agy` is signed out | Optionally run `agy-family login` once and select the bound family account in the official [Google sign-in flow](https://antigravity.google/docs/install/?tab=cli). Members and managers can both use it. |
-| Check balances now | Run `agy-family sync --refresh-quota` or `agy-family master sync` for the manager alone. Use `agy` 1.5.28+ so the client can verify the signed-in account before and after [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/). |
+| Check balances now | Run `agy-family sync --refresh-quota` (all joined groups and bound masters) or `agy-family master sync` (defaults to the active explicitly bound board; pass `--group <name>` or `--all` for others). Use `agy` 1.5.28+ so the client can verify the signed-in account before and after [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/). |
 | Missing quota | Run `agy-family master status` for sign-in status, timestamps, sources and the last refresh result. For a mismatch or `#3501`, check the account and plan in the official app. |
 
 **Keep checking the manager quota after switching accounts** by running `agy-family login` once with the manager account on the bound device. Refreshes prefer the saved sign-in matching the bound email. The IDE and regular CLI can keep using a personal account. Personal usage remains excluded under the usual attribution rules. Sign in separately for this feature even if you signed in through your IDE, `agy` or an earlier preview. Existing credentials are never copied into the new profile.
@@ -207,12 +207,16 @@ Then simply ask your AI to deploy `agy-family` or invite a new member.
 agy-family deploy --self --member "Owner" --email "master@gmail.com" # Non-interactive deploy
 agy-family ls                           # List all hosted & joined family groups
 agy-family host show [--reveal-key]     # Show active hosted group info
-agy-family host use <group-name|index>  # Switch active hosted group
+agy-family host use <group-name|index>  # Switch active hosted group (keeps per-board master bindings intact)
 agy-family open <group-name|index>      # Passwordless browser login
 agy-family open --link                  # Print 5-minute single-use mobile link
-agy-family master bind                  # Re-pick master quota account
+agy-family master bind [--group <name>] # Bind master quota account per hosted board (--force to move across boards)
+agy-family master sync [--group <name>|--all] # Sync master quota (defaults to active explicitly bound board)
+agy-family master unlink [--group <name>|--legacy|--all] # Remove one board's master binding (keeps shared quota auth)
 agy-family update --server              # Upgrade both local CLI & cloud board
 ```
+
+> **Multiple masters & independent boards**: A single admin can manage separate family boards on one machine. `master.json` stores bindings per normalized board URL without merging data across families, and its top-level compatibility mirror always tracks the active hosted board only (omitted when the active board is unbound). Legacy single-board v1 bindings upgrade automatically (matching only the sole host's URL, and removable via `master unlink --group`); unconfirmed v2 `no-host` entries require explicit confirmation once a host is linked and will not auto-send, and if multiple hosted boards exist, an unscoped legacy binding is frozen as ambiguous and will never auto-retarget even after unlinking down to one board (run `agy-family master bind --group <name>` or `agy-family master unlink --legacy`). When multiple hosts exist, `master unlink` without a selector refuses if multiple bindings exist or if the sole binding belongs to a non-active board; passing conflicting `--group`/`--host` and `--url` is rejected before any side effect. Replacing a board's master (including a single-host implicit v1 binding) or moving across boards with `--force` captures host and binding snapshots before requesting `overview` and re-checks them after probing (before upload) and before commit; it requires target acceptance evidence (a confirmed matching board manager from `overview`, or a successful quota upload); when `overview` confirms a matching manager, replacement succeeds even without local quota, while if neither a matching manager confirmation nor a verified quota upload is available—or on explicit account mismatch or HTTP 409—existing bindings, local authorizations, and `pending` refresh state remain unchanged (an HTTP request already emitted on the wire cannot be recalled). `host unlink` (supports `--group`) removes only that board's master binding and throttle directory while preserving `quota-profiles/` still referenced elsewhere; successfully replacing an existing master binding also prunes displaced unreferenced authorizations and cache slots.
 
 </details>
 

@@ -7,6 +7,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { loadSqliteSync } from '../../core/src/quiet-sqlite-warning.mjs';
+import { withSqliteFileLock } from '../../core/src/quota.mjs';
 import { claimAutoSyncSlot, resolveSyncIntervalSeconds } from '../../core/src/sync-interval.mjs';
 
 const resolveStateDir = (home, stateDir = '') => stateDir || join(home, '.config', 'agy-family');
@@ -154,60 +155,8 @@ export async function withClientSyncLock(home, run, { stateDir = '' } = {}) {
   } finally { db.close(); }
 }
 
-const activeConfigLocks = new Set();
-
-// Cross-process mutex serializing read-modify-write mutations on ~/.config/agy-family/client.json
+// Cross-process mutex serializing read-modify-write mutations on ~/.config/agy-family/
 // so parallel multi-group workers and foreground join/leave never clobber each other.
 export function withClientConfigLock(home = homedir(), run) {
-  const dir = join(home, '.config', 'agy-family');
-  if (activeConfigLocks.has(dir)) return run();
-  let db = null;
-  try {
-    const { DatabaseSync } = loadSqliteSync();
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const lockPath = join(dir, 'client-config.lock.db');
-    db = new DatabaseSync(lockPath);
-    try {
-      chmodSync(lockPath, 0o600);
-    } catch {
-      // Ignore chmod failures on non-POSIX systems.
-    }
-    db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE;');
-  } catch {
-    if (db) {
-      try { db.close(); } catch {}
-      db = null;
-    }
-    return run();
-  }
-  activeConfigLocks.add(dir);
-  const release = (commit) => {
-    activeConfigLocks.delete(dir);
-    try {
-      db.exec(commit ? 'COMMIT' : 'ROLLBACK');
-    } catch {
-      try { db.exec('ROLLBACK'); } catch {}
-    }
-    try { db.close(); } catch {}
-  };
-  try {
-    const result = run();
-    if (result && typeof result.then === 'function') {
-      return result.then(
-        (val) => {
-          release(true);
-          return val;
-        },
-        (err) => {
-          release(false);
-          throw err;
-        },
-      );
-    }
-    release(true);
-    return result;
-  } catch (err) {
-    release(false);
-    throw err;
-  }
+  return withSqliteFileLock(join(home, '.config', 'agy-family', 'client-config.lock.db'), run);
 }

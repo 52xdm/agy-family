@@ -15,28 +15,36 @@ import {
   extractLocalSubscriptionQuota,
   fetchBoardSummary,
   formatCompactStatusLineOutput,
+  formatMasterBindingLabel,
   formatResetCountdown,
+  freezeLegacyMasterIfAmbiguous,
   getOrCreateSharedDeviceId,
   hashEmailSha256,
   ingestActiveStatusLine,
   inspectStatusLineTap,
   installStatusLineTap,
   isManagedStatusLineCommand,
+  isMasterBindingAmbiguous,
+  listMasterConfigs,
   listQuotaProfiles,
   maskEmailHint,
   masterConfigPath,
+  normalizeBaseUrl,
   normalizePlanTier,
   normalizeSha256Hex,
   noteAutoSyncCompleted,
+  pruneQuotaCacheAccounts,
   pushMasterQuotaToServer,
   readLocalActiveEmailHint,
   readOfficialAgyLogin,
   readQuotaProfileLogin,
   readRecentCliSession,
   rememberServerSyncInterval,
+  resolveEffectiveMasterBindings,
+  resolveMasterConfigForBoard,
   resolveSyncIntervalSeconds,
   readLocalPricingSources,
-  readMasterConfig,
+  readMasterRegistry,
   removeAllQuotaProfiles,
   removeQuotaProfile,
   removeMasterConfig,
@@ -45,8 +53,10 @@ import {
   statusLineChainPath,
   syncLocalPricingCache,
   uninstallStatusLineTap,
+  upsertMasterConfig,
+  withQuotaCacheLock,
+  withQuotaProfileLock,
   writeActiveAccountCache,
-  writeMasterConfig,
 } from '../../core/src/index.mjs';
 import { quotaRefreshHint, requestQuota, runQuotaAuthCommand } from '../src/quota-refresh.mjs';
 import { QUOTA_STALE_MS, QUOTA_WINDOWS } from '../../core/src/quota-windows.mjs';
@@ -58,6 +68,7 @@ import {
   cancelAllPendingSyncs,
   clientConfigDir as configBaseDir,
   expiredUsageNotice,
+  findMatchingMemberships,
   findMembershipBySelector,
   getMembershipById,
   getRootMembership,
@@ -92,13 +103,14 @@ import {
   adminApiRequest,
   createMemberInvite,
   deployToCloudflare,
-  deriveHostEntryId,
+  deriveUniqueHostEntryId,
+  findMatchingHostEntries,
   hostConfigPath,
   hostsRegistryPath,
-  readHostConfig,
   readHostsRegistry,
   removeHostEntry,
   resolveHostEntry,
+  resolveHostStateDir,
   savedBoardCredentials,
   sanitizeWorkerName,
   setActiveHost,
@@ -180,6 +192,118 @@ function getOrCreateClientConfig(home = homedir()) {
   return { deviceId: sharedDeviceId };
 }
 
+function hasFlag(args, name) {
+  return args.some((a) => a === name || a.startsWith(`${name}=`));
+}
+
+function readAllFlags(args, name) {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === name) {
+      const next = args[i + 1];
+      out.push(next !== undefined && !next.startsWith('--') ? next : '');
+    } else if (a.startsWith(`${name}=`)) {
+      out.push(a.slice(name.length + 1));
+    }
+  }
+  return out;
+}
+
+function assertFlagsHaveValues(args, names) {
+  for (const name of names) {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === name) {
+        const next = args[i + 1];
+        if (next === undefined || next.startsWith('--') || !String(next).trim()) {
+          throw new Error(`Option ${name} requires a value.`);
+        }
+      } else if (a.startsWith(`${name}=`) && !a.slice(name.length + 1).trim()) {
+        throw new Error(`Option ${name} requires a value.`);
+      }
+    }
+  }
+}
+
+function readSingleFlag(args, names, label = names[0]) {
+  const list = Array.isArray(names) ? names : [names];
+  assertFlagsHaveValues(args, list);
+  const values = [];
+  for (const name of list) {
+    for (const v of readAllFlags(args, name)) {
+      values.push(String(v || '').trim());
+    }
+  }
+  if (values.length === 0) return '';
+  const unique = [...new Set(values)];
+  if (unique.length > 1) {
+    throw new Error(`Conflicting options: received multiple values for ${label}. Specify only one target.`);
+  }
+  return unique[0];
+}
+
+function readSingleParsedFlag(parsed, names, label = Array.isArray(names) ? names[0] : names, { trim = true } = {}) {
+  const list = Array.isArray(names) ? names : [names];
+  const out = [];
+  for (const name of list) {
+    for (const v of parsed.values.get(name) || []) {
+      out.push(trim ? String(v || '').trim() : String(v ?? ''));
+    }
+  }
+  if (out.length === 0) return '';
+  const unique = [...new Set(out)];
+  if (unique.length > 1) {
+    throw new Error(`Conflicting options: received multiple values for ${label}. Specify only one target.`);
+  }
+  return unique[0];
+}
+
+function validateCommandArgs(slice, { valueFlags = new Set(), boolFlags = new Set(), command = '' } = {}) {
+  const positional = [];
+  const flags = [];
+  const bools = new Set();
+  const values = new Map();
+  for (let i = 0; i < slice.length; i++) {
+    const a = slice[i];
+    if (a.startsWith('-')) {
+      const eq = a.indexOf('=');
+      const hasEq = eq >= 0;
+      const flagName = hasEq ? a.slice(0, eq) : a;
+      if (boolFlags.has(flagName)) {
+        if (hasEq) {
+          throw new Error(`Option ${flagName} is a boolean flag and does not accept a value ("${a}").`);
+        }
+        flags.push(flagName);
+        bools.add(flagName);
+      } else if (valueFlags.has(flagName)) {
+        let val;
+        if (hasEq) {
+          val = a.slice(eq + 1);
+          if (!val.trim()) throw new Error(`Option ${flagName} requires a value.`);
+        } else {
+          const next = slice[i + 1];
+          if (next === undefined || next.startsWith('-') || !String(next).trim()) {
+            const hint = next && next.startsWith('-') && !next.startsWith('--') ? ` Use ${flagName}=${next} for values starting with "-".` : '';
+            throw new Error(`Option ${flagName} requires a value.${hint}`);
+          }
+          val = next;
+          i += 1;
+        }
+        flags.push(flagName);
+        const list = values.get(flagName) || [];
+        list.push(val);
+        values.set(flagName, list);
+      } else {
+        throw new Error(`Unknown option for "${command}": ${flagName}.`);
+      }
+    } else {
+      positional.push(a);
+    }
+  }
+  return { positional, flags, bools, values };
+}
+
 function readFlag(args, name) {
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -226,11 +350,11 @@ Host Your Own Board (Family Manager — supports multiple family groups):
                                                 Interactive first-time wizard or one-command upgrade on Cloudflare Workers + D1 (free tier)
   agy-family host [show|ls|use <group>|link|unlink [group]]
                                                 List, switch, link, or unlink hosted family group boards on this machine
-  agy-family master bind [--email <gmail>] [--no-hook]
-                                                Bind the master and enable IDE turn / CLI statusLine capture
-  agy-family master sync [--group <group>] [--refresh|--no-probe]
-                                                Refresh verified quota once, or send cached readings only with --no-probe
-  agy-family master [status|set|unlink]         Inspect sources, set percentages manually or remove the binding
+  agy-family master bind [--group <group>] [--email <gmail>] [--force] [--no-hook]
+                                                Bind the master and enable IDE turn / CLI statusLine capture (per hosted board)
+  agy-family master sync [--group <group>|--all] [--refresh|--no-probe]
+                                                Refresh active bound board's quota (or explicit --group / --all); --no-probe sends cache only
+  agy-family master [status|set|unlink]         Inspect sources, set percentages manually or remove a board's binding
   agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--quota-gemini <pct>] [--quota-claude <pct>] [--since <now|ISO|YYYY-MM-DD|none>] [--role member|manager]
                                                 Create a member and print their ready-to-paste one-line join command
   agy-family serve [--port 8787] [--db path] [--admin-key <key>] [--title "..."]
@@ -293,32 +417,210 @@ function formatMasterQuotaLine(mq) {
   return `Master${tier}: Gemini 5h ${fmtSlot(g.fiveHourPct, g.fiveHourResetAt)} · wk ${fmtSlot(g.weeklyPct, g.weeklyResetAt)} | Claude 5h ${fmtSlot(tp.fiveHourPct, tp.fiveHourResetAt)} · wk ${fmtSlot(tp.weeklyPct, tp.weeklyResetAt)}`;
 }
 
+function safeNormUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  try {
+    return normalizeBaseUrl(rawUrl);
+  } catch {
+    return '';
+  }
+}
+
+function formatHostSelectorError(selector, { home = homedir() } = {}) {
+  const matches = findMatchingHostEntries(selector, { home });
+  if (matches.length > 1) {
+    const lines = matches.map(
+      ({ entry: h, index }) => `  [${index}] ${h.id} (${h.boardTitle || 'Antigravity 家庭组'}) — ${h.url || '(unknown)'}`,
+    );
+    return `匹配到多个托管家庭组（"${selector}"），请改用完整 ID、序号或 URL：\n${lines.join('\n')}`;
+  }
+  return `Hosted family group not found: "${selector}". Run "agy-family ls" to see all family groups.`;
+}
+
+function resolveBoardMaster({ home = homedir(), url = '', reg = null, masterReg = null } = {}) {
+  const hostReg = reg || readHostsRegistry({ home });
+  return resolveMasterConfigForBoard({ home, url, hosts: hostReg.hosts, masterReg });
+}
+
+function bindingSnapshot(b) {
+  if (!b) return null;
+  return {
+    url: b.url || '',
+    emailHash: normalizeSha256Hex(b.emailHash || ''),
+    boundAt: Number(b.boundAt || 0),
+    ambiguous: Boolean(b.ambiguous),
+  };
+}
+
+function sameBindingSnapshot(a, b) {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return a.url === b.url && a.emailHash === b.emailHash && a.boundAt === b.boundAt && a.ambiguous === b.ambiguous;
+}
+
+function cleanupUnreferencedMasterAuth({
+  home = homedir(),
+  removedHashes = [],
+  hadInstalledStop = false,
+  cacheOnly = false,
+} = {}) {
+  return withClientConfigLock(home, () => {
+    const remainingMasters = listMasterConfigs({ home });
+    const { memberships } = readClientMemberships(home);
+    const keep = new Set();
+    for (const m of remainingMasters) {
+      const h = normalizeSha256Hex(m?.emailHash || '');
+      if (h) keep.add(h);
+    }
+    for (const m of memberships) {
+      const h = normalizeSha256Hex(m?.expectedEmailHash || '');
+      if (h) keep.add(h);
+    }
+    const cleanRemoved = [...new Set(removedHashes.map((h) => normalizeSha256Hex(h)).filter(Boolean))];
+    const dropped = cleanRemoved.filter((h) => !keep.has(h));
+    const preserved = cleanRemoved.filter((h) => keep.has(h));
+    if (!cacheOnly) {
+      for (const h of dropped) {
+        removeQuotaProfile({ home, emailHash: h });
+      }
+    }
+    if (dropped.length > 0) {
+      pruneQuotaCacheAccounts({ home, emailHashes: dropped });
+    }
+    let statusLine = { restored: false, hadChained: false };
+    if (!cacheOnly && remainingMasters.length === 0 && memberships.length === 0) {
+      if (hadInstalledStop) configureMasterStopHook({ home, remove: true });
+      statusLine = uninstallStatusLineTap({ home });
+    }
+    return { dropped, preserved, statusLine, remainingMasterCount: remainingMasters.length };
+  });
+}
+
+// Unified local commit path for mutations that may remove old master auth/cache.
+// Acquires required locks in strict fixed order BEFORE the first persistent write:
+// client-config.lock.db -> quota-profiles.lock.db -> quota-cache.lock.db.
+// Preserves symlink guards via withQuotaProfileLock/withQuotaCacheLock, runs zero network I/O
+// under lock, and never claims local state is unchanged once `markMutated()` has been called.
+function runMasterLocalCommit({ home = homedir(), pushedRemote = false, prepare, commit } = {}) {
+  return withClientConfigLock(home, () => {
+    const plan = prepare ? prepare() : { needsCleanup: true };
+    if (plan?.skip) return plan.result;
+    const needsCleanup = Boolean(plan?.needsCleanup);
+    let mutated = false;
+    const markMutated = () => {
+      mutated = true;
+    };
+    const execute = () => {
+      if (!needsCleanup) return commit(plan, markMutated);
+      return withQuotaProfileLock(home, () =>
+        withQuotaCacheLock(home, () => commit(plan, markMutated), { busyTimeoutMs: 5000, busyRetries: 0 }),
+      );
+    };
+    try {
+      return execute();
+    } catch (err) {
+      if (pushedRemote) {
+        const localNote = mutated
+          ? 'Local state may have been partially updated before the error; inspect "agy-family master status" and retry once the other process finishes.'
+          : 'Local bindings were left unchanged; retry once the other process finishes.';
+        throw new Error(
+          `Remote target board accepted the quota upload (cannot be recalled), but local commit/cleanup failed (${err.message}). ${localNote}`,
+        );
+      }
+      if (mutated) {
+        throw new Error(
+          `Local commit/cleanup failed after writing partial local state (${err.message}). Inspect "agy-family master status" and retry once the other process finishes.`,
+        );
+      }
+      throw err;
+    }
+  });
+}
+
+function printHostMasterSyncNotices(masterSync, { home = homedir(), hostLabel = '' } = {}) {
+  if (!masterSync || !masterSync.changed) return;
+  const allMasters = listMasterConfigs({ home });
+  if (masterSync.pinned) {
+    const label = formatMasterBindingLabel(masterSync.pinned, allMasters);
+    const targetName = masterSync.pinnedHost?.id || masterSync.pinned.hostId || masterSync.pinned.url;
+    console.log(
+      `ℹ 已将旧版主号绑定 ${label} 固定到既有看板 "${targetName}"；如属另一看板请运行 agy-family master bind --group <组名> --force。`,
+    );
+  }
+  if (masterSync.markedAmbiguous) {
+    const label = formatMasterBindingLabel(masterSync.markedAmbiguous, allMasters);
+    console.log(
+      `⚠ 旧版未定锚主号绑定 ${label} 无法在多看板间自动归属，已标记为待确认且不会自动投递。请运行 agy-family master bind --group <组名> 或 agy-family master unlink legacy。`,
+    );
+  }
+  if (masterSync.removed) {
+    const label = formatMasterBindingLabel(masterSync.removed, [...allMasters, masterSync.removed]);
+    const authCleanup = cleanupUnreferencedMasterAuth({
+      home,
+      removedHashes: [masterSync.removed.emailHash],
+      hadInstalledStop: Boolean(masterSync.hadInstalledStop),
+    });
+    const suffix = authCleanup.preserved.length > 0 ? '（该账号仍被其他绑定或成员席位引用，已保留本机授权）' : '';
+    console.log(`ℹ 已同时移除${hostLabel ? ` "${hostLabel}" 的` : '原看板的'}主号关联 ${label}${suffix}。`);
+  }
+}
+
 async function runMasterQuotaSync({
   home = homedir(),
   quiet = false,
   urlOverride = '',
   adminKeyOverride = '',
+  explicitAdminKey = false,
   refresh = false,
   automatic = false,
   requests,
   noProbe = false,
 } = {}) {
-  const mCfg = readMasterConfig({ home });
-  const host = readHostConfig({ home });
-  const targetUrl = urlOverride || host?.url || '';
-  const targetKey = adminKeyOverride || savedBoardCredentials(targetUrl, { host, home }).adminKey;
-  if (!mCfg || !targetUrl || !targetKey) return null;
+  const reg = readHostsRegistry({ home });
+  const activeHost = resolveHostEntry('', { home });
+  const targetUrl = urlOverride ? safeNormUrl(urlOverride) || String(urlOverride).trim().replace(/\/+$/, '') : activeHost?.url || '';
+  const savedHost = reg.hosts.find((h) => sameBoardUrl(h.url, targetUrl)) || null;
+  const targetKey = explicitAdminKey ? adminKeyOverride : savedHost?.adminKey || '';
+  if (!targetUrl || !targetKey) return null;
+  if (!explicitAdminKey && adminKeyOverride && savedHost?.adminKey !== adminKeyOverride) return null;
+
+  const resolved = resolveBoardMaster({ home, url: targetUrl, reg });
+  if (resolved.status === 'ambiguous-legacy') {
+    if (reg.hosts.length >= 2) {
+      withClientConfigLock(home, () => freezeLegacyMasterIfAmbiguous({ home, hostCount: reg.hosts.length }));
+    }
+    if (!quiet) {
+      console.warn(
+        `! Legacy master binding is ambiguous and will not be sent automatically. Run "agy-family master bind --group ${savedHost?.id || '<group>'}" to assign it, or "agy-family master unlink legacy" to clear it.`,
+      );
+    }
+    return null;
+  }
+  const mCfg = resolved.binding;
+  if (!mCfg) return null;
 
   if (!normalizeSha256Hex(mCfg.emailHash)) {
     if (!quiet) console.warn('! Master account is unknown. Run "agy-family master bind --email <address>".');
     return null;
   }
+  const verifyStillValid = () => {
+    const liveReg = readHostsRegistry({ home });
+    const liveHost = liveReg.hosts.find((h) => sameBoardUrl(h.url, targetUrl)) || null;
+    const hostStillValid = explicitAdminKey ? true : Boolean(liveHost && liveHost.adminKey === targetKey);
+    const liveResolved = resolveBoardMaster({ home, url: targetUrl, reg: liveReg });
+    const bindingStillValid = Boolean(
+      liveResolved.binding && normalizeSha256Hex(liveResolved.binding.emailHash) === mCfg.emailHash,
+    );
+    return { liveReg, liveHost, hostStillValid, bindingStillValid };
+  };
   // Older boards have no refresh endpoint. A failed status exchange must not
   // prevent a locally requested refresh or a normal cached upload.
   const report = body => adminApiRequest({
     url: targetUrl, adminKey: targetKey, path: '/api/admin/master-quota/refresh',
     method: 'POST', body, timeoutMs: 4_000,
   }).catch(() => null);
+  const preClaim = verifyStillValid();
+  if (!preClaim.hostStillValid || !preClaim.bindingStillValid) return null;
   const claim = noProbe ? null : await report({ action: 'claim' });
   const id = /^quota_[a-f0-9]{12}$/.test(claim?.id || '') ? claim.id : undefined;
   const live = !noProbe && (refresh || Boolean(id));
@@ -326,14 +628,33 @@ async function runMasterQuotaSync({
   if (!noProbe && (live || automatic)) {
     probe = await requestQuota({ home, expectedEmailHash: mCfg.emailHash, automatic: !live, requests, quiet });
     if (live && !probe.captured) {
-      await report({ action: 'finish', id, reason: probe.reason });
+      const still = verifyStillValid();
+      if (still.hostStillValid && still.bindingStillValid) {
+        await report({ action: 'finish', id, reason: probe.reason });
+      }
       return null;
     }
   }
+  // Re-verify against the pinned targetUrl (not the mutable active host) under the config lock.
+  // If the board was unlinked or rebound while `agy` ran, prune any late-written cache entry if unreferenced.
+  const postCheck = withClientConfigLock(home, () => {
+    const state = verifyStillValid();
+    if ((!state.hostStillValid || !state.bindingStillValid) && probe?.captured) {
+      cleanupUnreferencedMasterAuth({ home, removedHashes: [mCfg.emailHash], cacheOnly: true });
+    }
+    return state;
+  });
+  const { liveReg, liveHost, hostStillValid, bindingStillValid } = postCheck;
   const quota = extractLocalSubscriptionQuota({ home, masterConfig: mCfg });
-  if (!quota || quota.emailHash !== mCfg.emailHash || readMasterConfig({ home })?.emailHash !== mCfg.emailHash) {
-    if (live) await report({ action: 'finish', id, reason: 'account-changed' });
-    if (!quiet) console.warn('! No verified quota yet. Run "agy-family master sync --refresh" or sync another verified member.');
+  if (!quota || quota.emailHash !== mCfg.emailHash || !hostStillValid || !bindingStillValid) {
+    if (live && hostStillValid) await report({ action: 'finish', id, reason: 'account-changed' });
+    if (!quiet) {
+      if (!hostStillValid || !bindingStillValid) {
+        console.warn('! Target board or master binding changed during sync; upload aborted.');
+      } else {
+        console.warn('! No verified quota yet. Run "agy-family master sync --refresh" or sync another verified member.');
+      }
+    }
     return null;
   }
   if (!probe?.captured && !quiet) {
@@ -348,6 +669,23 @@ async function runMasterQuotaSync({
     throw err;
   }
   if (live) await report({ action: 'finish', id, reason: 'captured' });
+  if (resolved.needsPin && liveHost && liveReg.hosts.length <= 1) {
+    try {
+      withClientConfigLock(home, () => {
+        const curReg = readHostsRegistry({ home });
+        if (curReg.hosts.length !== 1) return;
+        const curResolved = resolveBoardMaster({ home, url: targetUrl, reg: curReg });
+        if (curResolved.status !== 'implicit-single' || curResolved.binding?.emailHash !== mCfg.emailHash) return;
+        const curActive = resolveHostEntry('', { home });
+        upsertMasterConfig(
+          { ...mCfg, url: targetUrl, hostId: liveHost.id },
+          { home, activeUrl: curActive?.url || '', hosts: curReg.hosts },
+        );
+      });
+    } catch {
+      // Non-fatal: next sync will retry pinning.
+    }
+  }
   if (!quiet && res?.masterSubscriptionQuota) {
     console.log(`✓ Synced master subscription quota -> ${formatMasterQuotaLine(res.masterSubscriptionQuota)}`);
   }
@@ -626,28 +964,53 @@ async function runHookCommand(eventArg) {
         capturedRes = ingestActiveStatusLine(payload, { home });
       } catch {}
 
-      const statusLinePushIntervalMs = Math.max(15_000, resolveSyncIntervalSeconds({ home }) * 1000);
-      if (capturedRes.matchedMaster) {
+      const { memberships } = (() => {
         try {
-          const throttlePath = join(configBaseDir(home), 'last-master-push.json');
-          const prev = readJsonSafe(throttlePath);
-          const now = Date.now();
-          if (!prev?.ts || now - Number(prev.ts) >= statusLinePushIntervalMs) {
-            writePrivateJson(throttlePath, { ts: now });
-            const child = spawn(process.execPath, [THIS_CLI_PATH, 'master', 'sync', '--quiet', '--no-probe'], {
-              detached: true,
-              stdio: 'ignore',
-              windowsHide: true,
-            });
-            child.unref();
+          return readClientMemberships(home);
+        } catch {
+          return { memberships: [] };
+        }
+      })();
+      const capturedHash = normalizeSha256Hex(capturedRes.emailHash || '');
+      const matchedMasterUrls = new Set();
+      if (capturedRes.captured && capturedHash) {
+        try {
+          const hostReg = readHostsRegistry({ home });
+          for (const h of hostReg.hosts) {
+            if (!h?.url || !h.adminKey) continue;
+            const resolved = resolveBoardMaster({ home, url: h.url, reg: hostReg });
+            if (!resolved.binding || normalizeSha256Hex(resolved.binding.emailHash) !== capturedHash) continue;
+            const normUrl = safeNormUrl(h.url);
+            if (!normUrl) continue;
+            matchedMasterUrls.add(normUrl);
+            try {
+              const hostDir = resolveHostStateDir(home, h);
+              const joinedMatch = memberships.find((m) => m?.url && sameBoardUrl(m.url, normUrl));
+              const intervalDir = joinedMatch ? resolveMembershipStateDir(home, joinedMatch) : hostDir;
+              const hostPushIntervalMs = Math.max(15_000, resolveSyncIntervalSeconds({ home, stateDir: intervalDir }) * 1000);
+              const throttlePath = join(hostDir, 'last-master-push.json');
+              const prev = readJsonSafe(throttlePath);
+              const now = Date.now();
+              if (!prev?.ts || now - Number(prev.ts) >= hostPushIntervalMs) {
+                writePrivateJson(throttlePath, { ts: now });
+                const child = spawn(
+                  process.execPath,
+                  [THIS_CLI_PATH, 'master', 'sync', '--url', normUrl, '--quiet', '--no-probe'],
+                  {
+                    detached: true,
+                    stdio: 'ignore',
+                    windowsHide: true,
+                  },
+                );
+                child.unref();
+              }
+            } catch {}
           }
         } catch {}
       }
       // Keep enrolled devices' coverage timestamp (`usageThroughAt`) fresh even while idle
       // across all joined memberships (including the family manager when also joined as a member).
       try {
-        const { memberships } = readClientMemberships(home);
-        const capturedHash = normalizeSha256Hex(capturedRes.emailHash || '');
         for (const clientCfg of memberships) {
           const expectedHash = normalizeSha256Hex(clientCfg?.expectedEmailHash || '');
           const memberMatches = Boolean(
@@ -661,7 +1024,7 @@ async function runHookCommand(eventArg) {
           const mIdleHeartbeatMs = Math.max(10 * 60_000, mPushIntervalMs);
           const hasFreshMemberQuota = Boolean(
             capturedRes.captured &&
-              !capturedRes.matchedMaster &&
+              !matchedMasterUrls.has(safeNormUrl(clientCfg.url)) &&
               (!expectedHash || (capturedHash && capturedHash === expectedHash)),
           );
           const throttlePath = join(
@@ -678,7 +1041,9 @@ async function runHookCommand(eventArg) {
               'sync',
               '--quiet',
               '--no-probe',
-              ...(memberships.length > 1 && clientCfg.id ? ['--group', clientCfg.id] : []),
+              ...(clientCfg.id
+                ? ['--membership-id', clientCfg.id]
+                : ['--group', safeNormUrl(clientCfg.url) || clientCfg.url, '--member-only']),
             ];
             const child = spawn(process.execPath, spawnArgs, {
               detached: true,
@@ -797,47 +1162,250 @@ async function bindMasterAccountLocally({
   boardMgr = null,
   targetUrl = '',
   targetKey = '',
+  explicitAdminKey = false,
+  hostId = '',
+  force = false,
   probeLive = true,
   noHook = false,
+  initialSnapshot = null,
 } = {}) {
   const cleanAddr = String(emailAddress || '').trim().toLowerCase();
   const resolvedHash = String(emailHash || (cleanAddr ? hashEmailSha256(cleanAddr) : '')).trim().toLowerCase();
   const resolvedMask = String(maskedEmail || (cleanAddr ? maskEmailHint(cleanAddr) : '')).trim();
   if (!normalizeSha256Hex(resolvedHash)) throw new Error('Specify a valid master email or sign in with "agy-family login".');
 
-  const previous = readMasterConfig();
-  const installedStop = !noHook && !previous && !readClientMemberships().memberships.length &&
-    configureMasterStopHook({ cliPath: THIS_CLI_PATH });
-  const saved = {
-    emailHash: resolvedHash,
-    ...(cleanAddr ? { emailAddress: cleanAddr } : {}),
-    maskedEmail: resolvedMask,
-    ...(installedStop || previous?.installedStop ? { installedStop: true } : {}),
-    boundAt: Date.now(),
+  const displayAcct = cleanAddr || resolvedMask || '(will lock onto active agy account)';
+  // Reject known manager mismatch BEFORE writing master.json or claiming any pending refresh.
+  if (boardMgr?.expected_email_hash && normalizeSha256Hex(boardMgr.expected_email_hash) !== resolvedHash) {
+    throw new Error(
+      `Board manager "${boardMgr.name}" is bound to ${boardMgr.email_address || boardMgr.email_hint}, which differs from ${displayAcct}. Aborted without changing local bindings or claiming refresh.`,
+    );
+  }
+
+  const boardMgrMatches = Boolean(
+    boardMgr?.expected_email_hash && normalizeSha256Hex(boardMgr.expected_email_hash) === resolvedHash,
+  );
+  const home = homedir();
+  const rawTargetUrl = String(targetUrl || '').trim();
+  const normTargetUrl = rawTargetUrl ? normalizeBaseUrl(rawTargetUrl) : '';
+  const now = Date.now();
+  const listConflictBindings = (reg, masterReg) =>
+    normTargetUrl
+      ? resolveEffectiveMasterBindings({ home, hosts: reg.hosts, masterReg }).filter(
+          (b) => b.url && !sameBoardUrl(b.url, normTargetUrl) && normalizeSha256Hex(b.emailHash) === resolvedHash,
+        )
+      : [];
+  const listConflictSnapshots = (reg, masterReg) =>
+    listConflictBindings(reg, masterReg)
+      .map((b) => bindingSnapshot(b))
+      .sort((a, b) => a.url.localeCompare(b.url));
+  const sameSnapshotList = (a, b) =>
+    a.length === b.length && a.every((item, idx) => sameBindingSnapshot(item, b[idx]));
+  const resolveTargetBinding = (reg, masterReg) =>
+    normTargetUrl
+      ? resolveEffectiveMasterBindings({ home, hosts: reg.hosts, masterReg }).find(
+          (b) => b.url && sameBoardUrl(b.url, normTargetUrl),
+        ) || null
+      : null;
+  const assertHostAndSnapshots = (reg, masterReg, expected, stage = 'bind') => {
+    if (!explicitAdminKey && normTargetUrl && expected.prevHostKey) {
+      const liveHost = reg.hosts.find((h) => sameBoardUrl(h.url, normTargetUrl)) || null;
+      if (!liveHost || liveHost.adminKey !== expected.prevHostKey) {
+        throw new Error(
+          `Target hosted board "${hostId || normTargetUrl}" was unlinked or its admin key changed during ${stage}; aborted.`,
+        );
+      }
+    }
+    const curConflicts = listConflictSnapshots(reg, masterReg);
+    const curTarget = resolveTargetBinding(reg, masterReg);
+    if (!sameSnapshotList(curConflicts, expected.prevConflicts) || !sameBindingSnapshot(bindingSnapshot(curTarget), expected.prevTarget)) {
+      throw new Error(`Master bindings changed concurrently during ${stage}; aborted without overwriting.`);
+    }
   };
-  const cfgFile = writeMasterConfig(saved);
+  const commitInLock = (reg, masterReg, entry, { pushedRemote = false } = {}) => {
+    const activeHost = resolveHostEntry('', { home });
+    const willReplaceDiffHash = resolveEffectiveMasterBindings({ home, hosts: reg.hosts, masterReg }).some((b) => {
+      const bh = normalizeSha256Hex(b?.emailHash || '');
+      if (!bh || bh === resolvedHash) return false;
+      if (normTargetUrl) {
+        if (b.url && sameBoardUrl(b.url, normTargetUrl)) return true;
+        if (!b.url && !b.ambiguous && reg.hosts.length === 0) return true;
+        return false;
+      }
+      return !b.url && !b.ambiguous;
+    });
+    return runMasterLocalCommit({
+      home,
+      pushedRemote,
+      prepare: () => ({ needsCleanup: willReplaceDiffHash }),
+      commit: (_plan, markMutated) => {
+        markMutated();
+        const installedStop =
+          !noHook &&
+          masterReg.bindings.length === 0 &&
+          !readClientMemberships(home).memberships.length &&
+          configureMasterStopHook({ home, cliPath: THIS_CLI_PATH });
+        const up = upsertMasterConfig(entry, {
+          home,
+          force: Boolean(force),
+          activeUrl: activeHost?.url || '',
+          installedStop: installedStop || masterReg.installedStop,
+          hosts: reg.hosts,
+        });
+        if (up.replacedHashes?.length > 0) {
+          cleanupUnreferencedMasterAuth({ home, removedHashes: up.replacedHashes, hadInstalledStop: false });
+        }
+        return { ...up, installedStop };
+      },
+    });
+  };
+
+  const plan = withClientConfigLock(home, () => {
+    const reg = readHostsRegistry({ home });
+    const prevReg = readMasterRegistry({ home });
+    const baseReg = initialSnapshot?.hostsReg || reg;
+    const baseMasterReg = initialSnapshot?.masterReg || prevReg;
+    const conflictBindings = listConflictBindings(baseReg, baseMasterReg);
+    const existingTarget = resolveTargetBinding(baseReg, baseMasterReg);
+    const expected = {
+      prevConflicts: listConflictSnapshots(baseReg, baseMasterReg),
+      prevTarget: bindingSnapshot(existingTarget),
+      prevHostKey: targetKey,
+    };
+    assertHostAndSnapshots(reg, prevReg, expected, 'bind');
+    const matchedHost = normTargetUrl ? reg.hosts.find((h) => sameBoardUrl(h.url, normTargetUrl)) : null;
+    const resolvedHostId = hostId || matchedHost?.id || '';
+    const entry = {
+      ...(normTargetUrl ? { url: normTargetUrl, hostId: resolvedHostId } : {}),
+      emailHash: resolvedHash,
+      ...(cleanAddr ? { emailAddress: cleanAddr } : {}),
+      maskedEmail: resolvedMask,
+      boundAt: now,
+    };
+    if (conflictBindings.length > 0 && !force) {
+      const first = conflictBindings[0];
+      const err = new Error(
+        `Master account ${resolvedMask || `#${resolvedHash.slice(0, 6)}`} is already bound to "${first.hostId || first.url}" (${first.url}). Pass --force to move it.`,
+      );
+      err.code = 'MASTER_BINDING_CONFLICT';
+      err.conflict = first;
+      throw err;
+    }
+    const isReplacingOrMoving = Boolean(
+      conflictBindings.length > 0 || (existingTarget && normalizeSha256Hex(existingTarget.emailHash) !== resolvedHash),
+    );
+    if (isReplacingOrMoving && normTargetUrl && targetKey) {
+      return {
+        deferCommit: true,
+        entry,
+        ...expected,
+      };
+    }
+    return { deferCommit: false, ...commitInLock(reg, prevReg, entry) };
+  });
+
+  let commit = plan;
+  if (plan.deferCommit) {
+    // Plain replacements and forced cross-board moves share one verification path:
+    // do not claim pending refresh or mutate master.json until the target accepts.
+    // Re-check host, key, source conflicts, and target binding after probe (before POST)
+    // and again before commit. An HTTP request already emitted on the wire cannot be recalled.
+    console.log('ℹ Verifying binding change against target board before updating local bindings...');
+    const probe = probeLive
+      ? await requestQuota({ home, expectedEmailHash: resolvedHash, automatic: false, quiet: false })
+      : null;
+    const quota = extractLocalSubscriptionQuota({ home, masterConfig: plan.entry });
+    const cleanupLateCache = () => {
+      if (!probe?.captured) return;
+      try {
+        withClientConfigLock(home, () => {
+          withQuotaCacheLock(
+            home,
+            () => cleanupUnreferencedMasterAuth({ home, removedHashes: [resolvedHash], cacheOnly: true }),
+            { busyTimeoutMs: 1000, busyRetries: 0 },
+          );
+        });
+      } catch {
+        // Never mask the primary failure with a secondary lock timeout while discarding late probe cache.
+      }
+    };
+    withClientConfigLock(home, () => {
+      try {
+        assertHostAndSnapshots(readHostsRegistry({ home }), readMasterRegistry({ home }), plan, 'verification');
+        if (!boardMgrMatches && (!quota || quota.emailHash !== resolvedHash)) {
+          throw new Error(
+            `Cannot verify target board acceptance for ${displayAcct} without a verified quota reading or confirmed board manager binding. Existing bindings were left unchanged.`,
+          );
+        }
+      } catch (err) {
+        cleanupLateCache();
+        throw err;
+      }
+    });
+    let pushedRemote = false;
+    if (quota && quota.emailHash === resolvedHash) {
+      let pushRes;
+      try {
+        pushRes = await pushMasterQuotaToServer({ url: normTargetUrl, adminKey: targetKey, quota });
+        pushedRemote = true;
+      } catch (err) {
+        cleanupLateCache();
+        throw err;
+      }
+      if (pushRes?.masterSubscriptionQuota) {
+        console.log(`✓ Synced master subscription quota -> ${formatMasterQuotaLine(pushRes.masterSubscriptionQuota)}`);
+      }
+    }
+    commit = withClientConfigLock(home, () => {
+      const liveReg = readHostsRegistry({ home });
+      const liveMasterReg = readMasterRegistry({ home });
+      try {
+        assertHostAndSnapshots(liveReg, liveMasterReg, plan, 'commit');
+        return { deferCommit: true, ...commitInLock(liveReg, liveMasterReg, plan.entry, { pushedRemote }) };
+      } catch (err) {
+        cleanupLateCache();
+        if (pushedRemote && !/Remote target board accepted/.test(String(err?.message || ''))) {
+          throw new Error(
+            `Remote target board accepted the quota upload (cannot be recalled), but local commit failed (${err.message}). Local bindings were left unchanged.`,
+          );
+        }
+        throw err;
+      }
+    });
+  }
+
+  const saved = commit.binding;
+  const cfgFile = commit.filePath;
   const tap = !noHook && installStatusLineTap({
     executable: process.execPath,
     cliPath: THIS_CLI_PATH,
   });
 
-  const displayAcct = cleanAddr || resolvedMask || '(will lock onto active agy account)';
   const srcNote = boundSource === 'board-manager' ? ` (aligned with board manager "${boardMgr?.name || 'Master'}")` : '';
-  console.log(`✓ Bound Master Subscription Account: ${displayAcct}${srcNote}`);
+  const boardNote = normTargetUrl ? ` -> ${commit.binding.hostId || normTargetUrl}` : '';
+  console.log(`✓ Bound Master Subscription Account: ${displayAcct}${srcNote}${boardNote}`);
+  if (commit.movedFrom) {
+    console.log(`  Moved From    : ${commit.movedFrom.hostId || commit.movedFrom.url} (${commit.movedFrom.url})`);
+  }
   console.log(`  Master Config : ${cfgFile} (account binding only)`);
   if (tap) console.log(`  Quota Capture : statusLine (${tap.chained ? 'chained' : 'standalone'})`);
-  if (installedStop) console.log('  IDE auto-sync : enabled after a turn');
-
-  if (boardMgr?.expected_email_hash && resolvedHash && boardMgr.expected_email_hash !== resolvedHash) {
+  if (commit.installedStop) console.log('  IDE auto-sync : enabled after a turn');
+  const remainingAmbiguous = (commit.saved?.bindings || []).filter((b) => b.ambiguous);
+  if (remainingAmbiguous.length > 0) {
     console.warn(
-      `⚠ Warning: Board manager "${boardMgr.name}" is bound to ${boardMgr.email_address || boardMgr.email_hint}, which differs from ${displayAcct}. Server will reject mismatched quota updates until they match.`,
+      '⚠ 仍有未定锚的旧版主号绑定处于冻结状态，不会自动投递。请运行 agy-family master bind --group <组名> 或 agy-family master unlink legacy。',
     );
   }
 
-  if (!probeLive) return saved;
+  if (!probeLive || plan.deferCommit) return saved;
   if (targetUrl && targetKey) {
     console.log('ℹ Checking the bound account via the official agy CLI...');
-    const syncRes = await runMasterQuotaSync({ urlOverride: targetUrl, adminKeyOverride: targetKey, refresh: true });
+    const syncRes = await runMasterQuotaSync({
+      urlOverride: normTargetUrl || targetUrl,
+      adminKeyOverride: targetKey,
+      explicitAdminKey,
+      refresh: true,
+    });
     if (!syncRes) {
       console.log('ℹ Binding saved. Retry with "agy-family master sync" or sync a verified family member.');
     }
@@ -869,8 +1437,19 @@ async function main() {
       sync: async (cfg, assertCurrent) => {
         assertCurrent();
         const requests = new Map();
-        if (readMasterConfig() && readHostConfig()?.adminKey) {
-          await runMasterQuotaSync({ quiet: true, automatic: true, requests }).catch(() => {});
+        const hostReg = readHostsRegistry();
+        const matchedHost = hostReg.hosts.find((h) => sameBoardUrl(h.url, cfg?.url));
+        if (
+          matchedHost?.adminKey &&
+          resolveBoardMaster({ url: matchedHost.url, reg: hostReg }).binding
+        ) {
+          await runMasterQuotaSync({
+            quiet: true,
+            urlOverride: matchedHost.url,
+            adminKeyOverride: matchedHost.adminKey,
+            automatic: true,
+            requests,
+          }).catch(() => {});
         }
         return runSyncOnce({ cfg, quiet: true, automatic: true, requests, assertCurrent });
       },
@@ -983,7 +1562,9 @@ async function main() {
     const refreshQuota = args.includes('--refresh-quota') || args.includes('--refresh');
     const noProbe = args.includes('--no-probe');
     const trustHosted = args.includes('--trust-hosted');
-    const groupSelector = readFlag(args, '--group') || readFlag(args, '--host');
+    const groupSelector = readSingleFlag(args, ['--group', '--host'], '--group/--host');
+    const membershipIdSelector = readSingleFlag(args, ['--membership-id'], '--membership-id');
+    const memberOnly = args.includes('--member-only') || Boolean(membershipIdSelector);
     const daysIdx = args.indexOf('--days');
     const lookbackDays = daysIdx >= 0 ? Number(args[daysIdx + 1]) || 31 : 31;
     if (args.includes('--interval') && !quiet) {
@@ -992,40 +1573,136 @@ async function main() {
 
     const resolveSyncTargets = async () => {
       const state = readClientMemberships();
+      if (membershipIdSelector) {
+        const found = state.memberships.find((m) => m?.id === membershipIdSelector) || null;
+        if (!found) {
+          if (quiet && noProbe) return { targets: [], masterOnlyHost: null, skipSilent: true };
+          throw new Error(`Joined family group not found: "${membershipIdSelector}".`);
+        }
+        return { targets: [found], masterOnlyHost: null };
+      }
       if (groupSelector) {
-        const picked = findMembershipBySelector(state.memberships, groupSelector);
-        if (!picked) {
+        const hostReg = readHostsRegistry();
+        const qTrim = groupSelector.trim();
+        const qLow = qTrim.toLowerCase().replace(/\/+$/, '');
+        const isNumeric = /^\d+$/.test(qTrim);
+        const isUrl = /^https?:\/\//i.test(qTrim);
+        const matchedMemberships = findMatchingMemberships(state.memberships, groupSelector);
+        const isExactMembership = (m) =>
+          isNumeric ||
+          (isUrl && sameBoardUrl(m.url, qTrim)) ||
+          String(m.id || '').toLowerCase() === qLow ||
+          String(m.memberId || '').toLowerCase() === qLow ||
+          String(m.boardTitle || '').trim().toLowerCase() === qLow ||
+          String(m.memberName || '').trim().toLowerCase() === qLow ||
+          String(m.url || '').trim().toLowerCase().replace(/\/+$/, '') === qLow;
+        const matchedHosts = [];
+        if (isUrl) {
+          for (const h of hostReg.hosts) {
+            if (sameBoardUrl(h.url, groupSelector)) matchedHosts.push(h);
+          }
+        } else if (!memberOnly && (!isNumeric || matchedMemberships.length === 0)) {
+          const exactHost = resolveHostEntry(groupSelector);
+          if (exactHost) matchedHosts.push(exactHost);
+          for (const { entry: h } of findMatchingHostEntries(groupSelector)) {
+            if (!matchedHosts.some((x) => x.id === h.id)) matchedHosts.push(h);
+          }
+        }
+        const isExactHost = (h) =>
+          (isUrl && sameBoardUrl(h.url, qTrim)) ||
+          String(h.id || '').toLowerCase() === qLow ||
+          String(h.name || '').toLowerCase() === qLow ||
+          String(h.workerName || '').toLowerCase() === qLow ||
+          String(h.boardTitle || '').trim().toLowerCase() === qLow ||
+          String(h.url || '').trim().toLowerCase().replace(/\/+$/, '') === qLow;
+        const boundMatchedHosts = memberOnly
+          ? []
+          : matchedHosts.filter((h) => h?.url && h.adminKey && resolveBoardMaster({ url: h.url, reg: hostReg }).binding);
+        const anyExact = matchedMemberships.some(isExactMembership) || boundMatchedHosts.some(isExactHost);
+        const effMemberships = anyExact ? matchedMemberships.filter(isExactMembership) : matchedMemberships;
+        const effHosts = anyExact ? boundMatchedHosts.filter(isExactHost) : boundMatchedHosts;
+        const byUrl = new Map();
+        const ensureBucket = (rawUrl) => {
+          const key = safeNormUrl(rawUrl) || String(rawUrl || '').replace(/\/+$/, '');
+          if (!byUrl.has(key)) byUrl.set(key, { url: key, memberships: [], host: null });
+          return byUrl.get(key);
+        };
+        for (const m of effMemberships) {
+          if (m?.url) ensureBucket(m.url).memberships.push(m);
+        }
+        for (const h of effHosts) {
+          if (h?.url) ensureBucket(h.url).host = h;
+        }
+        if (byUrl.size === 0) {
+          if (matchedHosts.length > 1) throw new Error(formatHostSelectorError(groupSelector));
           throw new Error(`Joined family group not found: "${groupSelector}". Run "agy-family ls" to see joined groups.`);
         }
-        return [picked];
+        if (byUrl.size > 1) {
+          const lines = [...byUrl.values()].map((b, idx) => {
+            const roles = [];
+            if (b.host) roles.push(`托管宿主 ${b.host.id}`);
+            if (b.memberships.length > 0) {
+              roles.push(`成员 ${b.memberships.map((m) => m.memberName || m.id).join(', ')}`);
+            }
+            return `  [${idx + 1}] ${b.url} (${roles.join(' + ')})`;
+          });
+          throw new Error(
+            `匹配到多个不同看板的家庭组（"${groupSelector}"），请改用完整 URL（例如 --group <url>）：\n${lines.join('\n')}`,
+          );
+        }
+        const only = [...byUrl.values()][0];
+        return { targets: only.memberships, masterOnlyHost: only.memberships.length === 0 ? only.host : null };
       }
       if (dryRun) {
         const { membership } = await resolveDefaultJoinedMembership();
-        return [membership || readJsonSafe(clientConfigPath()) || {}];
+        return { targets: [membership || readJsonSafe(clientConfigPath()) || {}], masterOnlyHost: null };
       }
       const valid = state.memberships.filter((m) => m.url && m.token);
-      if (valid.length > 0) return valid;
-      return [getOrCreateClientConfig()];
+      if (valid.length > 0) return { targets: valid, masterOnlyHost: null };
+      return { targets: [getOrCreateClientConfig()], masterOnlyHost: null };
     };
 
     const runTick = async (isFirst) => {
       const forceProbeNow = Boolean(isFirst && refreshQuota && !noProbe && !dryRun);
       const requests = new Map();
-      const targets = await resolveSyncTargets();
-      const activeHost = readHostConfig();
-      const hasMasterHost = Boolean(readMasterConfig() && activeHost?.url && activeHost?.adminKey);
+      const { targets, masterOnlyHost, skipSilent } = await resolveSyncTargets();
+      if (skipSilent) return;
+      const hostReg = readHostsRegistry();
+      if (!dryRun && hostReg.hosts.length >= 2) {
+        const froze = withClientConfigLock(homedir(), () => freezeLegacyMasterIfAmbiguous({ hostCount: hostReg.hosts.length }));
+        if (froze && !quiet) {
+          console.warn('! Legacy master binding is ambiguous across multiple boards and was skipped. Run "agy-family master bind --group <group>".');
+        }
+      }
+      const candidateHosts = memberOnly
+        ? []
+        : masterOnlyHost
+          ? [masterOnlyHost]
+          : groupSelector
+            ? hostReg.hosts.filter((h) => targets.some((t) => sameBoardUrl(t?.url, h?.url)))
+            : hostReg.hosts;
+      const masterHosts = candidateHosts.filter(
+        (h) => h?.url && h.adminKey && resolveBoardMaster({ url: h.url, reg: hostReg }).binding,
+      );
       const hasMemberClient = targets.some((t) => Boolean(t?.url && t?.token));
-      const masterAppliesToSync =
-        hasMasterHost &&
-        (!groupSelector || targets.some((t) => sameBoardUrl(t?.url, activeHost?.url)));
+      const masterAppliesToSync = masterHosts.length > 0;
 
       if (!dryRun && masterAppliesToSync) {
-        try {
-          const result = await runMasterQuotaSync({ quiet, refresh: forceProbeNow, noProbe, requests });
-          if (!result && forceProbeNow && !watch) process.exitCode = 1;
-        } catch (err) {
-          if (forceProbeNow && !watch) process.exitCode = 1;
-          if (!quiet) console.error(`Master quota sync error: ${err.message}`);
+        for (const h of masterHosts) {
+          try {
+            const result = await runMasterQuotaSync({
+              quiet,
+              urlOverride: h.url,
+              adminKeyOverride: h.adminKey,
+              refresh: forceProbeNow,
+              noProbe,
+              requests,
+            });
+            if (!result && forceProbeNow && !watch) process.exitCode = 1;
+          } catch (err) {
+            if (forceProbeNow && !watch) process.exitCode = 1;
+            if (!quiet) console.error(`Master quota sync error (${h.id}): ${err.message}`);
+          }
         }
       }
       if (dryRun || hasMemberClient || !masterAppliesToSync) {
@@ -1108,7 +1785,7 @@ async function main() {
     }
     if (action === 'off' || action === 'uninstall' || action === 'remove') {
       const info = uninstallAntigravityIntegration();
-      const sl = !readMasterConfig() ? uninstallStatusLineTap() : { restored: false };
+      const sl = listMasterConfigs().length === 0 ? uninstallStatusLineTap() : { restored: false };
       console.log(
         `✓ Removed agy-family hook (${info.removedHook ? 'deleted' : 'not present'}) and /family skill (${info.removedSkill ? 'deleted' : 'not present'})${sl.restored ? '; restored previous statusLine' : ''}.`,
       );
@@ -1179,7 +1856,12 @@ async function main() {
     const { memberships } = readClientMemberships();
     if (!offline && !readRecentCliSession()) await readOfficialAgyLogin();
     const localAcct = readLocalActiveEmailHint();
-    const mCfg = readMasterConfig();
+    const allMasters = listMasterConfigs();
+    const activeHostForLs = resolveHostEntry('');
+    const activeMasterResolved = activeHostForLs?.url
+      ? resolveBoardMaster({ url: activeHostForLs.url, reg })
+      : resolveBoardMaster({ reg });
+    const mCfg = activeMasterResolved.binding;
     const hookSt = inspectAntigravityIntegration();
     const tapSt = inspectStatusLineTap();
 
@@ -1234,6 +1916,14 @@ async function main() {
               accountStatus: m.account_status || m.accountStatus || 'unbound',
             };
           }),
+          masterBinding: (() => {
+            const r = resolveBoardMaster({ url: h.url, reg });
+            if (r.binding) return { maskedEmail: formatMasterBindingLabel(r.binding, allMasters) };
+            if (r.status === 'ambiguous-legacy') {
+              return { ambiguous: true, maskedEmail: formatMasterBindingLabel(r.ambiguousBinding, allMasters) };
+            }
+            return null;
+          })(),
           masterSubscriptionQuota: overview?.masterSubscriptionQuota || null,
           fetchError,
         };
@@ -1305,7 +1995,7 @@ async function main() {
             joined: joinedInfo,
             joinedGroups: joinedInfos,
             masterBinding: mCfg
-              ? { maskedEmail: mCfg.maskedEmail || '', tapInstalled: tapSt.installed, tapChained: tapSt.chained }
+              ? { maskedEmail: formatMasterBindingLabel(mCfg, allMasters), tapInstalled: tapSt.installed, tapChained: tapSt.chained }
               : null,
             integrations: {
               hookEnabled: Boolean(hookSt.hookInstalled && hookSt.hookEnabled),
@@ -1353,6 +2043,11 @@ async function main() {
           .join(' · ');
         if (infra) console.log(`       部署   : ${infra}`);
         if (h.accessMode) console.log(`       权限   : ${accessModeLabel(h.accessMode)}`);
+        if (h.masterBinding) {
+          console.log(
+            `       主号绑 : ${h.masterBinding.ambiguous ? `${h.masterBinding.maskedEmail} (旧版待确认，不会自动投递)` : h.masterBinding.maskedEmail}`,
+          );
+        }
         const mqLine = formatMasterQuotaLine(h.masterSubscriptionQuota);
         if (mqLine) {
           const acctSuffix = h.masterSubscriptionQuota?.accountLabel
@@ -1421,14 +2116,20 @@ async function main() {
 
     console.log('\n⚙ 本地自动化:');
     console.log(`   /family 钩子 : ${hookSt.hookInstalled && hookSt.hookEnabled ? '已启用' : '未启用'}`);
-    const masterDisplay = mCfg?.emailAddress || mCfg?.maskedEmail || '已绑定';
-    const masterMatchNote =
-      mCfg?.emailHash && localAcct?.emailHash && mCfg.emailHash !== localAcct.emailHash
-        ? ` · 当前本机为 ${localAcct.email || localAcct.maskedEmail}（已隔离保护，不覆盖主号）`
-        : '';
-    console.log(
-      `   主号余量采集 : ${mCfg ? `${masterDisplay} · ${tapSt.installed ? (tapSt.chained ? '已激活 (与原状态栏链式共存)' : '已激活 (独立)') : '未安装 statusLine 钩子'}${masterMatchNote}` : '未绑定'}`,
-    );
+    const ambMasters = allMasters.filter((b) => isMasterBindingAmbiguous(b, reg.hosts.length));
+    const tapLabel = tapSt.installed ? (tapSt.chained ? '已激活 (与原状态栏链式共存)' : '已激活 (独立)') : '未安装 statusLine 钩子';
+    if (allMasters.length > 1 || (allMasters.length === 1 && !mCfg)) {
+      console.log(
+        `   主号余量采集 : ${allMasters.length} 条绑定${ambMasters.length ? `（含 ${ambMasters.length} 条旧版待确认）` : ''} · ${tapLabel}`,
+      );
+    } else {
+      const masterDisplay = mCfg ? formatMasterBindingLabel(mCfg, allMasters) : '已绑定';
+      const masterMatchNote =
+        mCfg?.emailHash && localAcct?.emailHash && mCfg.emailHash !== localAcct.emailHash
+          ? ` · 当前本机为 ${localAcct.email || localAcct.maskedEmail}（已隔离保护，不覆盖主号）`
+          : '';
+      console.log(`   主号余量采集 : ${mCfg ? `${masterDisplay} · ${tapLabel}${masterMatchNote}` : '未绑定'}`);
+    }
 
     console.log('\n快捷命令:');
     if (hostInfos.length > 1) {
@@ -1696,7 +2397,7 @@ async function main() {
       uninstallStatusLineTap();
     } catch {}
     try {
-      removeMasterConfig();
+      removeMasterConfig({ all: true });
     } catch {}
     const cfgDir = configBaseDir();
     const hadHosts = existsSync(hostConfigPath()) || existsSync(hostsRegistryPath());
@@ -1716,6 +2417,7 @@ async function main() {
       safeRm(hostConfigPath());
       safeRm(hostsRegistryPath());
     }
+    safeRm(join(cfgDir, 'hosts'), { recursive: true, force: true });
     const membershipsDir = join(cfgDir, 'memberships');
     if (existsSync(membershipsDir)) {
       try {
@@ -1750,6 +2452,7 @@ async function main() {
       'upload-lock.db',
       'client-config.lock.db',
       'quota-profiles.lock.db',
+      'quota-cache.lock.db',
       'sync-schedule.json',
       'cloud-quota-backoff.json',
       'quota-cache.json',
@@ -2065,6 +2768,9 @@ async function main() {
     }
     console.log(`  D1 DB      : ${res.databaseName} (${res.databaseId})`);
     console.log(`  Host Saved : ${res.hostConfigPath}`);
+    if (res.masterSync?.changed) {
+      withClientConfigLock(homedir(), () => printHostMasterSyncNotices(res.masterSync));
+    }
     if (res.pricingSync?.ok) {
       console.log(`  Pricing    : synced ${res.pricingSync.count} model rates from ${res.pricingSync.source}`);
     }
@@ -2108,13 +2814,25 @@ async function main() {
 
       if (bindMasterAfter) {
         console.log('');
-        const targetEmail = selfEmail || createdManager?.email_address || (await readOfficialAgyLogin()).email || readLocalActiveEmailHint()?.email || '';
+        const existingBound = resolveBoardMaster({ url: res.url }).binding;
+        const targetEmail =
+          selfEmail ||
+          createdManager?.email_address ||
+          existingBound?.emailAddress ||
+          (existingBound?.emailHash ? '' : (await readOfficialAgyLogin()).email || readLocalActiveEmailHint()?.email || '');
+        const targetHash =
+          !targetEmail && (createdManager?.expected_email_hash || existingBound?.emailHash || existingJoined?.expectedEmailHash)
+            ? createdManager?.expected_email_hash || existingBound?.emailHash || existingJoined?.expectedEmailHash
+            : '';
         await bindMasterAccountLocally({
           emailAddress: targetEmail,
+          emailHash: targetHash,
+          maskedEmail: existingBound?.maskedEmail || '',
           boundSource: targetEmail ? 'explicit' : 'local',
           boardMgr: createdManager,
           targetUrl: res.url,
           targetKey: res.adminKey,
+          hostId: res.id || '',
           probeLive: true,
           noHook,
         });
@@ -2164,7 +2882,7 @@ async function main() {
     const groupSelector = readFlag(args, '--group') || readFlag(args, '--host');
     const hostCfg = groupSelector ? resolveHostEntry(groupSelector) : resolveHostEntry('');
     if (groupSelector && !hostCfg) {
-      console.error(`Hosted family group not found: "${groupSelector}". Run "agy-family ls" to see all family groups.`);
+      console.error(formatHostSelectorError(groupSelector));
       process.exit(1);
     }
     const urlOverride = readFlag(args, '--url');
@@ -2234,49 +2952,223 @@ async function main() {
   }
 
   if (cmd === 'master') {
-    const action = (args[1] || 'status').toLowerCase();
-    const urlOverride = readFlag(args, '--url');
-    const adminKeyOverride = readFlag(args, '--admin-key');
-    const groupSelector = readFlag(args, '--group') || readFlag(args, '--host');
-    const host = groupSelector ? resolveHostEntry(groupSelector) : resolveHostEntry('');
+    const hasSubcommand = Boolean(args[1] && !args[1].startsWith('-'));
+    const action = (hasSubcommand ? args[1] : 'status').toLowerCase();
+    const actionArgs = args.slice(hasSubcommand ? 2 : 1);
+    const isUnlink = action === 'unlink' || action === 'remove' || action === 'clear';
+    const actionSchemas = {
+      unlink: { valueFlags: new Set(['--group', '--host', '--url']), boolFlags: new Set(['--legacy', '--all', '--quiet']) },
+      sync: { valueFlags: new Set(['--group', '--host', '--url', '--admin-key']), boolFlags: new Set(['--all', '--quiet', '--after-turn', '--no-probe', '--refresh']) },
+      bind: { valueFlags: new Set(['--group', '--host', '--url', '--admin-key', '--email']), boolFlags: new Set(['--force', '-f', '--no-hook', '--yes', '--no-wizard', '--no-probe', '--quiet']) },
+      status: { valueFlags: new Set(['--group', '--host', '--url', '--admin-key']), boolFlags: new Set(['--no-probe', '--quiet', '--json']) },
+      set: {
+        valueFlags: new Set(['--group', '--host', '--url', '--admin-key', '--gemini-5h', '--gemini-weekly', '--3p-5h', '--claude-5h', '--3p-weekly', '--claude-weekly', '--tier', '--label']),
+        boolFlags: new Set(['--quiet']),
+      },
+    };
+    const schemaKey = isUnlink ? 'unlink' : action;
+    const schema = actionSchemas[schemaKey];
+    let parsedAction;
+    let groupSelector = '';
+    let adminKeyOverride = '';
+    let explicitEmailFlag = '';
+    const urlOverrides = [];
+    try {
+      if (!schema) {
+        throw new Error(`Unknown "master" subcommand "${args[1]}". Expected one of: status, bind, sync, set, unlink.`);
+      }
+      parsedAction = validateCommandArgs(actionArgs, { ...schema, command: `master ${schemaKey}` });
+      if (!isUnlink && parsedAction.positional.length > 0) {
+        throw new Error(`Unexpected argument "${parsedAction.positional[0]}" for "master ${schemaKey}". Use --group <group> or --url <url>.`);
+      }
+      if (parsedAction.positional.some((p) => !String(p).trim())) {
+        throw new Error(`Empty positional argument is not allowed for "master ${schemaKey}".`);
+      }
+      groupSelector = readSingleParsedFlag(parsedAction, ['--group', '--host'], '--group/--host');
+      adminKeyOverride = readSingleParsedFlag(parsedAction, ['--admin-key'], '--admin-key');
+      if (schemaKey === 'bind') explicitEmailFlag = readSingleParsedFlag(parsedAction, ['--email'], '--email');
+      const rawUrlOverrides = parsedAction.values.get('--url') || [];
+      for (const rawU of rawUrlOverrides) {
+        urlOverrides.push(normalizeBaseUrl(rawU));
+      }
+      if (urlOverrides.length > 1 && action !== 'sync') {
+        const uniqueUrls = [...new Set(urlOverrides)];
+        if (uniqueUrls.length > 1) {
+          throw new Error('Conflicting options: multiple --url flags are only supported with "agy-family master sync".');
+        }
+        urlOverrides.length = 1;
+      }
+    } catch (err) {
+      console.error(`Error: ${err.message}`);
+      process.exit(1);
+    }
+    const isQuiet = parsedAction.bools.has('--quiet');
+    const isAfterTurn = parsedAction.bools.has('--after-turn');
+    const isNoProbe = parsedAction.bools.has('--no-probe');
+    const urlOverride = urlOverrides[0] || '';
+    if (groupSelector && urlOverrides.length > 1) {
+      console.error('Error: Cannot combine --group with multiple --url flags.');
+      process.exit(1);
+    }
+    const hostReg = readHostsRegistry();
+    const host = groupSelector
+      ? resolveHostEntry(groupSelector)
+      : urlOverride
+        ? hostReg.hosts.find((h) => sameBoardUrl(h.url, urlOverride)) || null
+        : resolveHostEntry('');
     if (groupSelector && !host) {
-      console.error(`Hosted family group not found: "${groupSelector}". Run "agy-family ls" to see all family groups.`);
+      console.error(formatHostSelectorError(groupSelector));
+      process.exit(1);
+    }
+    if (groupSelector && urlOverride && host?.url && !sameBoardUrl(host.url, urlOverride)) {
+      console.error(
+        `Conflicting target options: --group "${groupSelector}" resolves to ${host.url}, which differs from --url ${urlOverride}. Specify only one target.`,
+      );
       process.exit(1);
     }
     const targetUrl = urlOverride || host?.url || '';
+    const targetLabel = host?.id || targetUrl;
     const targetKey = adminKeyOverride || savedBoardCredentials(targetUrl, { host }).adminKey;
 
-    if (action === 'unlink' || action === 'remove' || action === 'clear') {
-      const { memberships } = readClientMemberships();
-      const master = readMasterConfig();
-      const hasMembers = memberships.length > 0;
-      if (master?.installedStop) configureMasterStopHook({ remove: true });
-      const sl = !hasMembers && uninstallStatusLineTap();
-      const hash = normalizeSha256Hex(master?.emailHash);
-      if (hash && !memberships.some(m => normalizeSha256Hex(m.expectedEmailHash) === hash)) {
-        removeQuotaProfile({ emailHash: hash });
+    if (isUnlink) {
+      const unlinkPos = parsedAction.positional;
+      const unlinkAll = parsedAction.bools.has('--all');
+      const hasExplicitTarget = Boolean(groupSelector || urlOverride);
+      const hasPosLegacy = unlinkPos.length === 1 && unlinkPos[0].trim().toLowerCase() === 'legacy';
+      const invalidPos = unlinkPos.filter((p) => p.trim().toLowerCase() !== 'legacy');
+      if (invalidPos.length > 0 || unlinkPos.length > 1 || (hasPosLegacy && hasExplicitTarget)) {
+        console.error(
+          `Error: Unexpected argument "${invalidPos[0] || unlinkPos[1] || unlinkPos[0]}". Use --group <group>, --url <url>, --legacy, or --all.`,
+        );
+        process.exit(1);
       }
-      const removed = removeMasterConfig();
-      console.log(`✓ Local master subscription binding: ${removed ? 'removed' : 'not configured'}.`);
-      if (sl.restored) {
-        console.log(`✓ Antigravity statusLine: ${sl.hadChained ? 'restored previous statusLine command' : 'removed capture hook'}.`);
+      const unlinkLegacy = parsedAction.bools.has('--legacy') || hasPosLegacy;
+      if ([hasExplicitTarget, unlinkLegacy, unlinkAll].filter(Boolean).length > 1) {
+        console.error('Error: Conflicting target options for "master unlink". Specify only one of --group/--url, --legacy, or --all.');
+        process.exit(1);
+      }
+      const unlinkOutcome = runMasterLocalCommit({
+        home: homedir(),
+        prepare: () => {
+          const curHostReg = readHostsRegistry();
+          const curActiveHost = resolveHostEntry('');
+          const curActiveUrl = curActiveHost?.url || '';
+          const curReg = readMasterRegistry();
+          const allMasters = curReg.bindings;
+          if (allMasters.length === 0) {
+            removeMasterConfig({ all: true, keepQuotaCache: true });
+            return { skip: true, result: { empty: true } };
+          }
+          const sole = allMasters.length === 1 ? allMasters[0] : null;
+          const singleDoesNotMatchActive = Boolean(
+            sole &&
+              (isMasterBindingAmbiguous(sole, curHostReg.hosts.length) ||
+                (curHostReg.hosts.length >= 1 &&
+                  (!curActiveUrl || (sole.url && !sameBoardUrl(sole.url, curActiveUrl))))),
+          );
+          if (!unlinkAll && !unlinkLegacy && !hasExplicitTarget && (allMasters.length > 1 || singleDoesNotMatchActive)) {
+            return { skip: true, result: { needExplicit: true, allMasters, curActiveId: curActiveHost?.id || '' } };
+          }
+          let mode = 'none';
+          let removedEntries = [];
+          let removeUrl = '';
+          if (unlinkAll || (!hasExplicitTarget && !unlinkLegacy && curReg.bindings.length <= 1)) {
+            mode = 'all';
+            removedEntries = [...curReg.bindings];
+          } else if (unlinkLegacy) {
+            mode = 'legacy';
+            removedEntries = curReg.bindings.filter((b) => !b.url);
+          } else {
+            removeUrl = safeNormUrl(targetUrl) || targetUrl;
+            const resolvedUnlink = resolveBoardMaster({ url: removeUrl, reg: curHostReg });
+            if (resolvedUnlink.status === 'pinned') {
+              mode = 'pinned';
+              removedEntries = [resolvedUnlink.binding];
+            } else if (resolvedUnlink.status === 'implicit-single') {
+              mode = 'implicit';
+              removedEntries = [resolvedUnlink.binding];
+            } else if (resolvedUnlink.status === 'ambiguous-legacy') {
+              return { skip: true, result: { removed: false, removedEntries: [], ambiguousOnly: true, authCleanup: null } };
+            }
+          }
+          const needsCleanup = removedEntries.some((b) => normalizeSha256Hex(b?.emailHash));
+          return { needsCleanup, mode, removedEntries, removeUrl, curActiveUrl, installedStop: curReg.installedStop };
+        },
+        commit: (plan, markMutated) => {
+          let removed = false;
+          if (plan.mode !== 'none') markMutated();
+          if (plan.mode === 'all') {
+            removed = removeMasterConfig({ all: true, keepQuotaCache: true });
+          } else if (plan.mode === 'legacy') {
+            removed = removeMasterConfig({ legacy: true, keepQuotaCache: true, activeUrl: plan.curActiveUrl });
+          } else if (plan.mode === 'pinned') {
+            removed = removeMasterConfig({ url: plan.removeUrl, keepQuotaCache: true, activeUrl: plan.curActiveUrl });
+          } else if (plan.mode === 'implicit') {
+            removed = removeMasterConfig({ implicit: true, keepQuotaCache: true, activeUrl: plan.curActiveUrl });
+          }
+          const authCleanup = cleanupUnreferencedMasterAuth({
+            removedHashes: plan.removedEntries.map((b) => b.emailHash),
+            hadInstalledStop: plan.installedStop,
+          });
+          return { removed, removedEntries: plan.removedEntries, ambiguousOnly: false, authCleanup };
+        },
+      });
+      if (unlinkOutcome.empty) {
+        console.log('✓ Local master subscription binding: not configured.');
+        return;
+      }
+      if (unlinkOutcome.needExplicit) {
+        const list = unlinkOutcome.allMasters;
+        const reason =
+          list.length > 1
+            ? `This device has ${list.length} master bindings.`
+            : `The active board (${unlinkOutcome.curActiveId || 'none'}) has no master binding; the only saved binding belongs to another board or is unassigned.`;
+        console.error(`${reason} Specify --group <group>, "legacy", or "--all":`);
+        list.forEach((b, idx) => {
+          const where = b.url ? `${b.hostId || b.url} — ${b.url}` : 'legacy (unassigned)';
+          console.error(`  [${idx + 1}] ${formatMasterBindingLabel(b, list)} -> ${where}`);
+        });
+        console.error('\nExamples:\n  agy-family master unlink --group <group>\n  agy-family master unlink legacy\n  agy-family master unlink --all');
+        process.exit(1);
+      }
+      if (unlinkOutcome.ambiguousOnly) {
+        console.error(
+          'Legacy master binding is ambiguous and cannot be removed by --group. Run "agy-family master unlink legacy" or "--all".',
+        );
+        process.exit(1);
+      }
+      const { removed, removedEntries, authCleanup } = unlinkOutcome;
+      const targetDesc =
+        removed && removedEntries.length === 1
+          ? ` (${removedEntries[0].hostId || removedEntries[0].url || 'legacy'})`
+          : '';
+      const suffix = authCleanup.remainingMasterCount > 0 ? ` (${authCleanup.remainingMasterCount} binding(s) remaining)` : '';
+      console.log(`✓ Local master subscription binding: ${removed ? `removed${targetDesc}${suffix}` : 'no matching binding'}.`);
+      if (authCleanup.preserved.length > 0) {
+        console.log('ℹ Preserved local quota authorization(s) still referenced by another binding or joined membership.');
+      }
+      if (authCleanup.statusLine.restored) {
+        console.log(`✓ Antigravity statusLine: ${authCleanup.statusLine.hadChained ? 'restored previous statusLine command' : 'removed capture hook'}.`);
       }
       return;
     }
 
-    if (urlOverride && !targetKey) throw new Error('No admin key for this board. Link it or pass --admin-key.');
+    if (urlOverride && !targetKey && !(action === 'sync' && urlOverrides.length > 1)) {
+      if (action === 'sync' && isQuiet && (isAfterTurn || isNoProbe)) return;
+      throw new Error('No admin key for this board. Link it or pass --admin-key.');
+    }
 
     if (action === 'set') {
       if (!targetUrl || !targetKey) {
         console.error('No hosted board configured. Run "agy-family host link --url <...> --admin-key <...>" or pass --url and --admin-key.');
         process.exit(1);
       }
-      const g5 = readFlag(args, '--gemini-5h');
-      const gw = readFlag(args, '--gemini-weekly');
-      const tp5 = readFlag(args, '--3p-5h') || readFlag(args, '--claude-5h');
-      const tpw = readFlag(args, '--3p-weekly') || readFlag(args, '--claude-weekly');
-      const tier = readFlag(args, '--tier') || 'Google AI Ultra';
-      const label = readFlag(args, '--label') || '';
+      const g5 = readSingleParsedFlag(parsedAction, '--gemini-5h');
+      const gw = readSingleParsedFlag(parsedAction, '--gemini-weekly');
+      const tp5 = readSingleParsedFlag(parsedAction, ['--3p-5h', '--claude-5h'], '--3p-5h/--claude-5h');
+      const tpw = readSingleParsedFlag(parsedAction, ['--3p-weekly', '--claude-weekly'], '--3p-weekly/--claude-weekly');
+      const tier = readSingleParsedFlag(parsedAction, '--tier', '--tier', { trim: false }) || 'Google AI Ultra';
+      const label = readSingleParsedFlag(parsedAction, '--label', '--label', { trim: false }) || '';
       const payload = {
         planTier: normalizePlanTier(tier),
         accountLabel: label,
@@ -2293,36 +3185,156 @@ async function main() {
     }
 
     if (action === 'sync') {
-      const afterTurn = args.includes('--after-turn');
+      const afterTurn = isAfterTurn;
+      const syncAll = parsedAction.bools.has('--all');
+      const noProbe = isNoProbe;
+      if (syncAll && (groupSelector || urlOverrides.length > 0)) {
+        console.error('Error: Conflicting target options for "master sync". Do not combine --all with --group or --url.');
+        process.exit(1);
+      }
       if (afterTurn && !inspectAntigravityIntegration().hookEnabled) return;
+
+      if (urlOverrides.length > 1) {
+        const requests = new Map();
+        const silentDetachedBatch = isQuiet && (afterTurn || noProbe);
+        let failed = false;
+        for (const u of urlOverrides) {
+          const matched = hostReg.hosts.find((h) => sameBoardUrl(h.url, u)) || null;
+          const key = matched?.adminKey || '';
+          if (!key) {
+            if (!silentDetachedBatch) {
+              failed = true;
+              if (!isQuiet) console.error(`[${u}] No admin key for this board.`);
+            }
+            continue;
+          }
+          const resolvedItem = resolveBoardMaster({ url: u, reg: hostReg });
+          if (!resolvedItem.binding) {
+            if (!silentDetachedBatch) {
+              failed = true;
+              if (!isQuiet) console.error(`[${matched?.id || u}] No master account bound.`);
+            }
+            continue;
+          }
+          try {
+            const res = await runMasterQuotaSync({
+              quiet: isQuiet,
+              urlOverride: u,
+              adminKeyOverride: key,
+              refresh: !afterTurn && !noProbe,
+              automatic: afterTurn,
+              noProbe,
+              requests,
+            });
+            if (!res && !silentDetachedBatch) failed = true;
+          } catch (err) {
+            if (!silentDetachedBatch) failed = true;
+            if (!isQuiet) console.error(`[${matched?.id || u}] Master quota sync error: ${err.message}`);
+          }
+        }
+        if (failed) process.exit(1);
+        return;
+      }
+
+      if (syncAll) {
+        if (hostReg.hosts.length >= 2) {
+          withClientConfigLock(homedir(), () => freezeLegacyMasterIfAmbiguous({ hostCount: hostReg.hosts.length }));
+        }
+        const boundHosts = hostReg.hosts.filter(
+          (h) => h?.url && h.adminKey && resolveBoardMaster({ url: h.url, reg: hostReg }).binding,
+        );
+        if (boundHosts.length === 0) {
+          if (!isQuiet) console.error('No hosted board has a master account bound yet. Run "agy-family master bind --group <group>".');
+          process.exit(1);
+        }
+        const requests = new Map();
+        let failed = false;
+        for (const h of boundHosts) {
+          try {
+            const res = await runMasterQuotaSync({
+              quiet: isQuiet,
+              urlOverride: h.url,
+              adminKeyOverride: h.adminKey,
+              refresh: !afterTurn && !noProbe,
+              automatic: afterTurn,
+              noProbe,
+              requests,
+            });
+            if (!res) failed = true;
+          } catch (err) {
+            failed = true;
+            if (!isQuiet) console.error(`[${h.id}] Master quota sync error: ${err.message}`);
+          }
+        }
+        if (failed) process.exit(1);
+        return;
+      }
+
       if (!targetUrl || !targetKey) {
+        if (isQuiet) return;
         console.error('No hosted board configured. Run "agy-family deploy" or "agy-family host link --url <...> --admin-key <...>".');
         process.exit(1);
       }
-      const mCfg = readMasterConfig();
-      if (!mCfg) {
-        console.error('No master account bound yet. Run "agy-family master bind".');
+      const resolved = resolveBoardMaster({ url: targetUrl, reg: hostReg });
+      const silentDetached = isQuiet && (afterTurn || noProbe);
+      if (resolved.status === 'ambiguous-legacy') {
+        if (hostReg.hosts.length >= 2) {
+          withClientConfigLock(homedir(), () => freezeLegacyMasterIfAmbiguous({ hostCount: hostReg.hosts.length }));
+        }
+        if (silentDetached) return;
+        if (!isQuiet) {
+          console.error(
+            `Legacy master binding is ambiguous and will not be sent to "${targetLabel}". Run "agy-family master bind --group ${host?.id || '<group>'}" to assign it, or "agy-family master unlink legacy" to clear it.`,
+          );
+        }
+        process.exit(1);
+      }
+      if (!resolved.binding) {
+        if (silentDetached) return;
+        if (!isQuiet) {
+          console.error(
+            `No master account bound for "${targetLabel}". Run "agy-family master bind${host?.id ? ` --group ${host.id}` : targetUrl ? ` --url ${targetUrl}` : ''}".`,
+          );
+        }
         process.exit(1);
       }
       const res = await runMasterQuotaSync({
-        quiet: args.includes('--quiet'),
+        quiet: isQuiet,
         urlOverride: targetUrl,
         adminKeyOverride: targetKey,
-        refresh: !afterTurn && !args.includes('--no-probe'),
+        explicitAdminKey: Boolean(adminKeyOverride),
+        refresh: !afterTurn && !noProbe,
         automatic: afterTurn,
-        noProbe: args.includes('--no-probe'),
+        noProbe,
       });
       if (!res) process.exit(1);
+      if (!groupSelector && !urlOverride && !isQuiet) {
+        const otherBound = hostReg.hosts.filter(
+          (h) =>
+            h?.url &&
+            !sameBoardUrl(h.url, targetUrl) &&
+            h.adminKey &&
+            resolveBoardMaster({ url: h.url, reg: hostReg }).binding,
+        ).length;
+        if (otherBound > 0) {
+          console.log(`ℹ 另有 ${otherBound} 个已绑定看板未同步；如需全部同步请运行 agy-family master sync --all。`);
+        }
+      }
       return;
     }
 
     if (action === 'bind') {
-      const explicitEmail = readFlag(args, '--email').trim().toLowerCase();
+      const explicitEmail = explicitEmailFlag.toLowerCase();
       let emailHash = '';
       let emailAddress = '';
       let maskedEmail = '';
       let boundSource = '';
       let boardMgr = null;
+
+      const initialSnapshot = withClientConfigLock(homedir(), () => ({
+        hostsReg: readHostsRegistry(),
+        masterReg: readMasterRegistry(),
+      }));
 
       if (targetUrl && targetKey) {
         try {
@@ -2338,7 +3350,7 @@ async function main() {
         emailAddress = explicitEmail;
         maskedEmail = maskEmailHint(explicitEmail);
         boundSource = 'explicit';
-      } else if (process.stdin.isTTY && process.stdout.isTTY && !args.includes('--yes') && !args.includes('--no-wizard')) {
+      } else if (process.stdin.isTTY && process.stdout.isTTY && !parsedAction.bools.has('--yes') && !parsedAction.bools.has('--no-wizard')) {
         const localCandidates = await discoverLocalAccountCandidates({ officialEmail: (await readOfficialAgyLogin()).email });
         const merged = [];
         const seen = new Set();
@@ -2405,27 +3417,39 @@ async function main() {
         boardMgr,
         targetUrl,
         targetKey,
+        explicitAdminKey: Boolean(adminKeyOverride),
+        hostId: host?.id || '',
+        force: parsedAction.bools.has('--force') || parsedAction.bools.has('-f'),
         probeLive: true,
-        noHook: args.includes('--no-hook'),
+        noHook: parsedAction.bools.has('--no-hook'),
+        initialSnapshot,
       });
       return;
     }
 
     // Default: `agy-family master status`
-    const mCfg = readMasterConfig();
+    const allMasters = listMasterConfigs();
+    const resolvedStatus = targetUrl
+      ? resolveBoardMaster({ url: targetUrl, reg: hostReg })
+      : resolveBoardMaster({ reg: hostReg });
+    const mCfg = resolvedStatus.binding;
     const tapStatus = inspectStatusLineTap();
-    const official = args.includes('--no-probe') ? null : await readOfficialAgyLogin();
+    const official = isNoProbe ? null : await readOfficialAgyLogin();
     const localNow = readLocalActiveEmailHint();
     const boundHash = normalizeSha256Hex(mCfg?.emailHash);
     const profiles = listQuotaProfiles();
     const { memberships } = readClientMemberships();
-    const member = !boundHash && (memberships.find(m => m.expectedEmailHash && m.expectedEmailHash === localNow?.emailHash) ||
-      memberships.find(m => profiles.some(p => p.emailHash === m.expectedEmailHash)));
+    const scopedMemberships = targetUrl ? memberships.filter((m) => sameBoardUrl(m.url, targetUrl)) : memberships;
+    const member =
+      !boundHash &&
+      resolvedStatus.status !== 'ambiguous-legacy' &&
+      (scopedMemberships.find((m) => m.expectedEmailHash && m.expectedEmailHash === localNow?.emailHash) ||
+        scopedMemberships.find((m) => profiles.some((p) => p.emailHash === m.expectedEmailHash)));
     const expectedEmailHash = boundHash || member?.expectedEmailHash;
     console.log('Subscription Quota Status:');
     let verifiedProfile = false;
     for (const saved of profiles) {
-      const account = args.includes('--no-probe') ? null : await readQuotaProfileLogin({ expectedEmailHash: saved.emailHash });
+      const account = isNoProbe ? null : await readQuotaProfileLogin({ expectedEmailHash: saved.emailHash });
       if (account?.emailHash && (!expectedEmailHash || account.emailHash === expectedEmailHash)) verifiedProfile = true;
       const status = !account ? 'saved' : account.emailHash ? 'verified' : account.reason + ' (run "agy-family login --status")';
       console.log(`  Independent   : ${saved.maskedEmail} · ${status}`);
@@ -2437,10 +3461,16 @@ async function main() {
       console.log(`  Official agy  : ${state}`);
     }
     if (mCfg) {
-      console.log(`  Bound Account : ${mCfg.maskedEmail || maskEmailHint(mCfg.emailAddress) || 'hash only'}`);
+      console.log(`  Bound Account : ${formatMasterBindingLabel(mCfg, allMasters)}`);
+      if (targetLabel || mCfg.url) console.log(`  Target Board  : ${targetLabel || mCfg.hostId || mCfg.url}`);
       console.log(`  Config File   : ${masterConfigPath()}`);
-    } else if (!member) {
-      console.log('  Bound Account : none. To bind a manager, run "agy-family master bind".');
+    } else if (resolvedStatus.status === 'ambiguous-legacy') {
+      const ambLabel = formatMasterBindingLabel(resolvedStatus.ambiguousBinding, allMasters);
+      console.log(`  Bound Account : ambiguous legacy (${ambLabel}) — run "agy-family master bind${host?.id ? ` --group ${host.id}` : ''}" or "agy-family master unlink legacy".`);
+      if (targetLabel) console.log(`  Target Board  : ${targetLabel}`);
+      console.log(`  Config File   : ${masterConfigPath()}`);
+    } else if (!member || groupSelector || urlOverride || host) {
+      console.log(`  Bound Account : none${targetLabel ? ` (for ${targetLabel})` : ''}. To bind a manager, run "agy-family master bind${host?.id ? ` --group ${host.id}` : ''}".`);
     }
     if (localNow) {
       const match = member ? (member.expectedEmailHash === localNow.emailHash ? 'member' : 'different from member')
@@ -2479,6 +3509,28 @@ async function main() {
         }
       } catch (err) {
         console.log(`  Live Board    : unreachable (${err.message})`);
+      }
+    }
+    const unregisteredMasters = allMasters.filter(
+      (b) => b.url && !hostReg.hosts.some((h) => h.url && sameBoardUrl(h.url, b.url)),
+    );
+    if (!groupSelector && !urlOverride && (hostReg.hosts.length + unregisteredMasters.length > 1 || allMasters.length > 1 || unregisteredMasters.length > 0)) {
+      console.log('  All Bindings  :');
+      for (const h of hostReg.hosts) {
+        const r = resolveBoardMaster({ url: h.url, reg: hostReg });
+        const tag = h.id === hostReg.active ? ' [active]' : '';
+        const lbl = r.binding
+          ? formatMasterBindingLabel(r.binding, allMasters)
+          : r.status === 'ambiguous-legacy'
+            ? `ambiguous legacy (${formatMasterBindingLabel(r.ambiguousBinding, allMasters)})`
+            : 'unbound';
+        console.log(`    ${h.id}${tag} -> ${lbl}`);
+      }
+      for (const b of unregisteredMasters) {
+        console.log(`    ${b.hostId || b.url} (unlinked) -> ${formatMasterBindingLabel(b, allMasters)}`);
+      }
+      for (const b of allMasters.filter((x) => !x.url && x.ambiguous)) {
+        console.log(`    legacy (unassigned) -> ${formatMasterBindingLabel(b, allMasters)}`);
       }
     }
     return;
@@ -2527,7 +3579,7 @@ async function main() {
       }
       const switched = setActiveHost(selector);
       if (!switched) {
-        console.error(`Hosted family group not found: "${selector}". Run "agy-family host ls" to view saved family groups.`);
+        console.error(formatHostSelectorError(selector));
         process.exit(1);
       }
       console.log(`✓ Switched active family group -> ${switched.entry.id} (${switched.entry.boardTitle || 'Antigravity 家庭组'})`);
@@ -2535,52 +3587,169 @@ async function main() {
       return;
     }
     if (action === 'link') {
-      const url = readFlag(args, '--url').replace(/\/+$/, '');
-      const adminKey = readFlag(args, '--admin-key');
-      if (!url || !adminKey) {
+      const parsedLink = validateCommandArgs(args.slice(2), {
+        valueFlags: new Set(['--url', '--admin-key', '--name', '--db-name', '--db-id', '--title']),
+        boolFlags: new Set(['--force', '-f']),
+        command: 'host link',
+      });
+      if (parsedLink.positional.length > 0) {
+        throw new Error(`Unexpected argument "${parsedLink.positional[0]}" for "host link". Use --url, --admin-key, and --name.`);
+      }
+      const rawUrl = readSingleParsedFlag(parsedLink, '--url');
+      const adminKey = readSingleParsedFlag(parsedLink, '--admin-key');
+      if (!rawUrl || !adminKey) {
         console.error(
-          'Usage: agy-family host link --url <https://...> --admin-key <adm_...> [--name <alias>] [--db-name <db>] [--db-id <uuid>] [--title <title>]',
+          'Usage: agy-family host link --url <https://...> --admin-key <adm_...> [--name <alias>] [--force] [--db-name <db>] [--db-id <uuid>] [--title <title>]',
         );
         process.exit(1);
       }
-      const explicitName = readFlag(args, '--name');
-      const existing = resolveHostEntry(explicitName || url) || {};
-      const entryId = explicitName ? sanitizeWorkerName(explicitName) : deriveHostEntryId({ ...existing, url });
-      const workerName = explicitName
-        ? sanitizeWorkerName(explicitName)
-        : existing.workerName || (url.includes('.workers.dev') ? entryId : '');
-      const databaseName = readFlag(args, '--db-name') || existing.databaseName || (workerName ? `${workerName}-db` : '');
-      const databaseId = readFlag(args, '--db-id') || existing.databaseId || '';
-      const boardTitle = readFlag(args, '--title') || existing.boardTitle || 'Antigravity 家庭组';
-      const saved = upsertHostEntry(
-        {
-          id: entryId,
-          name: entryId,
-          provider: url.includes('.workers.dev') || databaseId ? 'cloudflare' : 'self-hosted',
-          ...(workerName ? { workerName } : {}),
-          ...(databaseName ? { databaseName } : {}),
-          ...(databaseId ? { databaseId } : {}),
-          url,
-          adminKey,
-          boardTitle,
-          version: CLI_VERSION,
-          linkedAt: Date.now(),
+      const url = normalizeBaseUrl(rawUrl);
+      const explicitName = readSingleParsedFlag(parsedLink, '--name');
+      const forceLink = parsedLink.bools.has('--force') || parsedLink.bools.has('-f');
+      const databaseNameFlag = readSingleParsedFlag(parsedLink, '--db-name');
+      const databaseIdFlag = readSingleParsedFlag(parsedLink, '--db-id');
+      const boardTitleFlag = readSingleParsedFlag(parsedLink, '--title', '--title', { trim: false });
+      let collidedAuto = null;
+      const saved = runMasterLocalCommit({
+        home: homedir(),
+        prepare: () => {
+          const reg = readHostsRegistry();
+          let entryId;
+          let existing = {};
+          let existingByName = null;
+          let isReplacingByName = false;
+          if (explicitName) {
+            entryId = sanitizeWorkerName(explicitName);
+            existingByName = reg.hosts.find((h) => h.id === entryId || h.workerName === entryId) || null;
+            const existingByUrl = reg.hosts.find((h) => h.url && sameBoardUrl(h.url, url)) || null;
+            if (existingByUrl && existingByName && existingByUrl !== existingByName) {
+              const err = new Error(
+                `Cannot link "${entryId}" to ${url}: URL is already registered under "${existingByUrl.id}". Unlink or rename one first.`,
+              );
+              err.code = 'HOST_DUPLICATE_URL';
+              throw err;
+            }
+            if (existingByName && existingByName.url && !sameBoardUrl(existingByName.url, url) && !forceLink) {
+              throw new Error(
+                `别名 "${entryId}" 已指向 ${existingByName.url}。如确认替换请追加 --force（会同时移除旧网址的主号关联），或改用其他 --name。`,
+              );
+            }
+            isReplacingByName = Boolean(existingByName && existingByName.url && !sameBoardUrl(existingByName.url, url));
+            existing = isReplacingByName ? {} : existingByName || existingByUrl || {};
+          } else {
+            const existingByUrl = reg.hosts.find((h) => sameBoardUrl(h.url, url)) || null;
+            if (existingByUrl) {
+              existing = existingByUrl;
+              entryId = existingByUrl.id;
+            } else {
+              const derived = deriveUniqueHostEntryId({ url }, reg.hosts);
+              entryId = derived.id;
+              if (derived.collided) collidedAuto = derived;
+            }
+          }
+          const needsCleanup = Boolean(
+            isReplacingByName &&
+              existingByName?.url &&
+              listMasterConfigs().some(
+                (b) => normalizeSha256Hex(b?.emailHash) && (!b.url || sameBoardUrl(b.url, existingByName.url)),
+              ),
+          );
+          return { needsCleanup, entryId, existing };
         },
-        { setActive: true },
-      );
-      console.log(`✓ Linked hosted board "${saved.entry.id}" -> ${url}`);
+        commit: ({ entryId, existing }, markMutated) => {
+          const workerName = explicitName
+            ? sanitizeWorkerName(explicitName)
+            : existing.workerName || (url.includes('.workers.dev') ? entryId : '');
+          const databaseName = databaseNameFlag || existing.databaseName || (workerName ? `${workerName}-db` : '');
+          const databaseId = databaseIdFlag || existing.databaseId || '';
+          const boardTitle = boardTitleFlag || existing.boardTitle || 'Antigravity 家庭组';
+          markMutated();
+          const up = upsertHostEntry(
+            {
+              id: entryId,
+              name: entryId,
+              provider: url.includes('.workers.dev') || databaseId ? 'cloudflare' : 'self-hosted',
+              ...(workerName ? { workerName } : {}),
+              ...(databaseName ? { databaseName } : {}),
+              ...(databaseId ? { databaseId } : {}),
+              url,
+              adminKey,
+              boardTitle,
+              version: CLI_VERSION,
+              linkedAt: Date.now(),
+            },
+            { setActive: true },
+          );
+          // Run master cleanup inside the same pre-locked commit so no concurrent join/bind/lock races occur.
+          console.log(`✓ Linked hosted board "${up.entry.id}" -> ${url}`);
+          if (collidedAuto) {
+            console.log(
+              `ℹ 名称 "${collidedAuto.base}" 已被其他看板占用，已自动保存为 "${collidedAuto.id}"（可用 --name 指定易读别名）。`,
+            );
+          }
+          printHostMasterSyncNotices(up.masterSync, { hostLabel: up.replacedUrl || '' });
+          return up;
+        },
+      });
       console.log(`  Saved to : ${saved.hostsRegistryPath} (chmod 600, active)`);
       console.log('  You can now run "agy-family ls", "agy-family open", or "agy-family invite <name>".');
       return;
     }
     if (action === 'unlink' || action === 'remove') {
-      const selector = args[2] && !args[2].startsWith('--') ? args[2] : '';
-      const res = removeHostEntry(selector);
+      const parsedUnlink = validateCommandArgs(args.slice(2), {
+        valueFlags: new Set(['--group', '--host']),
+        boolFlags: new Set(),
+        command: 'host unlink',
+      });
+      const huPos = parsedUnlink.positional;
+      const groupFlag = readSingleParsedFlag(parsedUnlink, ['--group', '--host'], '--group/--host');
+      if (huPos.some((p) => !String(p).trim())) {
+        console.error('Error: Target group name for "host unlink" cannot be empty.');
+        process.exit(1);
+      }
+      if ((groupFlag && huPos.length > 0) || huPos.length > 1) {
+        console.error('Error: Too many arguments for "host unlink". Specify a single group name or --group <group>.');
+        process.exit(1);
+      }
+      const selector = groupFlag || huPos[0] || '';
+      const res = runMasterLocalCommit({
+        home: homedir(),
+        prepare: () => {
+          const reg = readHostsRegistry();
+          if (reg.hosts.length === 0) return { needsCleanup: false };
+          const target = resolveHostEntry(selector);
+          if (!target) {
+            return {
+              skip: true,
+              result: {
+                removed: null,
+                nextActive: resolveHostEntry(''),
+                remaining: reg.hosts.length,
+                masterSync: { changed: false, removed: null, markedAmbiguous: null },
+              },
+            };
+          }
+          const needsCleanup = Boolean(
+            target.url &&
+              listMasterConfigs().some(
+                (b) => normalizeSha256Hex(b?.emailHash) && (!b.url || sameBoardUrl(b.url, target.url)),
+              ),
+          );
+          return { needsCleanup };
+        },
+        commit: (_plan, markMutated) => {
+          markMutated();
+          const removedRes = removeHostEntry(selector);
+          if (!removedRes.removed) return removedRes;
+          console.log(`✓ Unlinked hosted family group "${removedRes.removed.id}"${removedRes.removed.url ? ` (${removedRes.removed.url})` : ''}.`);
+          printHostMasterSyncNotices(removedRes.masterSync, { hostLabel: removedRes.removed.id });
+          return removedRes;
+        },
+      });
       if (!res.removed) {
-        console.log(selector ? `Hosted family group not found: "${selector}".` : 'Local host config: not configured.');
+        console.log(selector ? formatHostSelectorError(selector) : 'Local host config: not configured.');
         return;
       }
-      console.log(`✓ Unlinked hosted family group "${res.removed.id}"${res.removed.url ? ` (${res.removed.url})` : ''}.`);
       if (res.nextActive) {
         console.log(`  Active family group is now: ${res.nextActive.id} (${res.nextActive.url})`);
       }

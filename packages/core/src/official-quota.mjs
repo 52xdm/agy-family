@@ -132,7 +132,7 @@ async function withAgy(
         email: accounts[0],
         emailHash,
         source: profile ? 'agy-profile' : 'agy-login',
-        version: match.slice(1).join('.'),
+        version: parsedVer.join('.'),
       };
     };
     return await action({ login, call, home, env, platform, bin, cwd, profile });

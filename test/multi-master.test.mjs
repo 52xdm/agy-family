@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -27,6 +28,16 @@ import { startNodeServer } from '../packages/server-node/src/server.mjs';
 const execFileAsync = promisify(execFile);
 const CLI = fileURLToPath(new URL('../packages/cli/bin/agy-family.mjs', import.meta.url));
 
+async function waitFor(fn, { timeoutMs = 5000, intervalMs = 25, label = 'condition' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await fn();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`Timed out waiting for ${label} after ${timeoutMs}ms`);
+}
+
 const EMAIL_X = 'master-x@example.test';
 const EMAIL_Y = 'master-y@example.test';
 const EMAIL_MEM_Y = 'member-y@example.test';
@@ -40,6 +51,7 @@ function makeDevice(t, name = 'dev') {
   const binDir = join(home, '.gemini', 'bin');
   mkdirSync(binDir, { recursive: true });
   mkdirSync(clientConfigDir(home), { recursive: true });
+  writeFileSync(join(clientConfigDir(home), 'pricing-cache.json'), JSON.stringify({ fetchedAt: Date.now(), source: 'fixture', rates: {} }));
 
   const activeFile = join(home, 'identity');
   const chosenFile = join(home, 'choose-login');
@@ -197,6 +209,13 @@ test('multi-master: host link disambiguates colliding hostname without --name an
   const updated = readHostsRegistry({ home: dev.home });
   assert.equal(updated.hosts.find((h) => h.id === reg.hosts[0].id).url, bz.url);
   assert.equal(existsSync(masterConfigPath(dev.home)), false);
+
+  // Forced replacement onto an already-registered URL is rejected (no duplicate URLs)
+  const dupUrl = await dev.cli(['host', 'link', '--name', reg.hosts[0].id, '--url', by.url, '--admin-key', by.adminKey, '--force'], { allowFail: true });
+  assert.equal(dupUrl.ok, false);
+  const afterDupUrl = readHostsRegistry({ home: dev.home }).hosts;
+  assert.equal(afterDupUrl.filter((h) => h.url === by.url).length, 1);
+  assert.equal(afterDupUrl.find((h) => h.id === reg.hosts[0].id).url, bz.url);
 });
 
 test('multi-master: dual bindings coexist, manual sync defaults to active bound board only, and --all syncs both', { skip: process.platform === 'win32' }, async (t) => {
@@ -213,10 +232,16 @@ test('multi-master: dual bindings coexist, manual sync defaults to active bound 
   await devA.cli(['host', 'link', '--name', 'board-y', '--url', by.url, '--admin-key', by.adminKey]);
   await devA.cli(['host', 'link', '--name', 'board-y-unbound', '--url', byUnbound.url, '--admin-key', byUnbound.adminKey]);
 
-  // Bind X to board-x, Y to board-y
+  // Bind X to board-x while active host is board-y-unbound -> top-level compatibility mirror MUST NOT expose X
   await devA.cli(['master', 'bind', '--group', 'board-x', '--email', EMAIL_X, '--no-hook']);
-  // Duplicate email across boards blocked without --force
-  const dup = await devA.cli(['master', 'bind', '--group', 'board-y', '--email', EMAIL_X, '--no-hook'], { allowFail: true });
+  const rawMirrorCheck = JSON.parse(readFileSync(masterConfigPath(devA.home), 'utf8'));
+  assert.equal(rawMirrorCheck.emailHash, undefined);
+  assert.equal(rawMirrorCheck.activeKey, byUnbound.url);
+  // Manager mismatch on bound board-y rejected immediately before writing or claiming; duplicate email on unbound board requires --force
+  const mismatchBind = await devA.cli(['master', 'bind', '--group', 'board-y', '--email', EMAIL_X, '--no-hook'], { allowFail: true });
+  assert.equal(mismatchBind.ok, false);
+  assert.match(mismatchBind.stderr, /differs from/);
+  const dup = await devA.cli(['master', 'bind', '--group', 'board-y-unbound', '--email', EMAIL_X, '--no-hook'], { allowFail: true });
   assert.equal(dup.ok, false);
   assert.match(dup.stderr, /--force/);
 
@@ -282,11 +307,24 @@ test('multi-master: dual bindings coexist, manual sync defaults to active bound 
   assert.ok(hy.masterBinding?.maskedEmail);
   assert.notEqual(hx.masterBinding.maskedEmail, hy.masterBinding.maskedEmail);
 
-  // sync --group supports master-only hosted board
+  // sync --group supports master-only hosted board and asserts actual remote refresh transition (only board-x captured)
+  await bx.requestRefresh();
+  await by.requestRefresh();
   const sgx = await devA.cli(['sync', '--group', 'board-x']);
   assert.equal(sgx.ok, true);
+  assert.equal((await bx.overview()).quotaRefresh.state, 'captured');
+  assert.equal((await by.overview()).quotaRefresh.state, 'pending');
 
-  // --force moves X from board-x to board-y-unbound (server keeps rejecting mismatched email on bound board-y)
+  // --force migration to a bound board whose manager is Y MUST reject BEFORE mutating bindings or claiming pending refresh
+  const failMove = await devA.cli(['master', 'bind', '--group', 'board-y', '--email', EMAIL_X, '--force', '--no-hook'], { allowFail: true });
+  assert.equal(failMove.ok, false);
+  const preservedMaster = JSON.parse(readFileSync(masterConfigPath(devA.home), 'utf8'));
+  assert.equal(preservedMaster.bindings.length, 2);
+  assert.ok(preservedMaster.bindings.some((b) => b.url === bx.url && b.emailHash === HASH_X));
+  assert.ok(preservedMaster.bindings.some((b) => b.url === by.url && b.emailHash === HASH_Y));
+  assert.equal((await by.overview()).quotaRefresh.state, 'pending');
+
+  // --force move to unbound board succeeds once verified
   await devA.cli(['master', 'bind', '--group', 'board-y-unbound', '--email', EMAIL_X, '--force', '--no-hook']);
   const movedMaster = JSON.parse(readFileSync(masterConfigPath(devA.home), 'utf8'));
   assert.equal(movedMaster.bindings.length, 2);
@@ -320,6 +358,21 @@ test('multi-master: host unlink and master unlink preserve shared quota auth and
   // master unlink without selector refuses when 2 bindings exist
   const ambUnlink = await dev.cli(['master', 'unlink'], { allowFail: true });
   assert.equal(ambUnlink.ok, false);
+
+  // Successful `master unlink --group board-y` (active host is board-y) removes Y, keeps X, AND leaves top-level mirror empty (never promotes X!)
+  await dev.cli(['host', 'use', 'board-y']);
+  const muY = await dev.cli(['master', 'unlink', '--group', 'board-y']);
+  assert.match(muY.stdout, /removed/);
+  const afterMuY = JSON.parse(readFileSync(masterConfigPath(dev.home), 'utf8'));
+  assert.equal(afterMuY.bindings.length, 1);
+  assert.equal(afterMuY.bindings[0].url, bx.url);
+  assert.equal(afterMuY.emailHash, undefined);
+  assert.equal(afterMuY.activeKey, by.url);
+  // Re-bind Y and re-login Y for the subsequent host unlink checks
+  await dev.cli(['master', 'bind', '--group', 'board-y', '--email', EMAIL_Y]);
+  dev.setChosenLogin(EMAIL_Y);
+  await dev.cli(['login']);
+  ingestStatusLineQuotaPayload({ email: EMAIL_Y, quota: { 'gemini-weekly': { remaining_fraction: 0.24 } } }, { home: dev.home });
 
   // leave X membership while X is still a master binding -> keeps X quota profile
   removeClientMembership(dev.home, '1');
@@ -390,9 +443,12 @@ test('multi-master: handleStop, drain-pending, and statusline route strictly by 
   await dev.cli(['hook-run', 'statusline'], {
     input: JSON.stringify({ email: EMAIL_Y, plan_tier: 'Pro', quota: { 'gemini-weekly': { remaining_fraction: 0.22 } } }),
   });
-  await new Promise((r) => setTimeout(r, 900));
-  assert.equal((await bx.overview()).masterSubscriptionQuota?.gemini?.weeklyPct, 77);
-  assert.equal((await by.overview()).masterSubscriptionQuota?.gemini?.weeklyPct, 22);
+  await waitFor(
+    async () =>
+      (await bx.overview()).masterSubscriptionQuota?.gemini?.weeklyPct === 77 &&
+      (await by.overview()).masterSubscriptionQuota?.gemini?.weeklyPct === 22,
+    { timeoutMs: 5000, label: 'statusline master updates' },
+  );
   assert.equal((await byUnbound.overview()).masterSubscriptionQuota?.configured ?? false, false);
 
   // Stale detached callback for an unlinked URL exits 0 silently under --quiet without touching other boards
@@ -400,6 +456,43 @@ test('multi-master: handleStop, drain-pending, and statusline route strictly by 
   const stale = await dev.cli(['master', 'sync', '--url', bz.url, '--quiet', '--after-turn'], { allowFail: true });
   assert.equal(stale.ok, true);
   assert.equal((await bz.overview()).masterSubscriptionQuota?.configured ?? false, false);
+
+  // Drain worker spawned for board-x only claims/syncs board-x's master refresh, leaving board-y pending
+  {
+    const devDrain = makeDevice(t, 'drain');
+    mkdirSync(join(devDrain.home, '.gemini', 'antigravity-cli', 'conversations'), { recursive: true });
+    const dx = await startBoard(t, 'Drain X', 'fixture-key-dx');
+    const dy = await startBoard(t, 'Drain Y', 'fixture-key-dy');
+    const dSeat = await dx.addMember({ name: 'Owner X', email: EMAIL_X, role: 'manager' });
+    await dy.addMember({ name: 'Owner Y', email: EMAIL_Y, role: 'manager' });
+    upsertHostEntry({ id: 'board-x', url: dx.url, adminKey: dx.adminKey }, { home: devDrain.home });
+    upsertHostEntry({ id: 'board-y', url: dy.url, adminKey: dy.adminKey }, { home: devDrain.home });
+    await devDrain.cli(['master', 'bind', '--group', 'board-x', '--email', EMAIL_X]);
+    await devDrain.cli(['master', 'bind', '--group', 'board-y', '--email', EMAIL_Y]);
+    await joinFamilyBoard(dSeat.inviteUri, { home: devDrain.home });
+    devDrain.setActive(EMAIL_X);
+    await dx.requestRefresh();
+    await dy.requestRefresh();
+    const drainSpawned = [];
+    handleStop({
+      home: devDrain.home,
+      cliPath: CLI,
+      spawnFn(_exe, args) {
+        drainSpawned.push(args.slice(1));
+        return { pid: 99996, unref() {} };
+      },
+    });
+    const drainArgs = drainSpawned.find((a) => a[0] === 'drain-pending');
+    assert.ok(drainArgs);
+    const drainProc = devDrain.cli(drainArgs, { allowFail: true, timeout: 6000 });
+    await waitFor(async () => (await dx.overview()).quotaRefresh.state === 'captured', {
+      timeoutMs: 5000,
+      label: 'drain-pending to capture board-x refresh',
+    });
+    assert.equal((await dy.overview()).quotaRefresh.state, 'pending');
+    const drainRes = await drainProc;
+    assert.equal(drainRes.ok, true);
+  }
 });
 
 test('multi-master: legacy v1 migration handles 1->2 pin, 2->1 unlink without auto-retargeting, 1->0->1 no-resurrection, and 0->1->2 freeze', { skip: process.platform === 'win32' }, async (t) => {
@@ -487,6 +580,24 @@ test('multi-master: legacy v1 migration handles 1->2 pin, 2->1 unlink without au
     assert.equal(raw.bindings[0].ambiguous, true);
     assert.equal(raw.emailHash, undefined);
   }
+
+  // 5) v1 single-board implicit binding MUST NOT match a different --url override, and IS removable by `master unlink --group board-x`
+  {
+    const dev = makeDevice(t, 'mig5');
+    const bx = await startBoard(t, 'Family X', 'fixture-key-x');
+    const by = await startBoard(t, 'Family Y Unbound', 'fixture-key-y');
+    upsertHostEntry({ id: 'board-x', url: bx.url, adminKey: bx.adminKey }, { home: dev.home });
+    writeFileSync(masterConfigPath(dev.home), JSON.stringify({ emailHash: HASH_X, maskedEmail: 'ma***@example.test', boundAt: 1000 }));
+    ingestStatusLineQuotaPayload({ email: EMAIL_X, quota: { 'gemini-weekly': { remaining_fraction: 0.71 } } }, { home: dev.home });
+
+    const crossOverride = await dev.cli(['master', 'sync', '--url', by.url, '--admin-key', by.adminKey, '--no-probe'], { allowFail: true });
+    assert.equal(crossOverride.ok, false);
+    assert.equal((await by.overview()).masterSubscriptionQuota?.configured ?? false, false);
+
+    const unlinkV1 = await dev.cli(['master', 'unlink', '--group', 'board-x']);
+    assert.match(unlinkV1.stdout, /removed/);
+    assert.equal(existsSync(masterConfigPath(dev.home)), false);
+  }
 });
 
 test('multi-master: crash recovery (stale host.json / stale master.json mirror) and concurrent host use / unlink TOCTOU', { skip: process.platform === 'win32' }, async (t) => {
@@ -536,7 +647,7 @@ test('multi-master: crash recovery (stale host.json / stale master.json mirror) 
 
     writeFileSync(dev.delayFlag, '5000');
     const inflight = dev.spawnCli(['master', 'sync', '--group', 'board-x']);
-    while (!existsSync(dev.startedFlag)) await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => existsSync(dev.startedFlag), { timeoutMs: 5000, label: 'agy usage start (use)' });
     await dev.cli(['host', 'use', 'board-y']);
     writeFileSync(dev.releaseFlag, '1');
     await inflight;
@@ -544,7 +655,7 @@ test('multi-master: crash recovery (stale host.json / stale master.json mirror) 
     assert.equal((await by.overview()).masterSubscriptionQuota?.configured ?? false, false);
   }
 
-  // Concurrency / TOCTOU: master sync on board-x blocked in agy while user runs `host unlink board-x` -> aborts without uploading
+  // Concurrency / TOCTOU: master sync on board-x blocked in agy while user runs `host unlink board-x` -> aborts without uploading AND does not resurrect quota-cache.json
   {
     const dev = makeDevice(t, 'toctou-unlink');
     const bx = await startBoard(t, 'Family X', 'fixture-key-x');
@@ -554,15 +665,53 @@ test('multi-master: crash recovery (stale host.json / stale master.json mirror) 
 
     writeFileSync(dev.delayFlag, '5000');
     const inflight = dev.spawnCli(['master', 'sync', '--group', 'board-x']).catch((e) => e);
-    while (!existsSync(dev.startedFlag)) await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => existsSync(dev.startedFlag), { timeoutMs: 5000, label: 'agy usage start (unlink)' });
     await dev.cli(['host', 'unlink', 'board-x']);
     writeFileSync(dev.releaseFlag, '1');
     const outcome = await inflight;
     assert.ok(outcome instanceof Error);
     assert.equal((await bx.overview()).masterSubscriptionQuota?.configured ?? false, false);
+    const cacheResurrected =
+      existsSync(localQuotaCachePath(dev.home)) &&
+      Boolean(JSON.parse(readFileSync(localQuotaCachePath(dev.home), 'utf8')).accounts?.[HASH_X]);
+    assert.equal(cacheResurrected, false);
   }
 
-  // Concurrent switching: 6 parallel host use / master bind operations keep valid consistent JSON without lost updates
+  // Concurrency / bind-unlink race: pausing overview of master bind while `host unlink board-x` runs aborts before writing master.json or sending any refresh/quota
+  {
+    const dev = makeDevice(t, 'bind-unlink');
+    dev.setActive(EMAIL_X);
+    let arrived;
+    let release;
+    const started = new Promise((r) => { arrived = r; });
+    const blocked = new Promise((r) => { release = r; });
+    const calls = [];
+    const server = createServer(async (req, res) => {
+      calls.push(req.url);
+      if (req.url.endsWith('/overview')) {
+        arrived();
+        await blocked;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    t.after(() => server.close());
+    const url = `http://127.0.0.1:${server.address().port}`;
+    upsertHostEntry({ id: 'board-x', url, adminKey: 'fixture-key-x' }, { home: dev.home });
+
+    const bindPromise = dev.cli(['master', 'bind', '--group', 'board-x', '--email', EMAIL_X, '--no-hook'], { allowFail: true });
+    await started;
+    await dev.cli(['host', 'unlink', 'board-x']);
+    release();
+    const res = await bindPromise;
+    assert.equal(res.ok, false);
+    assert.equal(readHostsRegistry({ home: dev.home }).hosts.length, 0);
+    assert.equal(existsSync(masterConfigPath(dev.home)), false);
+    assert.deepEqual(calls, ['/api/admin/overview']);
+  }
+
+  // Concurrent switching: 5 parallel host use / master bind operations keep valid consistent JSON including master.json top-level mirror
   {
     const dev = makeDevice(t, 'concurrent');
     const bx = await startBoard(t, 'Family X', 'fixture-key-x');
@@ -584,6 +733,9 @@ test('multi-master: crash recovery (stale host.json / stale master.json mirror) 
     const activeHost = hReg.hosts.find((h) => h.id === hReg.active);
     const hMirror = JSON.parse(readFileSync(hostConfigPath(dev.home), 'utf8'));
     assert.equal(hMirror.url, activeHost.url);
+    assert.equal(mRaw.activeKey, activeHost.url);
+    const expectedMirror = mRaw.bindings.find((b) => b.url === activeHost.url);
+    assert.equal(mRaw.emailHash, expectedMirror?.emailHash);
 
     // uninstall cleans per-host runtime state dir while preserving hosts.json unless --purge-hosts
     mkdirSync(join(clientConfigDir(dev.home), 'hosts', 'board-x_00000000'), { recursive: true });
@@ -591,4 +743,160 @@ test('multi-master: crash recovery (stale host.json / stale master.json mirror) 
     assert.equal(existsSync(join(clientConfigDir(dev.home), 'hosts')), false);
     assert.equal(existsSync(hostsRegistryPath(dev.home)), true);
   }
+
+  // Forced migration when overview fails (500) and server rejects master-quota (409) leaves both bindings & pending untouched
+  {
+    const dev = makeDevice(t, 'force-500');
+    const bx = await startBoard(t, 'Family X', 'fixture-key-x');
+    const calls = [];
+    const server = createServer((req, res) => {
+      calls.push(req.url);
+      if (req.url.endsWith('/overview')) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'temporary' }));
+        return;
+      }
+      if (req.url.endsWith('/master-quota')) {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Master account mismatch', code: 'MASTER_ACCOUNT_MISMATCH' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    t.after(() => server.close());
+    const yUrl = `http://127.0.0.1:${server.address().port}`;
+    upsertHostEntry({ id: 'board-x', url: bx.url, adminKey: bx.adminKey }, { home: dev.home });
+    upsertHostEntry({ id: 'board-y', url: yUrl, adminKey: 'fixture-key-y' }, { home: dev.home });
+    await dev.cli(['master', 'bind', '--group', 'board-x', '--email', EMAIL_X, '--no-hook']);
+    await dev.cli(['master', 'bind', '--group', 'board-y', '--email', EMAIL_Y, '--no-hook']);
+    dev.setActive(EMAIL_X);
+    ingestStatusLineQuotaPayload({ email: EMAIL_X, quota: { 'gemini-weekly': { remaining_fraction: 0.71 } } }, { home: dev.home });
+
+    calls.length = 0;
+    const r = await dev.cli(['master', 'bind', '--group', 'board-y', '--email', EMAIL_X, '--force', '--no-hook'], { allowFail: true });
+    assert.equal(r.ok, false);
+    const raw = JSON.parse(readFileSync(masterConfigPath(dev.home), 'utf8'));
+    assert.equal(raw.bindings.length, 2);
+    assert.ok(raw.bindings.some((b) => b.url === bx.url && b.emailHash === HASH_X));
+    assert.ok(raw.bindings.some((b) => b.url === yUrl && b.emailHash === HASH_Y));
+    assert.equal(calls.some((u) => u.includes('/refresh')), false);
+  }
+});
+
+test('multi-master: cross-board selector ambiguity rejects and lists candidates, while explicit URL targets one board', { skip: process.platform === 'win32' }, async (t) => {
+  const dev = makeDevice(t, 'selector');
+  const bx = await startBoard(t, 'Family X', 'fixture-key-x');
+  const by = await startBoard(t, 'Family Y', 'fixture-key-y');
+  const seat = await bx.addMember({ name: 'board-y', email: EMAIL_X, role: 'manager' });
+  await by.addMember({ name: 'Owner Y', email: EMAIL_Y, role: 'manager' });
+  upsertHostEntry({ id: 'board-x', url: bx.url, adminKey: bx.adminKey }, { home: dev.home });
+  upsertHostEntry({ id: 'board-y', url: by.url, adminKey: by.adminKey }, { home: dev.home });
+  await dev.cli(['master', 'bind', '--group', 'board-x', '--email', EMAIL_X, '--no-hook']);
+  await dev.cli(['master', 'bind', '--group', 'board-y', '--email', EMAIL_Y, '--no-hook']);
+  await joinFamilyBoard(seat.inviteUri, { home: dev.home });
+
+  dev.setActive(EMAIL_Y);
+  await bx.requestRefresh();
+  await by.requestRefresh();
+
+  const amb = await dev.cli(['sync', '--group', 'board-y'], { allowFail: true });
+  assert.equal(amb.ok, false);
+  assert.match(amb.stderr, /匹配到多个/);
+  assert.match(amb.stderr, new RegExp(bx.url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(amb.stderr, new RegExp(by.url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.equal((await bx.overview()).quotaRefresh.state, 'pending');
+  assert.equal((await by.overview()).quotaRefresh.state, 'pending');
+
+  const exact = await dev.cli(['sync', '--group', by.url]);
+  assert.equal(exact.ok, true);
+  assert.equal((await by.overview()).quotaRefresh.state, 'captured');
+  assert.equal((await bx.overview()).quotaRefresh.state, 'pending');
+});
+
+test('multi-master: review edge cases (no-arg unlink on unbound active host, status cache isolation, --url label, legacy host name, workerName collision, unfrozen v1 ls summary)', { skip: process.platform === 'win32' }, async (t) => {
+  const dev = makeDevice(t, 'edges');
+  const bx = await startBoard(t, 'Family X', 'fixture-key-x');
+  const by = await startBoard(t, 'Family Y', 'fixture-key-y');
+  const seatX = await bx.addMember({ name: 'Owner X', email: EMAIL_X, role: 'manager' });
+  await dev.cli(['host', 'link', '--name', 'board-x', '--url', bx.url, '--admin-key', bx.adminKey]);
+  await dev.cli(['master', 'bind', '--group', 'board-x', '--email', EMAIL_X, '--no-hook']);
+  dev.setChosenLogin(EMAIL_X);
+  await dev.cli(['login']);
+  ingestStatusLineQuotaPayload({ email: EMAIL_X, quota: { 'gemini-weekly': { remaining_fraction: 0.71 } } }, { home: dev.home });
+  await dev.cli(['host', 'link', '--name', 'board-y', '--url', by.url, '--admin-key', by.adminKey]); // active = board-y (unbound)
+
+  // P1-1: no-arg master unlink refuses when active host is unbound and sole binding belongs to board-x
+  const noArgUnlink = await dev.cli(['master', 'unlink'], { allowFail: true });
+  assert.equal(noArgUnlink.ok, false);
+  assert.equal(existsSync(masterConfigPath(dev.home)), true);
+  assert.equal(listQuotaProfiles({ home: dev.home }).length, 1);
+  assert.ok(JSON.parse(readFileSync(localQuotaCachePath(dev.home), 'utf8')).accounts[HASH_X]);
+
+  // P1-2: master status --group board-y (unbound) does NOT leak board-x member's 71% cache and prints Bound Account : none
+  await joinFamilyBoard(seatX.inviteUri, { home: dev.home });
+  const stY = await dev.cli(['master', 'status', '--group', 'board-y', '--no-probe']);
+  assert.match(stY.stdout, /Bound Account\s*:\s*none \(for board-y\)/);
+  assert.doesNotMatch(stY.stdout, /71%/);
+
+  // P2-3.1: --url resolves matching host/URL instead of printing active host name
+  await dev.cli(['host', 'use', 'board-x']);
+  const stByUrl = await dev.cli(['master', 'status', '--url', by.url, '--no-probe']);
+  assert.doesNotMatch(stByUrl.stdout, /for board-x/);
+  assert.match(stByUrl.stdout, /for board-y/);
+  const syncByUrl = await dev.cli(['master', 'sync', '--url', by.url, '--no-probe'], { allowFail: true });
+  assert.equal(syncByUrl.ok, false);
+  assert.doesNotMatch(syncByUrl.stderr, /"board-x"/);
+
+  // P3-4: stale statusline callback (--url --quiet --no-probe) on unbound board exits 0 silently
+  const quietStale = await dev.cli(['master', 'sync', '--url', by.url, '--quiet', '--no-probe'], { allowFail: true });
+  assert.equal(quietStale.ok, true);
+  assert.equal(quietStale.stdout, '');
+
+  // P2-3.2: host named `legacy` vs ambiguous legacy entry
+  const devLeg = makeDevice(t, 'legacy-name');
+  const bl = await startBoard(t, 'Legacy Host', 'fixture-key-l');
+  const bo = await startBoard(t, 'Other Host', 'fixture-key-o');
+  upsertHostEntry({ id: 'legacy', url: bl.url, adminKey: bl.adminKey }, { home: devLeg.home });
+  upsertHostEntry({ id: 'other', url: bo.url, adminKey: bo.adminKey }, { home: devLeg.home });
+  writeFileSync(
+    masterConfigPath(devLeg.home),
+    JSON.stringify({
+      version: 2,
+      activeKey: bo.url,
+      bindings: [
+        { url: '', emailHash: HASH_X, maskedEmail: 'ma***@example.test', ambiguous: true, boundAt: 1000 },
+        { url: bl.url, hostId: 'legacy', emailHash: HASH_Y, maskedEmail: 'ma***@example.test', boundAt: 1001 },
+      ],
+    }),
+  );
+  await devLeg.cli(['master', 'unlink', '--group', 'legacy']);
+  const afterLeg = JSON.parse(readFileSync(masterConfigPath(devLeg.home), 'utf8'));
+  assert.equal(afterLeg.bindings.length, 1);
+  assert.equal(afterLeg.bindings[0].ambiguous, true);
+  assert.equal(afterLeg.bindings[0].emailHash, HASH_X);
+  await devLeg.cli(['master', 'unlink', '--legacy']);
+  assert.equal(existsSync(masterConfigPath(devLeg.home)), false);
+
+  // P2-2: workerName collision when id !== workerName blocked without --force
+  const devW = makeDevice(t, 'worker-col');
+  const ba = await startBoard(t, 'A', 'fixture-key-a');
+  const bb = await startBoard(t, 'B', 'fixture-key-b');
+  writeFileSync(
+    hostsRegistryPath(devW.home),
+    JSON.stringify({ version: 1, active: 'family', hosts: [{ id: 'family', workerName: 'agy-family', url: ba.url, adminKey: ba.adminKey }] }),
+  );
+  const wCol = await devW.cli(['host', 'link', '--name', 'agy-family', '--url', bb.url, '--admin-key', bb.adminKey], { allowFail: true });
+  assert.equal(wCol.ok, false);
+  assert.equal(readHostsRegistry({ home: devW.home }).hosts.length, 1);
+  assert.equal(readHostsRegistry({ home: devW.home }).hosts[0].url, ba.url);
+
+  // P3-1: ls --offline summary reports 待确认 for unfrozen v1 with 2 hosts
+  const devV1 = makeDevice(t, 'v1-ls');
+  upsertHostEntry({ id: 'board-x', url: ba.url, adminKey: ba.adminKey }, { home: devV1.home });
+  upsertHostEntry({ id: 'board-y', url: bb.url, adminKey: bb.adminKey }, { home: devV1.home });
+  writeFileSync(masterConfigPath(devV1.home), JSON.stringify({ emailHash: HASH_X, maskedEmail: 'ma***@example.test', boundAt: 1000 }));
+  const lsV1 = await devV1.cli(['ls', '--offline']);
+  assert.match(lsV1.stdout, /主号余量采集.*待确认/);
 });

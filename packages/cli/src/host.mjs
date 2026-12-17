@@ -76,7 +76,9 @@ export function deriveUniqueHostEntryId(entry = {}, existingHosts = []) {
   const list = Array.isArray(existingHosts) ? existingHosts : [];
   const url = normalizeHostUrl(entry.url || '');
   const collides = (candidate) =>
-    list.some((h) => h && h.id === candidate && !(url && h.url && sameBoardUrl(h.url, url)));
+    list.some(
+      (h) => h && (h.id === candidate || h.workerName === candidate) && !(url && h.url && sameBoardUrl(h.url, url)),
+    );
   if (!collides(base)) return { id: base, collided: false, base };
   const digest = createHash('sha256').update(url || base).digest('hex').slice(0, 8);
   let candidate = `${base.slice(0, 40)}-${digest}`;
@@ -218,12 +220,26 @@ export function upsertHostEntry(entry, { home = homedir(), setActive = true, syn
   return withClientConfigLock(home, () => {
     const reg = readHostsRegistry({ home });
     const now = Date.now();
-    const idx = reg.hosts.findIndex(
-      (h) =>
-        (norm.url && h.url && sameBoardUrl(h.url, norm.url)) ||
-        (norm.id && h.id === norm.id) ||
-        (norm.workerName && h.workerName && h.workerName === norm.workerName),
-    );
+    const byUrlIdx = norm.url ? reg.hosts.findIndex((h) => h.url && sameBoardUrl(h.url, norm.url)) : -1;
+    const byIdIdx = norm.id ? reg.hosts.findIndex((h) => h.id === norm.id) : -1;
+    const byWorkerIdx = norm.workerName
+      ? reg.hosts.findIndex((h) => h.workerName && h.workerName === norm.workerName)
+      : -1;
+    if (byUrlIdx >= 0 && byIdIdx >= 0 && byUrlIdx !== byIdIdx) {
+      const err = new Error(
+        `Cannot link "${norm.id}" to ${norm.url}: URL is already registered under "${reg.hosts[byUrlIdx].id}". Unlink or rename one first.`,
+      );
+      err.code = 'HOST_DUPLICATE_URL';
+      throw err;
+    }
+    if (byUrlIdx >= 0 && byWorkerIdx >= 0 && byUrlIdx !== byWorkerIdx) {
+      const err = new Error(
+        `Cannot link "${norm.workerName}" to ${norm.url}: URL is already registered under "${reg.hosts[byUrlIdx].id}". Unlink or rename one first.`,
+      );
+      err.code = 'HOST_DUPLICATE_URL';
+      throw err;
+    }
+    const idx = byUrlIdx >= 0 ? byUrlIdx : byIdIdx >= 0 ? byIdIdx : byWorkerIdx;
     const prevEntry = idx >= 0 ? reg.hosts[idx] : null;
     const replacedUrl = prevEntry?.url && norm.url && !sameBoardUrl(prevEntry.url, norm.url) ? prevEntry.url : '';
 
@@ -276,15 +292,23 @@ export function findMatchingHostEntries(selector = '', { home = homedir() } = {}
   const q = String(selector || '').trim();
   if (!q || reg.hosts.length === 0) return [];
   const low = q.toLowerCase().replace(/\/+$/, '');
-  return reg.hosts
-    .map((h, idx) => ({ entry: h, index: idx + 1 }))
-    .filter(
-      ({ entry: h }) =>
-        h.id.toLowerCase().includes(low) ||
-        String(h.name || '').toLowerCase().includes(low) ||
-        String(h.boardTitle || '').toLowerCase().includes(low) ||
-        String(h.url || '').toLowerCase().includes(low),
-    );
+  const indexed = reg.hosts.map((h, idx) => ({ entry: h, index: idx + 1 }));
+  const exact = indexed.filter(
+    ({ entry: h }) =>
+      h.id.toLowerCase() === low ||
+      String(h.name || '').toLowerCase() === low ||
+      String(h.workerName || '').toLowerCase() === low ||
+      String(h.boardTitle || '').trim().toLowerCase() === low ||
+      String(h.url || '').toLowerCase().replace(/\/+$/, '') === low,
+  );
+  if (exact.length > 0) return exact;
+  return indexed.filter(
+    ({ entry: h }) =>
+      h.id.toLowerCase().includes(low) ||
+      String(h.name || '').toLowerCase().includes(low) ||
+      String(h.boardTitle || '').toLowerCase().includes(low) ||
+      String(h.url || '').toLowerCase().includes(low),
+  );
 }
 
 export function resolveHostEntry(selector = '', { home = homedir() } = {}) {
@@ -827,6 +851,7 @@ export async function deployToCloudflare({
       pricingSync,
       hostConfigPath: upserted.hostConfigPath,
       hostsRegistryPath: upserted.hostsRegistryPath,
+      masterSync: upserted.masterSync,
     };
   } finally {
     rmSync(stageDir, { recursive: true, force: true });

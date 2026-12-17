@@ -209,13 +209,13 @@ agy-family host show [--reveal-key]     # 查看当前托管看板信息
 agy-family host use <组名或序号>         # 切换当前默认托管的家庭组（不改变各板主号绑定）
 agy-family open <组名或序号>             # 免密打开指定看板
 agy-family open --link                  # 生成 5 分钟单次手机临时链接
-agy-family master bind --group <组名>   # 按托管看板绑定主号额度来源（同邮箱跨板需 --force）
+agy-family master bind [--group <组名>] # 按托管看板绑定主号额度来源（同邮箱跨板需 --force）
 agy-family master sync [--group <组名>|--all] # 手动同步主号（默认仅当前活跃已绑定板）
-agy-family master unlink [--group <组名>|legacy|--all] # 移除指定板主号绑定（保留他处引用的授权）
+agy-family master unlink [--group <组名>|--legacy|--all] # 移除指定板主号绑定（保留他处引用的授权）
 agy-family update --server              # 管理员同时升级本地 CLI 与云端看板
 ```
 
-> **双主号与双独立看板**：同一管理员可在同一台设备上管理两套独立家庭看板，`master.json` 按看板 URL 分别保存主号绑定，不合并任何两个家庭的数据。旧版未定锚绑定在单看板下自动兼容；若升级时存在多个看板，旧绑定会冻结为待确认状态（即使后续 `host unlink` 删剩 1 组也不会自动改投），需运行 `agy-family master bind --group <组名>` 或 `agy-family master unlink legacy`。`host unlink` 会同步移除该板的主号关联与节流状态，但保留仍被其他绑定或成员席位使用的 `quota-profiles/` 授权。
+> **双主号与双独立看板**：同一管理员可在同一台设备上管理两套独立家庭看板，`master.json` 按看板 URL 分别保存主号绑定，不合并任何两个家庭的数据；顶层兼容镜像仅跟随当前活跃宿主（活跃板未绑定时省略）。旧版未定锚绑定在单看板下自动兼容（仅匹配该唯一宿主 URL，且支持 `master unlink --group`）；若升级时存在多个看板，旧绑定会冻结为待确认状态（即使后续 `host unlink` 删剩 1 组也不会自动改投），需运行 `agy-family master bind --group <组名>` 或 `agy-family master unlink --legacy`。多宿主下无参 `master unlink` 在存在多条绑定或唯一绑定不属于当前活跃板时会拒绝并提示显式选择。`host unlink` 会同步移除该板的主号关联与节流状态，但保留仍被其他绑定或成员席位使用的 `quota-profiles/` 授权。
 
 </details>
 

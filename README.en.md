@@ -209,13 +209,13 @@ agy-family host show [--reveal-key]     # Show active hosted group info
 agy-family host use <group-name|index>  # Switch active hosted group (keeps per-board master bindings intact)
 agy-family open <group-name|index>      # Passwordless browser login
 agy-family open --link                  # Print 5-minute single-use mobile link
-agy-family master bind --group <name>   # Bind master quota account per hosted board (--force to move across boards)
+agy-family master bind [--group <name>] # Bind master quota account per hosted board (--force to move across boards)
 agy-family master sync [--group <name>|--all] # Sync master quota (defaults to active explicitly bound board)
-agy-family master unlink [--group <name>|legacy|--all] # Remove one board's master binding (keeps shared quota auth)
+agy-family master unlink [--group <name>|--legacy|--all] # Remove one board's master binding (keeps shared quota auth)
 agy-family update --server              # Upgrade both local CLI & cloud board
 ```
 
-> **Multiple masters & independent boards**: A single admin can manage separate family boards on one machine. `master.json` stores bindings per normalized board URL without merging data across families. Legacy single-board v1 bindings upgrade automatically; if multiple hosted boards exist, an unscoped legacy binding is frozen as ambiguous and will never auto-retarget even after unlinking down to one board (run `agy-family master bind --group <name>` or `agy-family master unlink legacy`). `host unlink` removes only that board's master binding and throttle directory while preserving `quota-profiles/` still referenced elsewhere.
+> **Multiple masters & independent boards**: A single admin can manage separate family boards on one machine. `master.json` stores bindings per normalized board URL without merging data across families, and its top-level compatibility mirror always tracks the active hosted board only (omitted when the active board is unbound). Legacy single-board v1 bindings upgrade automatically (matching only the sole host's URL, and removable via `master unlink --group`); if multiple hosted boards exist, an unscoped legacy binding is frozen as ambiguous and will never auto-retarget even after unlinking down to one board (run `agy-family master bind --group <name>` or `agy-family master unlink --legacy`). When multiple hosts exist, `master unlink` without a selector refuses if multiple bindings exist or if the sole binding belongs to a non-active board. `host unlink` removes only that board's master binding and throttle directory while preserving `quota-profiles/` still referenced elsewhere.
 
 </details>
 

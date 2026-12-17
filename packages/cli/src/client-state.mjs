@@ -214,6 +214,36 @@ export function getRootMembership(home = homedir()) {
   return state.memberships.find((m) => !m.stateDir) || null;
 }
 
+export function findMatchingMemberships(memberships, selector = '') {
+  const list = Array.isArray(memberships) ? memberships : [];
+  const q = String(selector || '').trim();
+  if (!q || list.length === 0) return [];
+  if (/^\d+$/.test(q)) {
+    const idx = Number(q) - 1;
+    return idx >= 0 && idx < list.length ? [list[idx]] : [];
+  }
+  if (/^https?:\/\//i.test(q)) {
+    return list.filter((m) => sameBoardUrl(m.url, q));
+  }
+  const low = q.toLowerCase().replace(/\/+$/, '');
+  const exact = list.filter(
+    (m) =>
+      String(m.id || '').toLowerCase() === low ||
+      String(m.memberId || '').toLowerCase() === low ||
+      String(m.boardTitle || '').trim().toLowerCase() === low ||
+      String(m.memberName || '').trim().toLowerCase() === low ||
+      String(m.url || '').trim().toLowerCase().replace(/\/+$/, '') === low,
+  );
+  if (exact.length > 0) return exact;
+  return list.filter(
+    (m) =>
+      String(m.id || '').toLowerCase().includes(low) ||
+      String(m.boardTitle || '').toLowerCase().includes(low) ||
+      String(m.memberName || '').toLowerCase().includes(low) ||
+      String(m.url || '').toLowerCase().includes(low),
+  );
+}
+
 export function findMembershipBySelector(memberships, selector = '') {
   const list = Array.isArray(memberships) ? memberships : [];
   if (list.length === 0) return null;

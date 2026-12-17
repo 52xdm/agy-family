@@ -24,6 +24,7 @@ import {
   getOrCreateSharedDeviceId,
   hashEmailSha256,
   inspectStatusLineTap,
+  isMasterBindingAmbiguous,
   listMasterConfigs,
   normalizeBaseUrl,
   normalizeSha256Hex,
@@ -1533,7 +1534,7 @@ export async function handlePreInvocation(
     } else {
       reg.hosts.forEach((h, idx) => {
         const activeBadge = h.id === reg.active ? ' [当前默认]' : '';
-        const resolved = resolveMasterConfigForBoard({ home, url: h.url, hostCount: reg.hosts.length });
+        const resolved = resolveMasterConfigForBoard({ home, url: h.url, hosts: reg.hosts });
         const masterNote = resolved.binding
           ? ` · 主号 ${formatMasterBindingLabel(resolved.binding, allMasters)}`
           : resolved.status === 'ambiguous-legacy'
@@ -1574,8 +1575,8 @@ export async function handlePreInvocation(
     }
     lines.push('');
 
-    const activeMasterCount = allMasters.filter((m) => !m.ambiguous).length;
-    const ambMasterCount = allMasters.filter((m) => m.ambiguous).length;
+    const ambMasterCount = allMasters.filter((m) => isMasterBindingAmbiguous(m, reg.hosts.length)).length;
+    const activeMasterCount = allMasters.length - ambMasterCount;
     const masterSummary =
       activeMasterCount > 0 || ambMasterCount > 0
         ? `${allMasters.length} 组绑定${ambMasterCount > 0 ? `（含 ${ambMasterCount} 条旧版待确认）` : ''}（${tapSt.installed ? (tapSt.chained ? '已激活 · 链式共存' : '已激活 · 独立') : '未安装 statusLine'}）`
@@ -1983,7 +1984,7 @@ export function handleStop({ home = homedir(), executable = process.execPath, cl
     for (const host of reg.hosts) {
       if (!host?.url || !host.adminKey) continue;
       if (joined.some((m) => sameBoardUrl(m.url, host.url))) continue;
-      const resolved = resolveMasterConfigForBoard({ home, url: host.url, hostCount: reg.hosts.length });
+      const resolved = resolveMasterConfigForBoard({ home, url: host.url, hosts: reg.hosts });
       if (!resolved.binding || !normalizeSha256Hex(resolved.binding.emailHash)) continue;
       const slotDir = reg.hosts.length === 1 && !hasJoined ? '' : resolveHostStateDir(home, host);
       if (!claimAutoSyncSlot({ home, stateDir: slotDir }).claimed) continue;

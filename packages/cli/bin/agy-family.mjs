@@ -3820,6 +3820,73 @@ async function main() {
     return;
   }
 
+  if (cmd === 'backup') {
+    const outFlag = readFlag(args, '--out') || readFlag(args, '-o');
+    const dbFlag = readFlag(args, '--db');
+    const groupFlag = readFlag(args, '--group') || '';
+    const urlFlag = readFlag(args, '--url') || '';
+    const keyFlag = readFlag(args, '--admin-key') || '';
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const outPath = resolve(outFlag || `agy-family-backup-${stamp}.sqlite`);
+
+    if (dbFlag) {
+      const srcPath = resolve(dbFlag);
+      if (!existsSync(srcPath)) {
+        console.error(`Error: Local SQLite database not found: ${srcPath}`);
+        process.exit(1);
+      }
+      const { createSqliteAdapter } = await import('../../server-node/src/db-sqlite.mjs');
+      const adapter = createSqliteAdapter(srcPath);
+      try {
+        await adapter.backupTo(outPath);
+      } finally {
+        adapter.close();
+      }
+      console.log(`✓ Saved consistent WAL-safe SQLite backup to: ${outPath}`);
+      return;
+    }
+
+    const creds = savedBoardCredentials({
+      home,
+      selector: groupFlag,
+      explicitUrl: urlFlag,
+      explicitAdminKey: keyFlag,
+    });
+    if (!creds?.url || !creds?.adminKey) {
+      console.error(
+        'Error: Provide --db <local-sqlite-path> OR admin credentials (--url / --admin-key or a linked host via "agy-family host link").',
+      );
+      process.exit(1);
+    }
+    const targetUrl = `${normalizeBaseUrl(creds.url)}/api/admin/backup.sqlite`;
+    const res = await fetch(targetUrl, {
+      method: 'GET',
+      headers: { 'X-Admin-Key': creds.adminKey },
+      redirect: 'error',
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const errJson = await res.json();
+        if (errJson?.error) msg = errJson.error;
+      } catch {}
+      console.error(`Error: Backup failed (${msg})`);
+      process.exit(1);
+    }
+    const bytes = Buffer.from(await res.arrayBuffer());
+    const { chmodSync, writeFileSync } = await import('node:fs');
+    mkdirSync(dirname(outPath), { recursive: true, mode: 0o700 });
+    const tmpPath = `${outPath}.${process.pid}.tmp`;
+    writeFileSync(tmpPath, bytes, { mode: 0o600 });
+    try {
+      chmodSync(tmpPath, 0o600);
+    } catch {}
+    const { renameFileAtomic } = await import('../../core/src/quiet-sqlite-warning.mjs');
+    renameFileAtomic(tmpPath, outPath);
+    console.log(`✓ Downloaded consistent SQLite backup (${bytes.length} bytes) to: ${outPath}`);
+    return;
+  }
+
   if (cmd === 'serve') {
     const portStr = readFlag(args, '--port');
     const hostStr = readFlag(args, '--host');
@@ -3828,6 +3895,7 @@ async function main() {
     const titleStr = readFlag(args, '--title');
     const publicUrlStr = readFlag(args, '--public-url');
     const inst = await startNodeServer({
+      installSignalHandlers: true,
       ...(portStr ? { port: Number(portStr) } : {}),
       ...(hostStr ? { host: hostStr } : {}),
       ...(dbStr ? { dbPath: dbStr } : {}),

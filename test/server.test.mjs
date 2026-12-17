@@ -8130,3 +8130,97 @@ test('v0.7.12 Orca default-exclusion upgrade: one-time odometer re-baseline avoi
   assert.equal(nativeAlerts.length, 1, 'device without prior Orca history must NEVER bypass odometer.shrink on upgrade');
   assert.equal(nativeAlerts[0].severity, 'high');
 });
+
+test('self-hosted server-node hardening: 0o600 DB permissions, Brotli/Gzip compression, WAL-safe backup.sqlite, DDL cache invalidation, and idempotent close', async (t) => {
+  const { mkdtempSync, rmSync, statSync, writeFileSync } = await import('node:fs');
+  const { get: httpGet } = await import('node:http');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { brotliDecompressSync, gunzipSync } = await import('node:zlib');
+
+  const dir = mkdtempSync(join(tmpdir(), 'agf-server-node-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'data', 'family.db');
+
+  const inst = await startNodeServer({
+    port: 0,
+    host: '127.0.0.1',
+    dbPath,
+    adminKey: 'adm_stage3_test',
+    disableBackgroundJobs: true,
+  });
+  t.after(() => inst.close());
+
+  const baseUrl = `http://127.0.0.1:${inst.port}`;
+
+  // Trigger initial migration & create a member
+  const addRes = await fetch(`${baseUrl}/api/admin/members`, {
+    method: 'POST',
+    headers: { 'X-Admin-Key': 'adm_stage3_test', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'SelfHostAlice' }),
+  });
+  assert.equal(addRes.status, 201);
+
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(dbPath).mode & 0o777, 0o600, 'SQLite DB file must enforce 0o600 permissions');
+  }
+
+  // Raw HTTP request helper (bypasses undici auto-decompression to verify Content-Encoding & Vary)
+  const rawGet = (path, headers = {}) =>
+    new Promise((resolve, reject) => {
+      const req = httpGet(`${baseUrl}${path}`, { headers }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+      });
+      req.on('error', reject);
+    });
+
+  const brRes = await rawGet('/', { 'Accept-Encoding': 'br, gzip' });
+  assert.equal(brRes.status, 200);
+  assert.equal(brRes.headers['content-encoding'], 'br');
+  assert.match(String(brRes.headers.vary || ''), /Accept-Encoding/i);
+  const htmlFromBr = brotliDecompressSync(brRes.body).toString('utf8');
+  assert.ok(htmlFromBr.includes('<!doctype html>'));
+
+  const gzRes = await rawGet('/', { 'Accept-Encoding': 'gzip' });
+  assert.equal(gzRes.status, 200);
+  assert.equal(gzRes.headers['content-encoding'], 'gzip');
+  const htmlFromGz = gunzipSync(gzRes.body).toString('utf8');
+  assert.equal(htmlFromGz, htmlFromBr);
+
+  // WAL-safe online backup via GET /api/admin/backup.sqlite
+  const unauthBackup = await fetch(`${baseUrl}/api/admin/backup.sqlite`);
+  assert.equal(unauthBackup.status, 401);
+
+  const backupRes = await fetch(`${baseUrl}/api/admin/backup.sqlite`, {
+    headers: { 'X-Admin-Key': 'adm_stage3_test' },
+  });
+  assert.equal(backupRes.status, 200);
+  assert.equal(backupRes.headers.get('content-type'), 'application/vnd.sqlite3');
+  const backupBytes = Buffer.from(await backupRes.arrayBuffer());
+  assert.equal(backupBytes.subarray(0, 15).toString('utf8'), 'SQLite format 3');
+
+  const restoredPath = join(dir, 'restored.sqlite');
+  writeFileSync(restoredPath, backupBytes);
+  const restoredDb = createSqliteAdapter(restoredPath);
+  try {
+    const row = await restoredDb.get('SELECT name FROM members WHERE name = ?', ['SelfHostAlice']);
+    assert.equal(row?.name, 'SelfHostAlice');
+
+    // Verify statement cache invalidates cleanly on DDL ALTER TABLE
+    await restoredDb.run('CREATE TABLE cache_ddl_test (id INTEGER PRIMARY KEY)');
+    await restoredDb.run('INSERT INTO cache_ddl_test (id) VALUES (1)');
+    assert.deepEqual({ ...(await restoredDb.get('SELECT * FROM cache_ddl_test WHERE id = ?', [1])) }, { id: 1 });
+    await restoredDb.run("ALTER TABLE cache_ddl_test ADD COLUMN label TEXT DEFAULT 'after'");
+    assert.deepEqual(
+      { ...(await restoredDb.get('SELECT * FROM cache_ddl_test WHERE id = ?', [1])) },
+      { id: 1, label: 'after' },
+    );
+  } finally {
+    restoredDb.close();
+  }
+
+  // Re-entrant close settles cleanly without throwing
+  await Promise.all([inst.close(), inst.close()]);
+});

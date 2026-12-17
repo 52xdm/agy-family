@@ -4,8 +4,14 @@
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 import { randomToken } from '../../server-core/src/crypto.mjs';
-import { checkOfflineMembersAndAlert, createApp, syncServerPricingCache } from '../../server-core/src/index.mjs';
+import {
+  checkOfflineMembersAndAlert,
+  createApp,
+  pruneStaleRecords,
+  syncServerPricingCache,
+} from '../../server-core/src/index.mjs';
 import { ensureSchemaVersioned } from '../../server-core/src/schema.mjs';
 import { createSqliteAdapter } from './db-sqlite.mjs';
 
@@ -19,6 +25,25 @@ const PROXY_HEADERS_ALL = new Set([
 ]);
 const CLOUDFLARE_ONLY_HEADERS = new Set(['cf-connecting-ip', 'cf-ipcountry']);
 const SAFE_HOST_RE = /^[A-Za-z0-9.\-:\[\]]{1,255}$/;
+const COMPRESSIBLE_CT_RE = /^(?:text\/|application\/(?:json|javascript|xml)|image\/svg\+xml)/i;
+const MIN_COMPRESS_BYTES = 1024;
+
+function negotiateEncoding(acceptHeader) {
+  if (!acceptHeader) return '';
+  const lower = String(acceptHeader).toLowerCase();
+  if (/\bbr\b(?![^,]*;\s*q=0(?:\.0+)?\b)/.test(lower)) return 'br';
+  if (/\bgzip\b(?![^,]*;\s*q=0(?:\.0+)?\b)/.test(lower)) return 'gzip';
+  return '';
+}
+
+function appendVaryHeader(existing, token) {
+  if (!existing) return token;
+  const parts = String(existing)
+    .split(',')
+    .map((s) => s.trim().toLowerCase());
+  if (parts.includes('*') || parts.includes(token.toLowerCase())) return existing;
+  return `${existing}, ${token}`;
+}
 
 export function startNodeServer({
   port = Number(process.env.PORT || 8787),
@@ -29,6 +54,7 @@ export function startNodeServer({
   trustProxy = process.env.TRUST_PROXY || '',
   envDefaults = {},
   disableBackgroundJobs = dbPath === ':memory:',
+  installSignalHandlers = false,
 } = {}) {
   const effectiveAdminKey = adminKey || randomToken('adm');
   const generatedAdminKey = !adminKey;
@@ -121,15 +147,46 @@ export function startNodeServer({
       webRes.headers.forEach((v, k) => {
         outHeaders[k] = v;
       });
+      let buf = Buffer.from(await webRes.arrayBuffer());
+      const contentType = String(outHeaders['content-type'] || '');
+      if (COMPRESSIBLE_CT_RE.test(contentType) && !outHeaders['content-encoding']) {
+        outHeaders.vary = appendVaryHeader(outHeaders.vary, 'Accept-Encoding');
+        if (req.method !== 'HEAD' && buf.length >= MIN_COMPRESS_BYTES) {
+          const enc = negotiateEncoding(req.headers['accept-encoding']);
+          if (enc === 'br') {
+            const compressed = brotliCompressSync(buf, {
+              params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+            });
+            if (compressed.length < buf.length) {
+              buf = compressed;
+              outHeaders['content-encoding'] = 'br';
+              outHeaders['content-length'] = String(buf.length);
+            }
+          } else if (enc === 'gzip') {
+            const compressed = gzipSync(buf, { level: 6 });
+            if (compressed.length < buf.length) {
+              buf = compressed;
+              outHeaders['content-encoding'] = 'gzip';
+              outHeaders['content-length'] = String(buf.length);
+            }
+          }
+        }
+      }
       res.writeHead(webRes.status, outHeaders);
-      const buf = Buffer.from(await webRes.arrayBuffer());
-      res.end(buf);
+      res.end(req.method === 'HEAD' ? undefined : buf);
     } catch (err) {
       console.error('[agy-family] unhandled server error', err);
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Internal server error' }));
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Internal server error' }));
+      } else {
+        res.destroy();
+      }
     }
   });
+  server.headersTimeout = 15_000;
+  server.requestTimeout = 30_000;
+  server.keepAliveTimeout = 5_000;
 
   let offlineCheckTimer = null;
   if (!disableBackgroundJobs) {
@@ -137,8 +194,9 @@ export function startNodeServer({
       try {
         await ensureSchemaVersioned(db);
         await syncServerPricingCache(db, { force: false });
+        await pruneStaleRecords(db);
       } catch {
-        // Ignore startup pricing sync errors cleanly.
+        // Ignore startup pricing/pruning errors cleanly.
       }
     }, 2_000).unref?.();
 
@@ -147,11 +205,53 @@ export function startNodeServer({
         await ensureSchemaVersioned(db);
         await checkOfflineMembersAndAlert(db, { envDefaults: mergedDefaults });
         await syncServerPricingCache(db, { force: false });
+        await pruneStaleRecords(db);
       } catch {
         // Ignore transient offline-check failures in background loop.
       }
     }, 6 * 60 * 60 * 1000);
     offlineCheckTimer.unref?.();
+  }
+
+  let closingPromise = null;
+  let onSignal = null;
+  const close = () => {
+    if (closingPromise) return closingPromise;
+    closingPromise = new Promise((done) => {
+      if (onSignal) {
+        process.off('SIGINT', onSignal);
+        process.off('SIGTERM', onSignal);
+        onSignal = null;
+      }
+      if (offlineCheckTimer) {
+        clearInterval(offlineCheckTimer);
+        offlineCheckTimer = null;
+      }
+      server.closeIdleConnections?.();
+      const forceTimer = setTimeout(() => {
+        server.closeAllConnections?.();
+      }, 5_000);
+      forceTimer.unref?.();
+      server.close(() => {
+        clearTimeout(forceTimer);
+        try {
+          db.close();
+        } catch {
+          // Ignore close errors.
+        }
+        done();
+      });
+    });
+    return closingPromise;
+  };
+
+  if (installSignalHandlers) {
+    onSignal = async () => {
+      await close();
+      process.exit(0);
+    };
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
   }
 
   return new Promise((resolveStart, rejectStart) => {
@@ -166,21 +266,7 @@ export function startNodeServer({
         host,
         adminKey: effectiveAdminKey,
         generatedAdminKey,
-        close: () =>
-          new Promise((done) => {
-            if (offlineCheckTimer) {
-              clearInterval(offlineCheckTimer);
-              offlineCheckTimer = null;
-            }
-            server.close(() => {
-              try {
-                db.close();
-              } catch {
-                // Ignore close errors.
-              }
-              done();
-            });
-          }),
+        close,
       });
     });
   });
@@ -188,18 +274,12 @@ export function startNodeServer({
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1]);
 if (isMain) {
-  startNodeServer()
+  startNodeServer({ installSignalHandlers: true })
     .then((inst) => {
       console.log(`agy-family server listening on http://${inst.host}:${inst.port}`);
       if (inst.generatedAdminKey) {
         console.log(`Generated temporary Admin Key (set AGY_FAMILY_ADMIN_KEY in production): ${inst.adminKey}`);
       }
-      const shutdown = async () => {
-        await inst.close();
-        process.exit(0);
-      };
-      process.on('SIGINT', shutdown);
-      process.on('SIGTERM', shutdown);
     })
     .catch((err) => {
       console.error('Failed to start agy-family server:', err);

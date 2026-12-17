@@ -1233,5 +1233,30 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     });
   }
 
+  if (request.method === 'GET' && path === '/api/admin/backup.sqlite') {
+    if (typeof db.exportBackupBytes !== 'function') {
+      return adminJsonRes(
+        {
+          error:
+            'Online SQLite file backup is supported on self-hosted Node.js / Docker deployments. On Cloudflare D1, run: npx wrangler d1 export DB --remote --output backup.sql',
+        },
+        501,
+      );
+    }
+    const bytes = await db.exportBackupBytes();
+    const dayTag = new Date(now).toISOString().slice(0, 10);
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/vnd.sqlite3',
+        'Content-Disposition': `attachment; filename="agy-family-backup-${dayTag}.sqlite"`,
+        'Content-Length': String(bytes.byteLength),
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
   return null;
 }

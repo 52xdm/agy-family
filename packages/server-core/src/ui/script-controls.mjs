@@ -705,11 +705,31 @@ let autoRefreshSec = (() => {
 })();
 let autoRefreshTimer = null;
 let lastBoardFetchedAt = 0;
+let lastUserInteractionAt = Date.now();
+
+function noteUserInteraction() {
+  const prevIdle = Date.now() - lastUserInteractionAt > 300_000;
+  lastUserInteractionAt = Date.now();
+  if (prevIdle) maybeWakeAutoRefresh();
+}
+window.addEventListener('pointerdown', noteUserInteraction, { passive: true });
+window.addEventListener('keydown', noteUserInteraction, { passive: true });
 
 function formatRefreshLabel(sec) {
   if (!sec) return lang === 'zh' ? '关闭' : 'Off';
   if (sec < 60) return sec + 's';
   return Math.round(sec / 60) + 'm';
+}
+
+function computeEffectiveRefreshDelayMs() {
+  let delayMs = autoRefreshSec * 1000;
+  if (Date.now() - lastUserInteractionAt > 300_000 && delayMs < 30_000) {
+    delayMs = 30_000;
+  }
+  if (typeof consecutiveBoardErrors === 'number' && consecutiveBoardErrors > 0) {
+    delayMs = Math.min(300_000, delayMs * Math.pow(2, Math.min(consecutiveBoardErrors, 4)));
+  }
+  return delayMs;
 }
 
 function scheduleAutoRefresh(delayOverrideMs) {
@@ -720,16 +740,16 @@ function scheduleAutoRefresh(delayOverrideMs) {
   const sel = document.getElementById('autoRefreshSelect');
   if (sel && String(sel.value) !== String(autoRefreshSec)) sel.value = String(autoRefreshSec);
   if (sel) updateCustomSelectTrigger(sel);
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
   const dot = document.getElementById('syncDot');
-  if (dot) dot.classList.toggle('paused', autoRefreshSec <= 0);
-  if (autoRefreshSec > 0 && !boardInFlight && !boardAuthGated) {
+  if (dot) dot.classList.toggle('paused', autoRefreshSec <= 0 || isOffline);
+  if (autoRefreshSec > 0 && !boardInFlight && !boardAuthGated && !document.hidden && !isOffline) {
     const delay = typeof delayOverrideMs === 'number' && delayOverrideMs >= 0
       ? delayOverrideMs
-      : autoRefreshSec * 1000;
+      : computeEffectiveRefreshDelayMs();
     autoRefreshTimer = setTimeout(() => {
       autoRefreshTimer = null;
-      if (document.hidden) {
-        scheduleAutoRefresh();
+      if (document.hidden || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
         return;
       }
       fetchBoard({ silent: true }).catch(() => {});
@@ -738,9 +758,9 @@ function scheduleAutoRefresh(delayOverrideMs) {
 }
 
 function maybeWakeAutoRefresh() {
-  if (document.hidden || autoRefreshSec <= 0 || boardInFlight || boardAuthGated) return;
+  if (document.hidden || (typeof navigator !== 'undefined' && navigator.onLine === false) || autoRefreshSec <= 0 || boardInFlight || boardAuthGated) return;
   const elapsed = Date.now() - lastBoardFetchedAt;
-  const intervalMs = autoRefreshSec * 1000;
+  const intervalMs = computeEffectiveRefreshDelayMs();
   if (elapsed >= intervalMs) {
     fetchBoard({ silent: true }).catch(() => {});
   } else if (!autoRefreshTimer) {
@@ -771,8 +791,24 @@ document.getElementById('autoRefreshSelect')?.addEventListener('change', (ev) =>
   }
 });
 
-document.addEventListener('visibilitychange', maybeWakeAutoRefresh);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    if (autoRefreshTimer) {
+      clearTimeout(autoRefreshTimer);
+      autoRefreshTimer = null;
+    }
+  } else {
+    maybeWakeAutoRefresh();
+  }
+});
 window.addEventListener('focus', maybeWakeAutoRefresh);
+window.addEventListener('online', () => {
+  consecutiveBoardErrors = 0;
+  maybeWakeAutoRefresh();
+});
+window.addEventListener('offline', () => {
+  scheduleAutoRefresh();
+});
 
 document.getElementById('refreshBtn')?.addEventListener('click', () => {
   fetchBoard();
@@ -1018,7 +1054,33 @@ document.addEventListener('keydown', (e) => {
       return;
     }
   }
-  if (e.key === 'Escape') closeRangePopover();
+  if (e.key === 'Escape') {
+    if (document.getElementById('rangePopover')?.classList.contains('open')) {
+      closeRangePopover();
+      return;
+    }
+    if (minVerMenuOpen) {
+      closeMinClientVerMenu(false);
+      return;
+    }
+    if (document.getElementById('upgradeOverlay')?.classList.contains('open')) {
+      closeUpgradeModal();
+      return;
+    }
+    if (document.getElementById('guideOverlay')?.classList.contains('open')) {
+      document.getElementById('guideOverlay').classList.remove('open');
+      syncModalScrollLock();
+      return;
+    }
+    if (document.getElementById('adminOverlay')?.classList.contains('open')) {
+      pendingAdminTab = '';
+      pendingAdminFocus = '';
+      closeMinClientVerMenu(false);
+      document.getElementById('adminOverlay').classList.remove('open');
+      syncModalScrollLock();
+      return;
+    }
+  }
 });
 
 document.querySelectorAll('#periodPresets button').forEach((btn) => {

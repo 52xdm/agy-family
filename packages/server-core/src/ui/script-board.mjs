@@ -40,7 +40,8 @@ function updateFocusChip() {
   }
 }
 
-function renderActivityChart(d) {
+function renderActivityChart(d, opts) {
+  const silent = Boolean(opts && opts.silent);
   const svg = document.getElementById('hourlyChart');
   const tip = document.getElementById('chartTip');
   const head = document.getElementById('chartHeading');
@@ -151,9 +152,11 @@ function renderActivityChart(d) {
   });
 
   svg.innerHTML = parts.join('');
-  svg.classList.remove('chart-pop');
-  void svg.offsetWidth;
-  svg.classList.add('chart-pop');
+  if (!silent) {
+    svg.classList.remove('chart-pop');
+    void svg.offsetWidth;
+    svg.classList.add('chart-pop');
+  }
   svg.onmousemove = (e) => {
     const g = e.target.closest('.h-bar-g');
     if (!g) return;
@@ -856,7 +859,8 @@ function syncSortHeaders() {
   });
 }
 
-function renderMemberRows(d) {
+function renderMemberRows(d, opts) {
+  const silent = Boolean(opts && opts.silent);
   syncSortHeaders();
   const tbody = document.getElementById('memberRows');
   const ribbonStrip = document.getElementById('ribbonStrip');
@@ -893,9 +897,15 @@ function renderMemberRows(d) {
   const isSubMode = d.summary?.quotaMode === 'subscription';
   const isLowSample = Boolean(d.summary?.isLowSampleRelative);
   const memberCount = Number(d.summary?.memberCount) || sorted.length || 1;
-  const prevExpandedHtml = expandedMemberId
-    ? (document.getElementById('detail-cell-' + expandedMemberId)?.innerHTML || '')
+  const prevDetailCell = expandedMemberId ? document.getElementById('detail-cell-' + expandedMemberId) : null;
+  const prevDetailRow = silent && prevDetailCell ? prevDetailCell.closest('tr.detail-row') : null;
+  const prevExpandedHtml = expandedMemberId && !prevDetailRow
+    ? (prevDetailCell?.innerHTML || '')
     : '';
+  const prevHoveredMid =
+    typeof activeQtipAnchor !== 'undefined' && activeQtipAnchor
+      ? activeQtipAnchor.getAttribute('data-meter-mid') || ''
+      : '';
 
   const poolStateOf = (p) => {
     if (!p || !p.available || p.status === 'pending') return '';
@@ -1250,7 +1260,7 @@ function renderMemberRows(d) {
       ? '<span class="meta-chunk" title="' + esc(lang === 'zh' ? '该成员未分配 Antigravity 额度（0%），未接入客户端时不阻断周池校准；接入后自动纳入离线与误用监测' : 'Assigned 0% Antigravity share; excluded from coverage while unconnected, and automatically monitored once connected') + '"><span class="live-dot idle"></span><span>' + esc(lang === 'zh' ? '0% · 未接入同步端' : '0% · Not connected') + '</span></span>'
       : '<span class="meta-chunk" title="' + esc(presenceTip) + '"><span class="live-dot ' + dotCls + '"></span><span>' + esc(presenceLbl) + ' ' + esc(fmtAgo(m.lastSeenAt)) + '</span></span>';
     let rowHtml = '<tr class="member-row' + (isMe ? ' is-me' : '') + (isExpanded ? ' is-expanded' : '') + '" data-member-id="' + esc(m.id) + '">' +
-      '<td><div class="member-cell">' +
+      '<td data-label="' + esc(t('colMember')) + '"><div class="member-cell">' +
         '<span class="toggle-tri' + (isExpanded ? ' open' : '') + '">' + triSvg + '</span>' +
         '<div class="member-info">' +
           '<div class="member-name-row"><span class="dot" style="background:' + esc(m.color) + '"></span><span class="member-name">' + esc(m.name) + '</span>' + roleTag + meTag + clientVerTag + lockTag + statusTag + acctAlertTag + integrityTag + '</div>' +
@@ -1259,21 +1269,31 @@ function renderMemberRows(d) {
           devRowHtml +
         '</div>' +
       '</div></td>' +
-      '<td><div class="meter-box" data-meter-mid="' + esc(m.id) + '">' + meterBoxInner + '</div></td>' +
-      '<td class="c"><div class="spend-cell mono" title="' + esc(shareCellTip) + '">' + fmtPct(m.sharePct, m.usedUsd) + '</div><div class="sub-cell mono">' + subParts.map((p) => '<span class="nw">' + esc(p) + '</span>').join('') + '</div></td>' +
-      '<td class="c"><div class="mono" style="font-weight:500">' + fmtTok(m.usedTokens) + '</div><div class="sub-cell mono"><span class="nw">' + m.steps + (lang === 'zh' ? ' 轮' : ' steps') + '</span>' + (m.cacheHitPct > 0 ? '<span class="nw">' + m.cacheHitPct + '% ' + (lang === 'zh' ? '缓存' : 'cache') + '</span>' : '') + '</div></td>' +
-      '<td class="c"><div class="model-cell-main">' + primaryModel + '</div><div class="sub-cell mono">' + esc(clientSub) + '</div></td>' +
+      '<td data-label="' + esc(t('colCap')) + '"><div class="meter-box" data-meter-mid="' + esc(m.id) + '">' + meterBoxInner + '</div></td>' +
+      '<td class="c" data-label="' + esc(t('colUsd')) + '"><div class="spend-cell mono" title="' + esc(shareCellTip) + '">' + fmtPct(m.sharePct, m.usedUsd) + '</div><div class="sub-cell mono">' + subParts.map((p) => '<span class="nw">' + esc(p) + '</span>').join('') + '</div></td>' +
+      '<td class="c" data-label="' + esc(t('colTokens')) + '"><div class="mono" style="font-weight:500">' + fmtTok(m.usedTokens) + '</div><div class="sub-cell mono"><span class="nw">' + m.steps + (lang === 'zh' ? ' 轮' : ' steps') + '</span>' + (m.cacheHitPct > 0 ? '<span class="nw">' + m.cacheHitPct + '% ' + (lang === 'zh' ? '缓存' : 'cache') + '</span>' : '') + '</div></td>' +
+      '<td class="c" data-label="' + esc(t('colMix')) + '"><div class="model-cell-main">' + primaryModel + '</div><div class="sub-cell mono">' + esc(clientSub) + '</div></td>' +
     '</tr>';
     if (isExpanded) {
       rowHtml += '<tr class="detail-row"><td colspan="5" id="detail-cell-' + esc(m.id) + '"></td></tr>';
     }
     return rowHtml;
   }).join('');
-  if (expandedMemberId && prevExpandedHtml) {
+  if (expandedMemberId && prevDetailRow) {
+    const placeholder = document.getElementById('detail-cell-' + expandedMemberId)?.closest('tr.detail-row');
+    if (placeholder) placeholder.replaceWith(prevDetailRow);
+  } else if (expandedMemberId && prevExpandedHtml) {
     const newBox = document.getElementById('detail-cell-' + expandedMemberId);
     if (newBox) newBox.innerHTML = prevExpandedHtml;
   }
-  if (typeof hideQuotaTip === 'function' && typeof activeQtipAnchor !== 'undefined' && activeQtipAnchor && !activeQtipAnchor.isConnected) {
+  if (prevHoveredMid && typeof showQuotaTipFor === 'function') {
+    const nextAnchor = tbody.querySelector('.meter-box[data-meter-mid="' + CSS.escape(prevHoveredMid) + '"]');
+    if (nextAnchor) {
+      showQuotaTipFor(nextAnchor);
+    } else if (typeof hideQuotaTip === 'function') {
+      hideQuotaTip();
+    }
+  } else if (typeof hideQuotaTip === 'function' && typeof activeQtipAnchor !== 'undefined' && activeQtipAnchor && !activeQtipAnchor.isConnected) {
     hideQuotaTip();
   }
 }
@@ -1447,7 +1467,7 @@ function buildQuotaTipHtml(memberId) {
     (notes.length ? '<div class="qtip-notes">' + notes.join('') + '</div>' : '');
 }
 
-function renderBoard(d) {
+function renderBoard(d, opts) {
   if (d.serverVersion) {
     boardServerVersion = d.serverVersion;
     syncDisplayedVersion(d.serverVersion);
@@ -1960,8 +1980,8 @@ function renderBoard(d) {
 
   lastBoardMembers = {};
   (d.members || []).forEach((m) => { lastBoardMembers[m.id] = m; });
-  renderMemberRows(d);
-  renderActivityChart(d);
+  renderMemberRows(d, opts);
+  renderActivityChart(d, opts);
   renderModelBreakdown(d);
 }
 

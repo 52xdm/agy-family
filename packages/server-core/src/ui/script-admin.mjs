@@ -2008,7 +2008,14 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
           lang === 'zh'
             ? '确定永久删除该成员在 ' + (cutoffLabel || '起计时间') + ' 之前已入库的历史用量记录吗？此操作不可撤销。'
             : 'Permanently delete historical usage buckets recorded before ' + (cutoffLabel || 'the cutoff') + ' for this member? This cannot be undone.';
-        if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(confirmMsg)) {
+        const confirmed = typeof showConfirmDialog === 'function'
+          ? await showConfirmDialog({
+              title: lang === 'zh' ? '清理起计前历史记录' : 'Purge Pre-Cutoff History',
+              message: confirmMsg,
+              confirmText: lang === 'zh' ? '确认永久清理' : 'Purge history',
+            })
+          : !(typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(confirmMsg));
+        if (!confirmed) {
           return;
         }
         patchBody.purgeBeforeUsageSince = true;

@@ -216,8 +216,9 @@ export function jsonRes(body, status = 200, extraHeaders = {}, { allowCors = tru
   };
   if (allowCors) {
     headers['Access-Control-Allow-Origin'] = '*';
-    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-View-Key';
+    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-View-Key, If-None-Match';
     headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
+    headers['Access-Control-Expose-Headers'] = 'ETag';
   }
   if (isNullBody) {
     return new Response(null, { status, headers });
@@ -229,7 +230,10 @@ export function adminJsonRes(body, status = 200, extraHeaders = {}) {
   return jsonRes(body, status, extraHeaders, { allowCors: false });
 }
 
-export function htmlRes(html, status = 200) {
+export function htmlRes(html, status = 200, { externalAssets = false } = {}) {
+  const csp = externalAssets
+    ? "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    : "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
   return new Response(html, {
     status,
     headers: {
@@ -238,8 +242,7 @@ export function htmlRes(html, status = 200) {
       'Referrer-Policy': 'no-referrer',
       'X-Content-Type-Options': 'nosniff',
       'X-Frame-Options': 'DENY',
-      'Content-Security-Policy':
-        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      'Content-Security-Policy': csp,
     },
   });
 }

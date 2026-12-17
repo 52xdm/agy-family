@@ -8224,3 +8224,91 @@ test('self-hosted server-node hardening: 0o600 DB permissions, Brotli/Gzip compr
   // Re-entrant close settles cleanly without throwing
   await Promise.all([inst.close(), inst.close()]);
 });
+
+test('Stage 5 web dashboard: external immutable versioned assets, strict script-src self CSP, /api/board ETag 304, dialog ARIA, and zero window.confirm', async () => {
+  const { SERVER_VERSION } = await import('../packages/server-core/src/http-utils.mjs');
+  const db = createSqliteAdapter(':memory:');
+  let clock = Date.UTC(2026, 11, 17, 12, 0, 0);
+  const app = createApp({ db, adminKey: 'adm_stage5', nowFn: () => clock });
+
+  // 1. GET /?assets=external serves lightweight HTML pointing to versioned immutable CSS & JS with strict script-src 'self',
+  //    while default GET / serves the isolate-cached single-file HTML bundle for 100% backwards compatibility
+  const defaultRootRes = await app(new Request('https://family.example/'));
+  assert.equal(defaultRootRes.status, 200);
+  assert.match(await defaultRootRes.text(), /<script>[\s\S]+<\/script>/);
+
+  const rootRes = await app(new Request('https://family.example/?assets=external'));
+  assert.equal(rootRes.status, 200);
+  const csp = rootRes.headers.get('content-security-policy') || '';
+  assert.match(csp, /script-src 'self';/, 'GET /?assets=external must drop unsafe-inline from script-src');
+  const rootHtml = await rootRes.text();
+  assert.ok(rootHtml.includes(`/assets/app.${SERVER_VERSION}.css`));
+  assert.ok(rootHtml.includes(`/assets/app.${SERVER_VERSION}.js`));
+  assert.doesNotMatch(rootHtml, /<script>[\s\S]+<\/script>/, 'external-assets HTML should not inline the 160KB JS bundle');
+
+  // Verify ARIA dialog attributes on all 4 modals
+  for (const id of ['guideOverlay', 'upgradeOverlay', 'adminOverlay', 'confirmOverlay']) {
+    const tagRe = new RegExp(`id="${id}"[^>]*role="dialog"[^>]*aria-modal="true"|role="dialog"[^>]*aria-modal="true"[^>]*id="${id}"`);
+    assert.match(rootHtml, tagRe, `${id} must declare role="dialog" and aria-modal="true"`);
+  }
+
+  // 2. Versioned CSS & JS bundles return immutable caching + 304 on If-None-Match
+  const jsRes = await app(new Request(`https://family.example/assets/app.${SERVER_VERSION}.js`));
+  assert.equal(jsRes.status, 200);
+  assert.equal(jsRes.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+  const jsEtag = jsRes.headers.get('etag');
+  assert.ok(jsEtag);
+  const jsSource = await jsRes.text();
+  assert.doesNotThrow(() => new Function(jsSource), 'external JS bundle must parse cleanly');
+  assert.ok(jsSource.includes('typeof showConfirmDialog === \'function\''), 'purge confirmation must prefer custom showConfirmDialog modal');
+
+  const js304 = await app(
+    new Request(`https://family.example/assets/app.${SERVER_VERSION}.js`, {
+      headers: { 'If-None-Match': jsEtag },
+    }),
+  );
+  assert.equal(js304.status, 304);
+  assert.equal(await js304.text(), '');
+
+  const cssRes = await app(new Request(`https://family.example/assets/app.${SERVER_VERSION}.css`));
+  assert.equal(cssRes.status, 200);
+  assert.equal(cssRes.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+
+  // 3. GET /api/board emits weak ETag, returns 304 within same state, and invalidates ETag on mutation
+  const b1 = await app(new Request('https://family.example/api/board?period=today'));
+  assert.equal(b1.status, 200);
+  const etag1 = b1.headers.get('etag');
+  assert.match(etag1 || '', /^W\/"agf-[0-9a-f]{24}"$/);
+
+  clock += 5_000; // 5s silent poll with zero DB changes
+  const b304 = await app(
+    new Request('https://family.example/api/board?period=today', {
+      headers: { 'If-None-Match': etag1 },
+    }),
+  );
+  assert.equal(b304.status, 304);
+  assert.equal(await b304.text(), '');
+
+  // Mutate board state (add a member) -> ETag MUST change and return 200 OK
+  const createRes = await app(
+    new Request('https://family.example/api/admin/members', {
+      method: 'POST',
+      headers: { 'X-Admin-Key': 'adm_stage5', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Bob' }),
+    }),
+  );
+  assert.equal(createRes.status, 201);
+
+  const b2 = await app(
+    new Request('https://family.example/api/board?period=today', {
+      headers: { 'If-None-Match': etag1 },
+    }),
+  );
+  assert.equal(b2.status, 200);
+  const etag2 = b2.headers.get('etag');
+  assert.notEqual(etag2, etag1);
+  const b2Json = await b2.json();
+  assert.equal(b2Json.members.length, 1);
+
+  db.close();
+});

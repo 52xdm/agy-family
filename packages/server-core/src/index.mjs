@@ -3,6 +3,7 @@ import { USAGE_SOURCES } from '../../core/src/usage-sources.mjs';
 // Framework-free Web Standard Fetch API server shared across Cloudflare Workers (D1)
 // and Docker / Node.js (built-in node:sqlite).
 
+import { sha256Hex } from './crypto.mjs';
 import {
   HttpError,
   htmlRes,
@@ -29,7 +30,28 @@ import {
   resolveFamilyQuotas,
   syncServerPricingCache,
 } from './stats.mjs';
-import { FAVICON_SVG, renderDashboardHtml } from './ui.mjs';
+import { FAVICON_SVG, renderDashboardCss, renderDashboardHtml, renderDashboardJs } from './ui.mjs';
+
+function ifNoneMatchHits(request, etag) {
+  const raw = request.headers.get('if-none-match');
+  if (!raw || !etag) return false;
+  const target = etag.replace(/^W\//i, '').trim();
+  return raw
+    .split(',')
+    .map((part) => part.trim())
+    .some((part) => part === '*' || part.replace(/^W\//i, '').trim() === target);
+}
+
+async function computeBoardEtag(payload, now) {
+  const bucket30s = Math.floor(now / 30_000);
+  const canonical = JSON.stringify(payload, (key, val) => {
+    if (key === 'generatedAt' || key === 'endMs' || key === 'windowEndMs') return bucket30s;
+    if (typeof val === 'number' && key.endsWith('ResetInMs')) return Math.floor(val / 60_000);
+    return val;
+  });
+  const digest = await sha256Hex(canonical);
+  return `W/"agf-${digest.slice(0, 24)}"`;
+}
 
 export { SERVER_VERSION };
 
@@ -141,13 +163,45 @@ export function createApp({
         });
       }
 
+      // Versioned immutable CSS & JS bundles (zero D1 reads!)
+      const assetMatch = request.method === 'GET' ? path.match(/^\/assets\/app\.([A-Za-z0-9._-]+)\.(css|js)$/) : null;
+      if (assetMatch) {
+        const reqVer = assetMatch[1];
+        const kind = assetMatch[2];
+        const cleanVer = String(serverVersion || SERVER_VERSION).replace(/^v/i, '').trim();
+        const etag = `"agf-${kind}-${cleanVer}"`;
+        const cacheControl = reqVer === cleanVer ? 'public, max-age=31536000, immutable' : 'no-cache';
+        const baseHeaders = {
+          ETag: etag,
+          'Cache-Control': cacheControl,
+          'Referrer-Policy': 'no-referrer',
+          'X-Content-Type-Options': 'nosniff',
+        };
+        if (ifNoneMatchHits(request, etag)) {
+          return new Response(null, { status: 304, headers: baseHeaders });
+        }
+        const body = kind === 'css' ? renderDashboardCss() : renderDashboardJs({ serverVersion: cleanVer });
+        return new Response(body, {
+          status: 200,
+          headers: {
+            ...baseHeaders,
+            'Content-Type': kind === 'css' ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8',
+          },
+        });
+      }
+
       const authRes = await handleAuthRoute({ request, url, path, now, ctx });
       if (authRes) return authRes;
 
-      // Dashboard Shell HTML
+      // Dashboard Shell HTML (isolate-cached inline bundle by default; `?assets=external` enables external immutable bundles + strict script-src 'self')
       if (request.method === 'GET' && path === '/') {
         const settings = await loadSettings(db, envDefaults, { includePricing: false });
-        return htmlRes(renderDashboardHtml({ boardTitle: settings.boardTitle }));
+        const useExternal = url.searchParams.get('assets') === 'external';
+        return htmlRes(
+          renderDashboardHtml({ boardTitle: settings.boardTitle, serverVersion, externalAssets: useExternal }),
+          200,
+          { externalAssets: useExternal },
+        );
       }
 
       // Board JSON
@@ -183,7 +237,12 @@ export function createApp({
             ...m, updateDeviceCount: reports.get(m.id).filter(d => ['blocked', 'update'].includes(d.status)).length,
           } : m);
         }
-        return jsonRes(payload, 200, {}, { allowCors: settings.boardAccessMode !== 'cli-only' });
+        const etag = await computeBoardEtag(payload, now);
+        const allowCors = settings.boardAccessMode !== 'cli-only';
+        if (ifNoneMatchHits(request, etag)) {
+          return jsonRes(null, 304, { ETag: etag }, { allowCors });
+        }
+        return jsonRes(payload, 200, { ETag: etag }, { allowCors });
       }
 
       // Board CSV Settlement Export

@@ -495,6 +495,7 @@ function mqHealthCls(pct) {
 }
 
 function applyI18n() {
+  document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
   document.getElementById('langBtn').textContent = lang === 'zh' ? 'EN' : '中文';
   document.querySelector('th.col-share').title = t('reportedShareHelp');
   document.querySelectorAll('[data-i18n]').forEach((el) => {
@@ -576,6 +577,24 @@ function applyI18n() {
   if (dhTokLbl) dhTokLbl.textContent = lang === 'zh' ? 'Deploy Hook Bearer Token（选填 · 仅服务端保存）' : 'Deploy Hook Bearer Token (optional · stored server-side only)';
   const dhClrBtn = document.getElementById('clearDeployHookTokenBtn');
   if (dhClrBtn) dhClrBtn.textContent = lang === 'zh' ? '清除已存 Token' : 'Clear saved token';
+  const vkInp = document.getElementById('setViewKey');
+  if (vkInp && !vkInp.dataset.customPlaceholder) {
+    vkInp.placeholder = lang === 'zh' ? '留空不加密' : 'Leave blank for public';
+  }
+  const dhTokInp = document.getElementById('setDeployHookToken');
+  if (dhTokInp && !pendingClearDeployHookToken) {
+    dhTokInp.placeholder = lang === 'zh' ? '留空不传或保持已存 Token' : 'Leave blank or keep saved token';
+  }
+  const whSel = document.getElementById('setWebhookType');
+  if (whSel) {
+    const autoOpt = whSel.querySelector('option[value="auto"]');
+    if (autoOpt) autoOpt.textContent = lang === 'zh' ? '自动识别' : 'Auto-detect';
+    const ddOpt = whSel.querySelector('option[value="dingtalk"]');
+    if (ddOpt) ddOpt.textContent = lang === 'zh' ? '钉钉' : 'DingTalk';
+    const wcOpt = whSel.querySelector('option[value="wecom"]');
+    if (wcOpt) wcOpt.textContent = lang === 'zh' ? '企业微信' : 'WeCom';
+    updateCustomSelectTrigger(whSel);
+  }
 }
 
 function getEffectiveUpdateState(cleanCur) {
@@ -979,6 +998,29 @@ function renderInitialSkeleton() {
 let boardInFlight = false;
 let boardAbortCtrl = null;
 let boardAuthGated = false;
+let lastBoardEtag = '';
+let lastBoardQueryKey = '';
+let consecutiveBoardErrors = 0;
+let lastExpandedDetailFp = '';
+
+function computeMemberDetailFp(d, memberId) {
+  if (!d || !memberId || !Array.isArray(d.members)) return '';
+  const m = d.members.find((x) => x.id === memberId);
+  if (!m) return '';
+  return [
+    d.period || '',
+    d.window?.fromDate || '',
+    d.window?.toDate || '',
+    m.lastSeenAt || 0,
+    m.usedTokens || 0,
+    m.steps || 0,
+    m.usedUsd || 0,
+    m.integrityFlags7d || 0,
+    m.updateDeviceCount || 0,
+    m.lock?.locked ? 1 : 0,
+    m.quotaUsedPct || 0,
+  ].join('|');
+}
 
 async function fetchBoard(opts) {
   const triggerBtn = opts && opts.triggerBtn ? opts.triggerBtn : null;
@@ -1019,15 +1061,34 @@ async function fetchBoard(opts) {
   }
 
   const qs = buildBoardQueryParams(true);
+  const qsStr = qs.toString();
+  const reqHeaders = viewHeaders();
+  if (silent && hasLoadedBoard && lastBoardEtag && lastBoardQueryKey === qsStr) {
+    reqHeaders['If-None-Match'] = lastBoardEtag;
+  }
   try {
-    const res = await fetch('/api/board?' + qs.toString(), {
-      headers: viewHeaders(),
+    const res = await fetch('/api/board?' + qsStr, {
+      headers: reqHeaders,
       redirect: 'error',
       credentials: 'same-origin',
       cache: 'no-store',
       ...(ctrl ? { signal: ctrl.signal } : {}),
     });
     if (seq !== boardReqSeq) return;
+    if (res.status === 304 && hasLoadedBoard) {
+      consecutiveBoardErrors = 0;
+      boardAuthGated = false;
+      lastBoardFetchedAt = Date.now();
+      if (dot) {
+        dot.classList.remove('error');
+        dot.title = '';
+      }
+      const updEl = document.getElementById('updatedLine');
+      if (updEl) {
+        updEl.textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      }
+      return;
+    }
     if (res.status === 401 || res.status === 429) {
       boardAuthGated = true;
       const errJson = await res.json().catch(() => ({}));
@@ -1111,7 +1172,10 @@ async function fetchBoard(opts) {
     }
     const data = await res.json();
     if (seq !== boardReqSeq) return;
+    consecutiveBoardErrors = 0;
     boardAuthGated = false;
+    lastBoardEtag = res.headers.get('etag') || '';
+    lastBoardQueryKey = qsStr;
     if (dot) {
       dot.classList.remove('error');
       dot.title = '';
@@ -1126,13 +1190,19 @@ async function fetchBoard(opts) {
     hasLoadedBoard = true;
     lastBoardFetchedAt = Date.now();
     lastBoardData = data;
-    renderBoard(data);
+    renderBoard(data, { silent });
     if (isTabOrManual) {
       triggerReveal(document.getElementById('memberRows'));
       triggerReveal(document.getElementById('modelList'));
     }
     if (expandedMemberId) {
-      loadMemberDetail(expandedMemberId, { silent });
+      const nextFp = computeMemberDetailFp(data, expandedMemberId);
+      if (!silent || !lastExpandedDetailFp || nextFp !== lastExpandedDetailFp) {
+        lastExpandedDetailFp = nextFp;
+        loadMemberDetail(expandedMemberId, { silent });
+      }
+    } else {
+      lastExpandedDetailFp = '';
     }
     if (!releaseCheckDone) {
       releaseCheckDone = true;
@@ -1140,6 +1210,7 @@ async function fetchBoard(opts) {
     }
   } catch (err) {
     if (seq === boardReqSeq && (timedOut || err?.name !== 'AbortError')) {
+      consecutiveBoardErrors += 1;
       if (dot) {
         dot.classList.add('error');
         dot.title = lang === 'zh'

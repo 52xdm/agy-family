@@ -224,10 +224,10 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
 </main>
 
 <!-- Onboarding Guide Modal -->
-<div class="overlay" id="guideOverlay">
+<div class="overlay" id="guideOverlay" role="dialog" aria-modal="true" aria-labelledby="guideModalTitle">
   <div class="modal-card">
     <div class="modal-head">
-      <h2 data-i18n="guideTitle">30 秒加入家庭组（零隐私泄露）</h2>
+      <h2 id="guideModalTitle" data-i18n="guideTitle">30 秒加入家庭组（零隐私泄露）</h2>
       <button class="btn btn-ghost btn-icon" id="closeGuide" title="Close" aria-label="Close">✕</button>
     </div>
     <div id="guideBody"></div>
@@ -235,7 +235,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
 </div>
 
 <!-- Board & CLI Upgrade Modal -->
-<div class="overlay" id="upgradeOverlay">
+<div class="overlay" id="upgradeOverlay" role="dialog" aria-modal="true" aria-labelledby="upgradeModalTitle">
   <div class="modal-card upg-modal-card">
     <div class="modal-head">
       <h2 id="upgradeModalTitle">版本与更新</h2>
@@ -246,7 +246,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
 </div>
 
 <!-- Cursor Settings-Style 2-Pane Family Manager Modal -->
-<div class="overlay" id="adminOverlay">
+<div class="overlay" id="adminOverlay" role="dialog" aria-modal="true" aria-labelledby="adminActiveTitle">
   <div class="settings-modal is-locked" id="adminModal">
     <aside class="settings-sidebar" id="adminSidebar">
       <div>

@@ -1122,3 +1122,131 @@ test('multi-master: unified verification blocks stale uploads, late-cache resurr
   assert.equal(cfOk.ok, true);
   assert.deepEqual(readBindingPairs(devCf.home), [['board-y', 'Y']]);
 });
+
+test('multi-master: pre-overview snapshot blocks overview-phase races and implicit v1 replacement preserves state on 409', { skip: process.platform === 'win32' }, async (t) => {
+  const readState = (home) => {
+    const f = masterConfigPath(home);
+    const c = localQuotaCachePath(home);
+    const raw = existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : null;
+    const label = (h) => (h === HASH_X ? 'X' : h === HASH_Y ? 'Y' : h);
+    const bindings = (raw?.bindings || (raw ? [raw] : []))
+      .map((b) => [b.hostId || 'v1', label(b.emailHash)])
+      .sort((a, b) => a[0].localeCompare(b[0]));
+    const auth = listQuotaProfiles({ home }).map((p) => label(p.emailHash)).sort();
+    const cache = existsSync(c) ? Object.keys(JSON.parse(readFileSync(c, 'utf8')).accounts || {}).map(label).sort() : [];
+    return { bindings, auth, cache };
+  };
+
+  for (const scenario of ['overview-source', 'overview-target', 'overview-add', 'legacy-plain', 'legacy-force', 'ok']) {
+    const dev = makeDevice(t, scenario);
+    const bx = await startBoard(t, 'X', 'fixture-key-px');
+    const by = await startBoard(t, 'Y', 'fixture-key-py');
+    const isLegacy = scenario.startsWith('legacy-');
+    const isOvRace = scenario.startsWith('overview-');
+    const noX = isLegacy || scenario === 'overview-add';
+    const events = [];
+    let arm = false;
+    let release;
+    let hit;
+    const block = new Promise((r) => { release = r; });
+    const seen = new Promise((r) => { hit = r; });
+    const proxy = createServer(async (req, res) => {
+      const op = new URL(req.url, 'http://127.0.0.1').pathname.split('/').at(-1);
+      if (arm) events.push(op);
+      if (arm && isOvRace && op === 'overview') {
+        hit();
+        await block;
+      }
+      if (arm && isLegacy && op === 'overview') {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end('{}');
+        return;
+      }
+      const chunks = [];
+      for await (const ch of req) chunks.push(ch);
+      const up = await fetch(`${by.url}${req.url}`, {
+        method: req.method,
+        headers: { 'content-type': 'application/json', 'x-admin-key': by.adminKey },
+        body: chunks.length > 0 ? Buffer.concat(chunks) : undefined,
+      });
+      if (arm) events.push(`${op} status ${up.status}`);
+      res.writeHead(up.status, { 'Content-Type': 'application/json' });
+      res.end(await up.text());
+    });
+    await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+    t.after(() => { release(); proxy.close(); });
+    const pyUrl = `http://127.0.0.1:${proxy.address().port}`;
+
+    if (!isLegacy) upsertHostEntry({ id: 'board-x', url: bx.url, adminKey: bx.adminKey }, { home: dev.home });
+    upsertHostEntry({ id: 'board-y', url: pyUrl, adminKey: by.adminKey }, { home: dev.home });
+    if (!noX) assert.equal((await dev.cli(['master', 'bind', '--group', 'board-x', '--email', EMAIL_X, '--no-hook'])).ok, true);
+    if (isLegacy) {
+      writeFileSync(masterConfigPath(dev.home), JSON.stringify({ emailHash: HASH_Y, maskedEmail: 'ma***@example.test' }));
+      await by.addMember({ name: 'MgrY', role: 'manager', email: EMAIL_Y, quotaPct: 100 });
+    } else {
+      assert.equal((await dev.cli(['master', 'bind', '--group', 'board-y', '--email', EMAIL_Y, '--no-hook'])).ok, true);
+    }
+    for (const e of noX ? [EMAIL_Y] : [EMAIL_X, EMAIL_Y]) {
+      dev.setChosenLogin(e);
+      await dev.cli(['login']);
+      ingestStatusLineQuotaPayload({ email: e, quota: { 'gemini-weekly': { remaining_fraction: e === EMAIL_X ? 0.71 : 0.24 } } }, { home: dev.home });
+    }
+    dev.setActive(EMAIL_X);
+    await bx.requestRefresh();
+    await by.requestRefresh();
+    arm = true;
+
+    const flags = scenario === 'legacy-plain' ? [] : ['--force'];
+    const pendingBind = dev.cli(['master', 'bind', '--group', 'board-y', '--email', EMAIL_X, '--no-hook', ...flags], { allowFail: true });
+    if (isOvRace) {
+      await Promise.race([seen, new Promise((_, rej) => setTimeout(() => rej(new Error(`${scenario} overview timeout`)), 5000).unref())]);
+      if (scenario === 'overview-add') {
+        assert.equal((await dev.cli(['master', 'bind', '--group', 'board-x', '--email', EMAIL_X, '--no-hook'])).ok, true);
+        events.push('added X');
+      } else {
+        const target = scenario === 'overview-source' ? 'board-x' : 'board-y';
+        assert.equal((await dev.cli(['master', 'unlink', '--group', target])).ok, true);
+        events.push(`unlinked ${target}`);
+      }
+      release();
+    }
+    const res = await pendingBind;
+    const st = readState(dev.home);
+    const ovX = await bx.overview();
+    const ovY = await by.overview();
+    if (scenario === 'overview-source') {
+      assert.equal(res.ok, false);
+      assert.deepEqual(events, ['overview', 'unlinked board-x', 'overview status 200']);
+      assert.deepEqual(st, { bindings: [['board-y', 'Y']], auth: ['Y'], cache: ['Y'] });
+      assert.equal(ovY.masterSubscriptionQuota?.gemini?.weeklyPct ?? null, null);
+      assert.equal(ovX.quotaRefresh?.state, 'pending');
+      assert.equal(ovY.quotaRefresh?.state, 'pending');
+    } else if (scenario === 'overview-target') {
+      assert.equal(res.ok, false);
+      assert.deepEqual(events, ['overview', 'unlinked board-y', 'overview status 200']);
+      assert.deepEqual(st, { bindings: [['board-x', 'X']], auth: ['X'], cache: ['X'] });
+      assert.equal(ovY.masterSubscriptionQuota?.gemini?.weeklyPct ?? null, null);
+      assert.equal(ovX.quotaRefresh?.state, 'pending');
+      assert.equal(ovY.quotaRefresh?.state, 'pending');
+    } else if (scenario === 'overview-add') {
+      assert.equal(res.ok, false);
+      assert.deepEqual(events, ['overview', 'added X', 'overview status 200']);
+      assert.deepEqual(st.bindings, [['board-x', 'X'], ['board-y', 'Y']]);
+      assert.equal(ovY.masterSubscriptionQuota?.gemini?.weeklyPct ?? null, null);
+      assert.equal(ovY.quotaRefresh?.state, 'pending');
+    } else if (isLegacy) {
+      assert.equal(res.ok, false);
+      assert.deepEqual(events, ['overview', 'master-quota', 'master-quota status 409']);
+      assert.deepEqual(st, { bindings: [['v1', 'Y']], auth: ['Y'], cache: ['Y'] });
+      assert.equal(ovY.masterSubscriptionQuota?.gemini?.weeklyPct ?? null, null);
+      assert.equal(ovY.quotaRefresh?.state, 'pending');
+    } else {
+      assert.equal(res.ok, true);
+      assert.deepEqual(events, ['overview', 'overview status 200', 'master-quota', 'master-quota status 200']);
+      assert.deepEqual(st.bindings, [['board-y', 'X']]);
+      assert.equal(ovY.masterSubscriptionQuota?.gemini?.weeklyPct, 71);
+      assert.equal(ovX.quotaRefresh?.state, 'pending');
+      assert.equal(ovY.quotaRefresh?.state, 'pending');
+    }
+  }
+});

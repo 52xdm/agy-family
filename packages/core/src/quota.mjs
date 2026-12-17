@@ -293,8 +293,9 @@ export function resolveMasterConfigForBoard({
   hosts = undefined,
   hostCount = 0,
   soleHostUrl = '',
+  masterReg = null,
 } = {}) {
-  const reg = readMasterRegistry({ home });
+  const reg = masterReg || readMasterRegistry({ home });
   if (reg.bindings.length === 0) return { binding: null, status: 'unbound' };
   const norm = url ? safeNormalizeBoardUrl(url) : '';
   if (norm) {

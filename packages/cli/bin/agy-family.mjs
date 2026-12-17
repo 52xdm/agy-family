@@ -322,9 +322,9 @@ function formatHostSelectorError(selector, { home = homedir() } = {}) {
   return `Hosted family group not found: "${selector}". Run "agy-family ls" to see all family groups.`;
 }
 
-function resolveBoardMaster({ home = homedir(), url = '', reg = null } = {}) {
+function resolveBoardMaster({ home = homedir(), url = '', reg = null, masterReg = null } = {}) {
   const hostReg = reg || readHostsRegistry({ home });
-  return resolveMasterConfigForBoard({ home, url, hosts: hostReg.hosts });
+  return resolveMasterConfigForBoard({ home, url, hosts: hostReg.hosts, masterReg });
 }
 
 function bindingSnapshot(b) {
@@ -1001,6 +1001,7 @@ async function bindMasterAccountLocally({
   force = false,
   probeLive = true,
   noHook = false,
+  initialSnapshot = null,
 } = {}) {
   const cleanAddr = String(emailAddress || '').trim().toLowerCase();
   const resolvedHash = String(emailHash || (cleanAddr ? hashEmailSha256(cleanAddr) : '')).trim().toLowerCase();
@@ -1030,6 +1031,8 @@ async function bindMasterAccountLocally({
       : [];
   const sameSnapshotList = (a, b) =>
     a.length === b.length && a.every((item, idx) => sameBindingSnapshot(item, b[idx]));
+  const resolveTargetBinding = (reg, masterReg) =>
+    normTargetUrl ? resolveBoardMaster({ home, url: normTargetUrl, reg, masterReg }).binding : null;
   const assertHostAndSnapshots = (reg, masterReg, expected, stage = 'bind') => {
     if (!explicitAdminKey && normTargetUrl && expected.prevHostKey) {
       const liveHost = reg.hosts.find((h) => sameBoardUrl(h.url, normTargetUrl)) || null;
@@ -1040,9 +1043,7 @@ async function bindMasterAccountLocally({
       }
     }
     const curConflicts = listConflictSnapshots(masterReg);
-    const curTarget = normTargetUrl
-      ? masterReg.bindings.find((b) => b.url && sameBoardUrl(b.url, normTargetUrl)) || null
-      : null;
+    const curTarget = resolveTargetBinding(reg, masterReg);
     if (!sameSnapshotList(curConflicts, expected.prevConflicts) || !sameBindingSnapshot(bindingSnapshot(curTarget), expected.prevTarget)) {
       throw new Error(`Master bindings changed concurrently during ${stage}; aborted without overwriting.`);
     }
@@ -1067,14 +1068,21 @@ async function bindMasterAccountLocally({
   const plan = withClientConfigLock(home, () => {
     const reg = readHostsRegistry({ home });
     const prevReg = readMasterRegistry({ home });
+    const baseReg = initialSnapshot?.hostsReg || reg;
+    const baseMasterReg = initialSnapshot?.masterReg || prevReg;
+    const conflictBindings = normTargetUrl
+      ? baseMasterReg.bindings.filter(
+          (b) => b.url && !sameBoardUrl(b.url, normTargetUrl) && normalizeSha256Hex(b.emailHash) === resolvedHash,
+        )
+      : [];
+    const existingTarget = resolveTargetBinding(baseReg, baseMasterReg);
+    const expected = {
+      prevConflicts: listConflictSnapshots(baseMasterReg),
+      prevTarget: bindingSnapshot(existingTarget),
+      prevHostKey: targetKey,
+    };
+    assertHostAndSnapshots(reg, prevReg, expected, 'bind');
     const matchedHost = normTargetUrl ? reg.hosts.find((h) => sameBoardUrl(h.url, normTargetUrl)) : null;
-    if (!explicitAdminKey && normTargetUrl && targetKey) {
-      if (!matchedHost || matchedHost.adminKey !== targetKey) {
-        throw new Error(
-          `Target hosted board "${hostId || normTargetUrl}" was unlinked or its admin key changed during bind; aborted.`,
-        );
-      }
-    }
     const resolvedHostId = hostId || matchedHost?.id || '';
     const entry = {
       ...(normTargetUrl ? { url: normTargetUrl, hostId: resolvedHostId } : {}),
@@ -1083,11 +1091,6 @@ async function bindMasterAccountLocally({
       maskedEmail: resolvedMask,
       boundAt: now,
     };
-    const conflictBindings = normTargetUrl
-      ? prevReg.bindings.filter(
-          (b) => b.url && !sameBoardUrl(b.url, normTargetUrl) && normalizeSha256Hex(b.emailHash) === resolvedHash,
-        )
-      : [];
     if (conflictBindings.length > 0 && !force) {
       const first = conflictBindings[0];
       const err = new Error(
@@ -1097,9 +1100,6 @@ async function bindMasterAccountLocally({
       err.conflict = first;
       throw err;
     }
-    const existingTarget = normTargetUrl
-      ? prevReg.bindings.find((b) => b.url && sameBoardUrl(b.url, normTargetUrl)) || null
-      : null;
     const isReplacingOrMoving = Boolean(
       conflictBindings.length > 0 || (existingTarget && normalizeSha256Hex(existingTarget.emailHash) !== resolvedHash),
     );
@@ -1107,9 +1107,7 @@ async function bindMasterAccountLocally({
       return {
         deferCommit: true,
         entry,
-        prevConflicts: listConflictSnapshots(prevReg),
-        prevTarget: bindingSnapshot(existingTarget),
-        prevHostKey: targetKey,
+        ...expected,
       };
     }
     return { deferCommit: false, ...commitInLock(reg, prevReg, entry) };
@@ -2948,6 +2946,11 @@ async function main() {
       let boundSource = '';
       let boardMgr = null;
 
+      const initialSnapshot = withClientConfigLock(homedir(), () => ({
+        hostsReg: readHostsRegistry(),
+        masterReg: readMasterRegistry(),
+      }));
+
       if (targetUrl && targetKey) {
         try {
           const ov = await adminApiRequest({ url: targetUrl, adminKey: targetKey, path: '/api/admin/overview', timeoutMs: 8_000 });
@@ -3034,6 +3037,7 @@ async function main() {
         force: args.includes('--force') || args.includes('-f'),
         probeLive: true,
         noHook: args.includes('--no-hook'),
+        initialSnapshot,
       });
       return;
     }

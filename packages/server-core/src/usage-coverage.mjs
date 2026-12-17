@@ -20,11 +20,54 @@ export function acceptedCoverage(body, { accountStatus, count, blocked, now }) {
   return Math.min(at, now);
 }
 
+// A distinct marker also invalidates in-flight writes which read an empty sample before a change.
+function invalidateBaseline(now, pool = null) {
+  return {
+    sql: `UPDATE quota_pool_changes SET baseline_json = ?
+          WHERE ${pool ? 'pool = ?' : "pool IN ('gemini-weekly', '3p-weekly')"}`,
+    params: [JSON.stringify({ invalidatedAt: now }), ...(pool ? [pool] : [])],
+  };
+}
+
+// Only administrative changes need this schema check. Keep the reset in the same batch as the edit.
+export async function invalidateWeeklyBaselines(db, stmts, now) {
+  const columns = await db.all('PRAGMA table_info(quota_pool_changes)');
+  if (columns.some(c => c.name === 'baseline_json')) stmts.push(invalidateBaseline(now));
+}
+
+function readBaseline(row) {
+  if (!row?.baseline_json) return null;
+  try {
+    return JSON.parse(row.baseline_json);
+  } catch {
+    return null;
+  }
+}
+
+export function previousWeeklyRate(row, info, planTier, members) {
+  if (!info.resetAt || !sameReset(row?.reset_at, info.resetAt)) return null;
+  const sample = readBaseline(row);
+  if (!sample || !planTier || sample.planTier !== planTier || !Number.isSafeInteger(sample.resetAt) || sample.resetAt <= 0 ||
+      !Number.isFinite(sample.usdPerPct) || sample.usdPerPct <= 0 ||
+      JSON.stringify(sample.memberIds) !== JSON.stringify(members.map(m => m.id).sort())) return null;
+
+  // Compare exact reset times, not hour-rounded bucket boundaries. Allow idle time but not a skipped week.
+  const idle = info.resetAt - 168 * HOUR - sample.resetAt;
+  return idle >= -RESET_TOLERANCE && idle < 168 * HOUR - RESET_TOLERANCE ? sample.usdPerPct : null;
+}
+
 export async function recordPoolChanges(db, before, after) {
   if (!after?.configured) return;
   const saved = await db.all('SELECT * FROM quota_pool_changes');
   const updates = [];
   const legacyUpdates = [];
+  // A plan switch need not change the percentage or the reset timestamp.
+  const tierChanged = after.planTier && saved.some(row => {
+    if (!row.pool.endsWith('weekly') || !('baseline_json' in row)) return false;
+    const tier = readBaseline(row)?.planTier || before?.planTier;
+    return tier && tier !== after.planTier;
+  });
+  if (tierChanged) updates.push(invalidateBaseline(after.observedAt));
   for (const [pool, family, period, hours] of windows) {
     const prev = before?.[family];
     const next = after[family];
@@ -37,6 +80,10 @@ export async function recordPoolChanges(db, before, after) {
     const prevAt = before?.windowObservedAt?.[pool] || before?.observedAt;
     // A reset may synthesize 100% between observations. Only compare measured values.
     const prior = saved.find((row) => row.pool === pool);
+    if (!tierChanged && period === 'weekly' && prior && 'baseline_json' in prior &&
+        at >= prior.observed_at && sameReset(prior.reset_at, reset) && pct > prior.remaining_pct + 0.5) {
+      updates.push(invalidateBaseline(at, pool));
+    }
     const measuredBefore = !prior || (prior.remaining_pct === prevPct && sameReset(prior.reset_at, prevReset));
     const comparable = measuredBefore && prevPct != null && prevPct > pct && prevAt < at &&
       (after.windowSource?.[pool] || after.source) !== 'manual' &&
@@ -105,7 +152,7 @@ export async function recordPoolChanges(db, before, after) {
  * (`covered_pct`, `covered_at`, `covered_usd`) so subsequent drops while teammates are offline
  * can isolate unverified increments without inflating synced members (#30).
  */
-export async function recordCoveredWatermarks(db, board, { skipPools = null } = {}) {
+export async function recordCoveredWatermarks(db, board, { skipPools = null, changes = [] } = {}) {
   const list = Array.isArray(board?.summary?.quotaWindows) ? board.summary.quotaWindows : [];
   const updates = [];
   for (const w of list) {
@@ -124,13 +171,25 @@ export async function recordCoveredWatermarks(db, board, { skipPools = null } = 
     if (w.coveredAt != null && obsAt <= w.coveredAt && (w.coveredPct == null || pct >= w.coveredPct - 0.5)) {
       continue;
     }
+    // Only learn from a measured, fully covered weekly drop. Older databases keep the original SQL.
+    const row = changes.find(r => r.pool === w.pool);
+    const quota = board.masterSubscriptionQuota;
+    const consumed = Math.round((100 - pct) * 10) / 10;
+    const learn = row && 'baseline_json' in row && obsAt > (readBaseline(row)?.invalidatedAt || 0) &&
+      Number.isSafeInteger(resetAt) && resetAt > obsAt && resetAt - obsAt <= 168 * HOUR + RESET_TOLERANCE && consumed >= 5 &&
+      usd > 0 && Number.isFinite(usd) && w.memberCount > 0 && w.coveredMembers === w.memberCount &&
+      quota.planTier && (quota.windowSource?.[w.pool] || quota.source) !== 'manual';
+    const sample = learn ? JSON.stringify({
+      resetAt, planTier: quota.planTier, memberIds: board.members.map(m => m.id).sort(), usdPerPct: usd / consumed,
+    }) : null;
+    // Compare with the exact board snapshot so a concurrent reset or invalidation wins.
     updates.push({
       sql: `INSERT INTO quota_pool_changes (pool, remaining_pct, reset_at, observed_at, covered_pct, covered_at, covered_usd)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(pool) DO UPDATE SET
               covered_pct = excluded.covered_pct,
               covered_at = excluded.covered_at,
-              covered_usd = excluded.covered_usd
+              covered_usd = excluded.covered_usd${learn ? ', baseline_json = ?' : ''}
             WHERE ((quota_pool_changes.reset_at IS NULL AND excluded.reset_at IS NULL)
               OR (quota_pool_changes.reset_at IS NOT NULL AND excluded.reset_at IS NOT NULL
                 AND abs(quota_pool_changes.reset_at - excluded.reset_at) <= ?))
@@ -138,16 +197,19 @@ export async function recordCoveredWatermarks(db, board, { skipPools = null } = 
               AND (quota_pool_changes.covered_at IS NULL
                 OR excluded.covered_at > quota_pool_changes.covered_at
                 OR (excluded.covered_at = quota_pool_changes.covered_at
-                  AND excluded.covered_pct < quota_pool_changes.covered_pct - 0.5))`,
-      params: [w.pool, pct, resetAt, obsAt, pct, obsAt, usd, RESET_TOLERANCE],
+                  AND excluded.covered_pct < quota_pool_changes.covered_pct - 0.5))
+              ${learn ? 'AND quota_pool_changes.baseline_json IS ? AND quota_pool_changes.observed_at <= excluded.observed_at' : ''}`,
+      params: [w.pool, pct, resetAt, obsAt, pct, obsAt, usd, ...(learn ? [sample] : []), RESET_TOLERANCE,
+        ...(learn ? [row.baseline_json] : [])],
     });
   }
   if (!updates.length) return;
   try {
     if (db.batch) await db.batch(updates);
     else for (const { sql, params } of updates) await db.run(sql, params);
-  } catch {
-    // Ignore on pre-0018 databases before covered_* columns are added.
+  } catch (err) {
+    // Ignore only pre-0018 databases before covered_* columns are added.
+    if (!/(?:no such column: |no column named )(?:quota_pool_changes\.)?covered_/i.test(String(err?.message || err))) throw err;
   }
 }
 

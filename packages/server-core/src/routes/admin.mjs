@@ -54,7 +54,7 @@ import {
   sanitizeLockReason,
   syncServerPricingCache,
 } from '../stats.mjs';
-import { deviceCoverageSql, recordCoveredWatermarks, recordPoolChanges } from '../usage-coverage.mjs';
+import { deviceCoverageSql, invalidateWeeklyBaselines, recordCoveredWatermarks, recordPoolChanges } from '../usage-coverage.mjs';
 import { dispatchWebhook, sendDedupedAlert, validateWebhookUrl } from '../webhooks.mjs';
 
 function roundQuota1(n) {
@@ -466,6 +466,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         usageSince,
       ],
     });
+    await invalidateWeeklyBaselines(db, stmts, now);
     await runBatchedWrites(db, stmts);
 
     const origin = inferPublicOrigin(request, publicBaseUrl);
@@ -780,6 +781,9 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         stmts.push({ sql: 'DELETE FROM web_sessions WHERE member_id = ?', params: [id] });
         stmts.push({ sql: 'DELETE FROM web_tickets WHERE member_id = ?', params: [id] });
       }
+      if (purgedBeforeCutoff || nextActive !== existing.active || nextExpectedHash !== (existing.expected_email_hash || null)) {
+        await invalidateWeeklyBaselines(db, stmts, now);
+      }
       await runBatchedWrites(db, stmts);
       if (purgedBeforeCutoff > 0 && nextUsageSince !== null) {
         const purgeFloorHour = Math.floor(nextUsageSince / 3_600_000) * 3_600_000;
@@ -822,7 +826,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     }
 
     if (request.method === 'DELETE') {
-      await runBatchedWrites(db, [
+      const stmts = [
         { sql: 'DELETE FROM usage_buckets WHERE member_id = ?', params: [id] },
         { sql: 'DELETE FROM device_odometers WHERE member_id = ?', params: [id] },
         { sql: 'DELETE FROM device_sync_coverage WHERE member_id = ?', params: [id] },
@@ -833,7 +837,9 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         { sql: 'DELETE FROM web_tickets WHERE member_id = ?', params: [id] },
         { sql: 'DELETE FROM integrity_events WHERE member_id = ?', params: [id] },
         { sql: 'DELETE FROM members WHERE id = ?', params: [id] },
-      ]);
+      ];
+      await invalidateWeeklyBaselines(db, stmts, now);
+      await runBatchedWrites(db, stmts);
       try {
         await db.run('DELETE FROM quota_solo_samples WHERE member_id = ?', [id]);
       } catch {
@@ -927,6 +933,10 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         params: [k, JSON.stringify(v), now],
       });
     }
+    if (body?.customPricing !== undefined) {
+      const previous = await db.get("SELECT value FROM settings WHERE key = 'customPricing'");
+      if ((previous?.value ?? 'null') !== JSON.stringify(body.customPricing)) await invalidateWeeklyBaselines(db, stmts, now);
+    }
     await runBatchedWrites(db, stmts);
     const updated = await loadSettings(db, envDefaults);
     return adminJsonRes({
@@ -1011,7 +1021,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         });
       }
       if (todayBoard.summary.quotaMode === 'subscription') {
-        await recordCoveredWatermarks(db, todayBoard, { skipPools: flaggedPools });
+        await recordCoveredWatermarks(db, todayBoard, { skipPools: flaggedPools, changes: boardRaw.poolChanges });
         const dayWin = getPeriodWindow('today', { now, timezoneOffsetMin: settings.timezoneOffsetMin });
         const weekWin = getPeriodWindow('7d', { now, timezoneOffsetMin: settings.timezoneOffsetMin });
         await maybeAlertMemberQuotaThresholds({

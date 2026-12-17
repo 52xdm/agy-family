@@ -19,7 +19,8 @@ export const MAX_FAMILY_MEMBERS = 6;
 // 2026-12-14.1 = v0.7.10 pool full-coverage watermark (quota_pool_changes.covered_pct/at/usd).
 // 2026-12-15.1 = individual quota window timestamps, provenance and identity verification.
 // 2026-12-16.1 = one-time correction of duplicated native forks, including interrupted batches.
-export const SCHEMA_VERSION = '2026-12-16.1';
+// 2026-12-17.1 = weekly pool baseline for provisional allocation.
+export const SCHEMA_VERSION = '2026-12-17.1';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
 export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
 export const INTERNAL_SETTING_KEYS = new Set([SCHEMA_VERSION_SETTING_KEY, QUOTA_REFRESH_KEY]);
@@ -180,7 +181,8 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     previous_at INTEGER,
     covered_pct REAL,
     covered_at INTEGER,
-    covered_usd REAL
+    covered_usd REAL,
+    baseline_json TEXT
   )`,
   `CREATE TABLE IF NOT EXISTS subscription_quotas (
     scope TEXT PRIMARY KEY,
@@ -294,6 +296,7 @@ const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
       ['covered_pct', 'ALTER TABLE quota_pool_changes ADD COLUMN covered_pct REAL'],
       ['covered_at', 'ALTER TABLE quota_pool_changes ADD COLUMN covered_at INTEGER'],
       ['covered_usd', 'ALTER TABLE quota_pool_changes ADD COLUMN covered_usd REAL'],
+      ['baseline_json', 'ALTER TABLE quota_pool_changes ADD COLUMN baseline_json TEXT'],
     ],
   ],
 ]);

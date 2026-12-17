@@ -4,7 +4,7 @@
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
 import { QUOTA_STALE_MS, QUOTA_WINDOWS, normalizeQuotaSource } from '../../../core/src/quota-windows.mjs';
 import { runBatchRead } from '../http-utils.mjs';
-import { assessQuotaWindows } from '../usage-coverage.mjs';
+import { assessQuotaWindows, previousWeeklyRate } from '../usage-coverage.mjs';
 import { normalizeUnlimitedQuotaPools } from './caps-lock.mjs';
 import { computeBucketCostParts, DAY_MS, HOUR_MS, roundPct, roundQuotaDisplayPct, roundUsd } from './pricing-format.mjs';
 
@@ -951,8 +951,8 @@ export function resolveMinUnattributedCycleUsd(planTier, poolKey, consumedPct) {
 
 // Self-calibrating USD-per-1% baseline for a weekly pool: prefers the family's own
 // confirmed full-coverage watermark (`coveredUsd / (100 - coveredPct)`) when >= 5%
-// was already verified in this cycle, falling back to the plan tier's conservative floor (#30).
-function resolvePoolBaselineUsdPerPct({ info, planTier, poolKey, refPct = 20 }) {
+// was verified this cycle. Only pending coverage can supply a prior rate before the tier floor.
+function resolvePoolBaselineUsdPerPct({ info, planTier, poolKey, refPct = 20, previousRate = null }) {
   if (info?.coveredPct != null && info.coveredUsd != null) {
     const coveredConsumed = roundPct(100 - Number(info.coveredPct));
     const coveredUsd = Math.max(0, Number(info.coveredUsd) || 0);
@@ -960,6 +960,7 @@ function resolvePoolBaselineUsdPerPct({ info, planTier, poolKey, refPct = 20 }) 
       return coveredUsd / coveredConsumed;
     }
   }
+  if (previousRate) return previousRate;
   const safeRef = Math.max(20, Number(refPct) || 20);
   return resolveMinUnattributedCycleUsd(planTier, poolKey, safeRef) / safeRef;
 }
@@ -1099,10 +1100,12 @@ function computePoolUnattributedPct({ poolKey, info, buckets, dropSnapshots, mem
 // Isolate the unexplainable portion of a pool drop that occurred after the last full-coverage
 // watermark while one or more active members are offline (`reason === 'coverage'`), subtracting any
 // already-isolated `unattributedIntervals` overlapping `[remainingPct, coveredPct]` to avoid double-counting (#30).
-function computePoolPendingCoveragePct({ poolKey, info, denom, planTier, unattributedPct, unattributedIntervals = [] }) {
+function computePoolPendingCoveragePct({ poolKey, info, denom, planTier, previousRate, unattributedPct, unattributedIntervals = [] }) {
   if (info.reason !== 'coverage') return 0;
-  if (info.coveredPct == null || !Number.isFinite(Number(info.coveredPct))) return 0;
-  const coveredPct = Number(info.coveredPct);
+  // Without a trusted rate, a synthetic start could suppress existing provisional overages.
+  // Token/step-only activity also lacks a USD basis, so keep its original weights.
+  if (info.coveredPct == null && (!previousRate || (!denom.usd && (denom.tokens || denom.steps)))) return 0;
+  const coveredPct = info.coveredPct ?? 100;
   if (coveredPct <= info.remainingPct) return 0;
   let overlapWithUncovered = 0;
   for (const [lo, hi] of unattributedIntervals || []) {
@@ -1113,9 +1116,11 @@ function computePoolPendingCoveragePct({ poolKey, info, denom, planTier, unattri
   const uncoveredDropPct = roundPct(Math.max(0, coveredPct - info.remainingPct - overlapWithUncovered));
   if (!(uncoveredDropPct > 0)) return 0;
   const consumed = roundPct(100 - info.remainingPct);
-  const coveredUsd = Math.max(0, Number(info.coveredUsd) || 0);
+  // A full reading before the first included hour can still contain last week's rolling costs.
+  const beforeStart = info.coveredPct === 100 && info.coveredAt < info.cycleStartMs;
+  const coveredUsd = beforeStart ? 0 : Math.max(0, Number(info.coveredUsd) || 0);
   const deltaUsd = Math.max(0, roundUsd((Number(denom?.usd) || 0) - coveredUsd));
-  const baselineRate = resolvePoolBaselineUsdPerPct({ info, planTier, poolKey, refPct: uncoveredDropPct });
+  const baselineRate = resolvePoolBaselineUsdPerPct({ info, planTier, poolKey, refPct: uncoveredDropPct, previousRate });
   const explainRate = baselineRate * 0.6;
   const explainablePct =
     deltaUsd <= 0 || explainRate <= 0
@@ -1193,6 +1198,8 @@ export function computeSubscriptionQuotaAllocation({
           denom,
           planTier,
           unattributedPct,
+          previousRate: info.reason === 'coverage' && (masterSubscriptionQuota.windowSource?.[winKey] || masterSubscriptionQuota.source) !== 'manual'
+            ? previousWeeklyRate(changes.find(r => r.pool === winKey), info, planTier, members) : null,
           unattributedIntervals: unattrRes.intervals,
         });
     const attributedConsumedPct = roundPct(Math.max(0, consumed - unattributedPct - pendingCoveragePct));

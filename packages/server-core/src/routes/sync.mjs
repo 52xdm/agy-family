@@ -1265,7 +1265,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       }
     }
     if (isSubQuotaMode && (masterQuotaUpdated || usageThroughAt !== null)) {
-      await recordCoveredWatermarks(db, todayBoard, { skipPools: flaggedQuotaPools });
+      await recordCoveredWatermarks(db, todayBoard, { skipPools: flaggedQuotaPools, changes: todayRaw.poolChanges });
     }
     const capSnap =
       todayRaw.capsByMemberId?.get(member.id) ||

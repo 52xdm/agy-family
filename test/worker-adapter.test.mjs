@@ -307,3 +307,19 @@ test('Worker D1 claims just one manager request and keeps earlier quota timestam
   assert.equal(settings.master_quota_refresh, undefined);
   assert.equal(JSON.stringify(quotaRefresh).includes(id), false);
 });
+
+test('#35: D1 adds an empty weekly baseline without replacing existing coverage', async t => {
+  const DB = createMockD1Binding();
+  t.after(() => DB.close());
+  const migrations = new URL('../packages/worker/migrations/', import.meta.url);
+  const apply = file => DB.exec(readFileSync(new URL(file, migrations), 'utf8'));
+  apply('0011_usage_coverage.sql');
+  apply('0018_pool_covered_watermark.sql');
+  const db = createD1Adapter(DB);
+  await db.run(`INSERT INTO quota_pool_changes (pool, remaining_pct, observed_at, covered_usd)
+                VALUES ('gemini-weekly', 80, 1, 240)`);
+  apply('0021_weekly_pool_baseline.sql');
+  const row = await db.get('SELECT * FROM quota_pool_changes');
+  assert.equal(row.covered_usd, 240);
+  assert.equal(row.baseline_json, null);
+});

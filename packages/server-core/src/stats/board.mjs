@@ -726,6 +726,7 @@ export async function buildBoardPayload(
   if (outRaw && typeof outRaw === 'object') {
     outRaw.settings = settings;
     outRaw.membersRaw = membersRaw;
+    outRaw.poolChanges = subPoolChanges;
     outRaw.buckets = buckets;
     outRaw.bucketsRange = { startMs: queryStart, endMs: queryEnd };
     outRaw.capsByMemberId = capsByMemberId;

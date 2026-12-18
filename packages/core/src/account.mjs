@@ -227,6 +227,7 @@ function readEmailHashFromSystemCredential({
   now = Date.now(),
   cachedSystemCred = null,
   freshSystemCredential = false,
+  persistCache = true,
   execFileSyncFn = undefined,
 } = {}) {
   const scopeFp = fingerprintCredentialUserScope({ home, platform, env });
@@ -246,7 +247,9 @@ function readEmailHashFromSystemCredential({
   });
   const email = secret ? extractEmailFromSystemCredentialSecret(secret) : '';
   const emailHash = email ? hashEmailSha256(email) || '' : '';
-  writeSystemCredentialAccountCache(emailHash, { home, scopeFp, now });
+  if (persistCache !== false) {
+    writeSystemCredentialAccountCache(emailHash, { home, scopeFp, now });
+  }
   return emailHash;
 }
 
@@ -574,6 +577,7 @@ export async function detectLocalActiveAccountHash({
   now = Date.now(),
   readSystemCredential = undefined,
   freshSystemCredential = false,
+  persistCache = true,
   execFileSyncFn = undefined,
   maxCacheAgeMs = ACTIVE_CACHE_TTL_MS,
 } = {}) {
@@ -673,6 +677,7 @@ export async function detectLocalActiveAccountHash({
       now,
       cachedSystemCred: cached.systemCred,
       freshSystemCredential,
+      persistCache,
       execFileSyncFn,
     });
     if (sysHash) {

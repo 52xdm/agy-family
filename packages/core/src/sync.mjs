@@ -156,6 +156,7 @@ export async function buildSyncPayload({
   personalQuotaTimeoutMs = undefined,
   readKeyring = undefined,
   freshSystemCredential = false,
+  persistCache = true,
 } = {}) {
   // Normal scans consume verified snapshots only. Legacy embedders can supply
   // their own transport explicitly; never initiate an OAuth exchange from a hook.
@@ -219,6 +220,7 @@ export async function buildSyncPayload({
           now,
           ...(readKeyring !== undefined ? { readSystemCredential: readKeyring } : {}),
           freshSystemCredential,
+          persistCache,
         });
 
   const verifiedHosted = Array.isArray(scan.verifiedHostedSources) ? scan.verifiedHostedSources : [];

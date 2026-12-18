@@ -790,6 +790,7 @@ async function uploadUsage({
     stateDir,
     refreshPersonalQuota: false,
     freshSystemCredential: dryRun || !quiet,
+    persistCache: !dryRun,
   });
 
   if (probe?.requested && !probe.captured) delete payload.subscriptionQuota;

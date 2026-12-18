@@ -786,13 +786,46 @@ export async function deployToCloudflare({
     }
 
     if (deferredRuntimeMigrationSync) {
-      const healthRes = await fetchFn(`${normalizeBaseUrl(deployedUrl)}/health`, {
-        method: 'GET',
-        redirect: 'error',
-      });
-      if (!healthRes?.ok) {
+      const targetVersion = String(version || AGY_FAMILY_VERSION).replace(/^v/i, '').trim();
+      let verifiedHealth = false;
+      let lastHealthReason = 'unreachable';
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 10_000);
+        try {
+          const healthRes = await fetchFn(`${normalizeBaseUrl(deployedUrl)}/health`, {
+            method: 'GET',
+            redirect: 'error',
+            signal: controller.signal,
+          });
+          if (!healthRes?.ok) {
+            lastHealthReason = `HTTP ${healthRes?.status ?? 'unreachable'}`;
+          } else {
+            let healthJson = null;
+            try {
+              healthJson = await healthRes.json();
+            } catch {}
+            const liveVer = healthJson?.version ? String(healthJson.version).replace(/^v/i, '').trim() : '';
+            if (healthJson?.ok === true && (!liveVer || !targetVersion || liveVer === targetVersion)) {
+              verifiedHealth = true;
+              break;
+            }
+            lastHealthReason = liveVer
+              ? `warm isolate still serving v${liveVer} (expected v${targetVersion})`
+              : 'invalid /health payload';
+          }
+        } catch (err) {
+          lastHealthReason = err?.message || String(err);
+        } finally {
+          clearTimeout(timer);
+        }
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 600));
+        }
+      }
+      if (!verifiedHealth) {
         throw new Error(
-          `Worker deployed to ${deployedUrl}, but runtime D1 schema verification failed (HTTP ${healthRes?.status ?? 'unreachable'}).`,
+          `Worker deployed to ${deployedUrl}, but runtime D1 schema verification failed (${lastHealthReason}).`,
         );
       }
       const migDir = join(stageDir, 'packages', 'worker', 'migrations');
@@ -806,7 +839,11 @@ export async function deployToCloudflare({
         const syncSql =
           'CREATE TABLE IF NOT EXISTS d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL); ' +
           `INSERT OR IGNORE INTO d1_migrations (name) VALUES ${valuesSql};`;
-        execFn(['d1', 'execute', 'DB', '--remote', '--command', syncSql], { cwd: stageDir });
+        const syncRes = execFn(['d1', 'execute', 'DB', '--remote', '--command', syncSql], { cwd: stageDir });
+        if (syncRes.status !== 0) {
+          const syncDetail = `${syncRes.stdout}\n${syncRes.stderr}`.trim().slice(0, 400);
+          throw new Error(`Failed to reconcile D1 migration ledger: ${syncDetail}`);
+        }
       }
     }
 

@@ -20,8 +20,8 @@ export const MAX_FAMILY_MEMBERS = 6;
 // 2026-12-15.1 = individual quota window timestamps, provenance and identity verification.
 // 2026-12-16.1 = one-time correction of duplicated native forks, including interrupted batches.
 // 2026-12-17.1 = weekly pool baseline for provisional allocation.
-// 2026-12-17.2 = member_devices.downgraded_at, one-time device backfill, and composite query indexes.
-export const SCHEMA_VERSION = '2026-12-17.2';
+// 2026-12-18.1 = member_devices.downgraded_at & retired_at, one-time device backfill, and composite query indexes.
+export const SCHEMA_VERSION = '2026-12-18.1';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
 export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
 export const DEVICES_BACKFILLED_KEY = 'devices_backfilled_v1';
@@ -432,12 +432,12 @@ export async function ensureSchema(db) {
     const backfillStmts = [
       {
         sql: `INSERT OR IGNORE INTO member_devices (member_id, device_id, platform, client_kind, client_version, last_seen_at, first_seen_at)
-              SELECT member_id, device_id, '', '', '', updated_at, updated_at FROM device_odometers`,
+              SELECT member_id, device_id, '', '', '', updated_at, updated_at FROM device_odometers WHERE device_id != '__removed__'`,
         params: [],
       },
       {
         sql: `INSERT OR IGNORE INTO member_devices (member_id, device_id, platform, client_kind, client_version, last_seen_at, first_seen_at)
-              SELECT member_id, device_id, '', '', '', MAX(updated_at), MIN(updated_at) FROM usage_buckets GROUP BY member_id, device_id`,
+              SELECT member_id, device_id, '', '', '', MAX(updated_at), MIN(updated_at) FROM usage_buckets WHERE device_id != '__removed__' GROUP BY member_id, device_id`,
         params: [],
       },
       {

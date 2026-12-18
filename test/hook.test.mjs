@@ -1952,12 +1952,18 @@ test('deployToCloudflare reconciles mixed Web Deploy Hook + CLI D1 duplicate-col
       }
       return { status: 0, stdout: '', stderr: '' };
     },
-    fetchFn: async (reqUrl) => {
-      if (String(reqUrl).endsWith('/health')) {
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
-      }
-      return new Response(JSON.stringify({ ok: true, count: 10, source: 'models.dev' }), { status: 200 });
-    },
+    fetchFn: (() => {
+      let healthCalls = 0;
+      return async (reqUrl) => {
+        if (String(reqUrl).endsWith('/health')) {
+          healthCalls += 1;
+          // Simulate first probe hitting a still-warm old isolate, second hitting the new isolate
+          const servedVer = healthCalls === 1 ? '0.0.1' : HOOK_CLIENT_VERSION;
+          return new Response(JSON.stringify({ ok: true, version: servedVer }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, count: 10, source: 'models.dev' }), { status: 200 });
+      };
+    })(),
   });
 
   assert.equal(res.ok, true);
@@ -1965,6 +1971,34 @@ test('deployToCloudflare reconciles mixed Web Deploy Hook + CLI D1 duplicate-col
   const ledgerCmd = seenWranglerArgs.find((a) => a[0] === 'd1' && a[1] === 'execute');
   assert.ok(ledgerCmd, 'must reconcile d1_migrations ledger after /health confirms runtime migration');
   assert.match(ledgerCmd[5], /0022_perf_indexes_and_devices\.sql/);
+
+  // Non-zero d1 execute ledger reconciliation MUST fail closed
+  await assert.rejects(
+    () =>
+      deployToCloudflare({
+        packageRoot,
+        home,
+        workerName: 'agf-mixed-ledger-fail',
+        databaseId: '11111111-2222-3333-4444-555555555555',
+        adminKey: 'adm_mixed_test_key',
+        log: () => {},
+        execFn: (args) => {
+          if (args[0] === 'whoami') return { status: 0, stdout: 'Logged in', stderr: '' };
+          if (args[0] === 'd1' && args[1] === 'migrations') {
+            return { status: 1, stdout: '', stderr: 'SQLITE_ERROR: duplicate column name: downgraded_at' };
+          }
+          if (args[0] === 'deploy') {
+            return { status: 0, stdout: 'Published https://agf-mixed-ledger-fail.demo.workers.dev', stderr: '' };
+          }
+          if (args[0] === 'd1' && args[1] === 'execute') {
+            return { status: 1, stdout: '', stderr: 'D1 execute locked' };
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        },
+        fetchFn: async () => new Response(JSON.stringify({ ok: true, version: HOOK_CLIENT_VERSION }), { status: 200 }),
+      }),
+    /Failed to reconcile D1 migration ledger/,
+  );
 
   // Non-duplicate-column D1 errors MUST still abort immediately
   await assert.rejects(

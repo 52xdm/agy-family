@@ -251,7 +251,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     }
     const devicesByMember = new Map();
     for (const d of deviceRows || []) {
-      if (d.retired_at != null) continue;
+      if (d.retired_at != null || d.device_id === ARCHIVED_DEVICE_ID) continue;
       const list = devicesByMember.get(d.member_id) || [];
       list.push({
         deviceId: d.device_id,
@@ -273,7 +273,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     const versionDeviceCounts = new Map();
     const versionSet = new Set([SERVER_VERSION, ...RECENT_CLIENT_VERSIONS]);
     for (const d of deviceRows || []) {
-      if (d.retired_at != null) continue;
+      if (d.retired_at != null || d.device_id === ARCHIVED_DEVICE_ID) continue;
       const ver = safeVersion(d.client_version);
       if (ver) {
         versionSet.add(ver);
@@ -674,39 +674,44 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       sql: `UPDATE members
             SET
               last_client_kind = (
-                SELECT NULLIF(d.client_kind, '') FROM member_devices d
-                WHERE d.member_id = members.id AND d.retired_at IS NULL
+                SELECT d.client_kind FROM member_devices d
+                WHERE d.member_id = members.id AND d.retired_at IS NULL AND d.device_id != ? AND d.client_kind != ''
                 ORDER BY d.last_seen_at DESC LIMIT 1
               ),
               last_client_version = (
-                SELECT NULLIF(d.client_version, '') FROM member_devices d
-                WHERE d.member_id = members.id AND d.retired_at IS NULL
+                SELECT d.client_version FROM member_devices d
+                WHERE d.member_id = members.id AND d.retired_at IS NULL AND d.device_id != ? AND d.client_version != ''
                 ORDER BY d.last_seen_at DESC LIMIT 1
               ),
               last_seen_at = COALESCE(
                 (
                   SELECT d.last_seen_at FROM member_devices d
-                  WHERE d.member_id = members.id AND d.retired_at IS NULL
+                  WHERE d.member_id = members.id AND d.retired_at IS NULL AND d.device_id != ?
                   ORDER BY d.last_seen_at DESC LIMIT 1
                 ),
                 CASE WHEN ? THEN NULL ELSE members.last_seen_at END
               )
             WHERE id = ?`,
-      params: [purgeUsage ? 1 : 0, memberId],
+      params: [ARCHIVED_DEVICE_ID, ARCHIVED_DEVICE_ID, ARCHIVED_DEVICE_ID, purgeUsage ? 1 : 0, memberId],
     });
     if (purgeUsage && bucketCount > 0) {
       await invalidateWeeklyBaselines(db, stmts, now);
       let qpcCols = [];
-      let hasSoloTable = false;
+      let soloTables = new Set();
       try {
         qpcCols = (await db.all('PRAGMA table_info(quota_pool_changes)')) || [];
       } catch {}
       try {
-        const soloTbl = await db.get("SELECT name FROM sqlite_master WHERE type='table' AND name='quota_solo_samples'");
-        hasSoloTable = Boolean(soloTbl);
+        const tblRows = await db.all(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('quota_solo_samples', 'quota_solo_baselines')",
+        );
+        soloTables = new Set((tblRows || []).map((r) => r?.name).filter(Boolean));
       } catch {}
-      if (hasSoloTable) {
+      if (soloTables.has('quota_solo_samples')) {
         stmts.push({ sql: 'DELETE FROM quota_solo_samples WHERE member_id = ?', params: [memberId] });
+      }
+      if (soloTables.has('quota_solo_baselines')) {
+        stmts.push({ sql: 'DELETE FROM quota_solo_baselines', params: [] });
       }
       if (qpcCols.some((c) => c.name === 'covered_pct')) {
         stmts.push({ sql: 'UPDATE quota_pool_changes SET covered_pct = NULL, covered_at = NULL, covered_usd = NULL', params: [] });

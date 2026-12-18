@@ -250,6 +250,7 @@ export async function buildBoardPayload(
   const knownDevicesByMember = new Map();
   const retiredDevicesByMember = new Map();
   for (const kd of knownDeviceRows || []) {
+    if (kd.device_id === ARCHIVED_DEVICE_ID) continue;
     if (kd.retired_at != null) {
       if (kd.device_id) {
         let rSet = retiredDevicesByMember.get(kd.member_id);
@@ -1222,7 +1223,7 @@ export async function buildMemberDetailPayload(
     .sort((a, b) => b.usd - a.usd);
 
   const knownDeviceMap = new Map();
-  for (const kd of allDevices.filter((d) => d.member_id === member.id)) {
+  for (const kd of allDevices.filter((d) => d.member_id === member.id && d.device_id !== ARCHIVED_DEVICE_ID)) {
     knownDeviceMap.set(kd.device_id, kd);
     if (!deviceMap.has(kd.device_id) && kd.retired_at == null) {
       deviceMap.set(kd.device_id, {

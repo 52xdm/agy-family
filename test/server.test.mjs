@@ -8561,6 +8561,11 @@ test('admin can delete individual member devices (keep usage by default or purge
   assert.equal(delTemp.ok, true);
   assert.equal(delTemp.purgeUsage, true);
   assert.equal(delTemp.purgedBuckets, 1);
+  assert.equal(
+    (await db.get('SELECT COUNT(*) AS n FROM quota_solo_baselines'))?.n ?? 0,
+    0,
+    'purgeUsage must also reset quota_solo_baselines so purged spend cannot skew peer solo samples',
+  );
 
   const boardAfterPurge = await (await req('/api/board?period=7d')).json();
   assert.equal(boardAfterPurge.members[0].deviceCount, 1);

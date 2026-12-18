@@ -254,7 +254,7 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
   const memberNameById = new Map(members.map((m) => [m.id, String(m.name || m.id).trim() || m.id]));
   for (const d of devices) {
     const known = byMember.get(d.member_id);
-    if (!known || !d.device_id) continue;
+    if (!known || !d.device_id || d.device_id === ARCHIVED_DEVICE_ID) continue;
     const throughAt = Number(d.through_at) || 0;
     const rawSeen = d.last_seen_at ?? d.lastSeenAt;
     const lastSeenAt = rawSeen != null && Number.isFinite(Number(rawSeen)) && Number(rawSeen) > 0 ? Number(rawSeen) : null;

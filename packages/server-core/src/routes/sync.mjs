@@ -410,8 +410,8 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     const preReadSpecs = [
       {
         key: 'knownDevices',
-        sql: 'SELECT device_id FROM member_devices WHERE member_id = ? AND retired_at IS NULL',
-        params: [member.id],
+        sql: 'SELECT device_id FROM member_devices WHERE member_id = ? AND retired_at IS NULL AND device_id != ?',
+        params: [member.id, ARCHIVED_DEVICE_ID],
       },
     ];
     if (clientVersion) {

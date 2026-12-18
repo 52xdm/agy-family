@@ -8,7 +8,7 @@ export async function deviceVersionReports(db, minimum, memberId) {
   const rows = await db.all(`SELECT member_id, device_id, blocked_version, blocked_at, success_at, success_version
     FROM device_version_state${filter}
     UNION ALL SELECT d.member_id,d.device_id,NULL,NULL,NULL,NULL FROM member_devices d
-    WHERE d.retired_at IS NULL AND ${memberId ? 'd.member_id=? AND' : ''} NOT EXISTS (
+    WHERE d.retired_at IS NULL AND d.device_id!='__removed__' AND ${memberId ? 'd.member_id=? AND' : ''} NOT EXISTS (
       SELECT 1 FROM device_version_state s WHERE s.member_id=d.member_id AND s.device_id=d.device_id
     ) ORDER BY member_id,device_id`, memberId ? [memberId, memberId] : []);
   const groups = new Map();

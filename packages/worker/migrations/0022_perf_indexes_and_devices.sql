@@ -8,12 +8,14 @@ ALTER TABLE member_devices ADD COLUMN retired_at INTEGER;
 INSERT OR IGNORE INTO member_devices (member_id, device_id, platform, client_kind, client_version, last_seen_at, first_seen_at)
 SELECT member_id, device_id, '', '', '', updated_at, updated_at
 FROM device_odometers
-WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'devices_backfilled_v1');
+WHERE device_id != '__removed__'
+  AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'devices_backfilled_v1');
 
 INSERT OR IGNORE INTO member_devices (member_id, device_id, platform, client_kind, client_version, last_seen_at, first_seen_at)
 SELECT member_id, device_id, '', '', '', MAX(updated_at), MIN(updated_at)
 FROM usage_buckets
-WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'devices_backfilled_v1')
+WHERE device_id != '__removed__'
+  AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'devices_backfilled_v1')
 GROUP BY member_id, device_id;
 
 UPDATE member_devices

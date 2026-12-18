@@ -10,6 +10,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -757,9 +758,19 @@ export async function deployToCloudflare({
 
     log('3/5 Applying D1 database migrations...');
     const migRes = execFn(['d1', 'migrations', 'apply', 'DB', '--remote', '--force'], { cwd: stageDir });
+    let deferredRuntimeMigrationSync = false;
     if (migRes.status !== 0) {
-      const detail = `${migRes.stdout}\n${migRes.stderr}`.trim().slice(0, 500);
-      throw new Error(`D1 migration failed: ${detail}`);
+      const fullDetail = `${migRes.stdout}\n${migRes.stderr}`.trim();
+      if (/duplicate column name/i.test(fullDetail)) {
+        // Prior Web Deploy Hook / Workers Builds runs `wrangler deploy` without `d1 migrations apply`,
+        // causing the Worker's runtime `ensureSchemaVersioned()` to add the new columns before Wrangler's
+        // `d1_migrations` ledger recorded them. Defer full schema verification to the newly deployed Worker's
+        // `/health` probe and then reconcile `d1_migrations` so subsequent CLI deploys stay clean.
+        deferredRuntimeMigrationSync = true;
+        log('    Runtime auto-migration detected on D1; verifying schema on Worker boot & syncing migration ledger...');
+      } else {
+        throw new Error(`D1 migration failed: ${fullDetail.slice(0, 500)}`);
+      }
     }
 
     // Step 4/5: Deploy Worker first (so brand-new Workers exist before `secret put`)
@@ -772,6 +783,31 @@ export async function deployToCloudflare({
     const deployedUrl = parseDeployedWorkerUrl(deployOut) || String(existing.url || '').replace(/\/+$/, '');
     if (!deployedUrl) {
       throw new Error('Worker deployed, but could not parse the deployed *.workers.dev URL from Wrangler output.');
+    }
+
+    if (deferredRuntimeMigrationSync) {
+      const healthRes = await fetchFn(`${normalizeBaseUrl(deployedUrl)}/health`, {
+        method: 'GET',
+        redirect: 'error',
+      });
+      if (!healthRes?.ok) {
+        throw new Error(
+          `Worker deployed to ${deployedUrl}, but runtime D1 schema verification failed (HTTP ${healthRes?.status ?? 'unreachable'}).`,
+        );
+      }
+      const migDir = join(stageDir, 'packages', 'worker', 'migrations');
+      const migFiles = existsSync(migDir)
+        ? readdirSync(migDir)
+            .filter((name) => /^[0-9]{4}_[A-Za-z0-9_]+\.sql$/.test(name))
+            .sort()
+        : [];
+      if (migFiles.length > 0) {
+        const valuesSql = migFiles.map((n) => `('${n}')`).join(', ');
+        const syncSql =
+          'CREATE TABLE IF NOT EXISTS d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL); ' +
+          `INSERT OR IGNORE INTO d1_migrations (name) VALUES ${valuesSql};`;
+        execFn(['d1', 'execute', 'DB', '--remote', '--command', syncSql], { cwd: stageDir });
+      }
     }
 
     // Step 5/5: Set AGY_FAMILY_ADMIN_KEY secret (on first deploy / explicit key / rotate) + warm up models.dev 3-tier pricing

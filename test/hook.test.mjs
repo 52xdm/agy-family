@@ -1918,3 +1918,72 @@ test('scanner cacheDirty skip, last-sync-error sanitization & surfacing, departe
     : { accounts: {} };
   assert.equal(cacheAfterLeave.accounts?.[hashA], undefined, 'departed family account quota cache must be pruned on leave');
 });
+
+test('deployToCloudflare reconciles mixed Web Deploy Hook + CLI D1 duplicate-column migrations while failing closed on real errors', async (t) => {
+  const { deployToCloudflare } = await import('../packages/cli/src/host.mjs');
+  const { resolve } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const packageRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
+  const home = mkdtempSync(join(tmpdir(), 'agf-mixed-deploy-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+
+  const seenWranglerArgs = [];
+  const res = await deployToCloudflare({
+    packageRoot,
+    home,
+    workerName: 'agf-mixed-test',
+    databaseId: '11111111-2222-3333-4444-555555555555',
+    adminKey: 'adm_mixed_test_key',
+    log: () => {},
+    execFn: (args) => {
+      seenWranglerArgs.push(args);
+      if (args[0] === 'whoami') return { status: 0, stdout: 'Logged in', stderr: '' };
+      if (args[0] === 'd1' && args[1] === 'migrations') {
+        return { status: 1, stdout: '', stderr: 'SQLITE_ERROR: duplicate column name: downgraded_at' };
+      }
+      if (args[0] === 'deploy') {
+        return { status: 0, stdout: 'Published https://agf-mixed-test.demo.workers.dev', stderr: '' };
+      }
+      if (args[0] === 'd1' && args[1] === 'execute') {
+        return { status: 0, stdout: 'OK', stderr: '' };
+      }
+      if (args[0] === 'secret') {
+        return { status: 0, stdout: 'OK', stderr: '' };
+      }
+      return { status: 0, stdout: '', stderr: '' };
+    },
+    fetchFn: async (reqUrl) => {
+      if (String(reqUrl).endsWith('/health')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, count: 10, source: 'models.dev' }), { status: 200 });
+    },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.url, 'https://agf-mixed-test.demo.workers.dev');
+  const ledgerCmd = seenWranglerArgs.find((a) => a[0] === 'd1' && a[1] === 'execute');
+  assert.ok(ledgerCmd, 'must reconcile d1_migrations ledger after /health confirms runtime migration');
+  assert.match(ledgerCmd[5], /0022_perf_indexes_and_devices\.sql/);
+
+  // Non-duplicate-column D1 errors MUST still abort immediately
+  await assert.rejects(
+    () =>
+      deployToCloudflare({
+        packageRoot,
+        home,
+        workerName: 'agf-mixed-fail',
+        databaseId: '11111111-2222-3333-4444-555555555555',
+        adminKey: 'adm_mixed_test_key',
+        log: () => {},
+        execFn: (args) => {
+          if (args[0] === 'whoami') return { status: 0, stdout: 'Logged in', stderr: '' };
+          if (args[0] === 'd1' && args[1] === 'migrations') {
+            return { status: 1, stdout: '', stderr: 'Authentication error [code: 10000]' };
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        },
+      }),
+    /D1 migration failed: Authentication error/,
+  );
+});

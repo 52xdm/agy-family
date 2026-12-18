@@ -668,6 +668,10 @@ export function renderBodyMarkup({ safeTitle, faviconSvg }) {
       <div>
         <div class="confirm-title" id="confirmTitle">确认操作</div>
         <div class="confirm-msg" id="confirmMsg"></div>
+        <label class="confirm-opt" id="confirmOptWrap" style="display:none">
+          <input type="checkbox" id="confirmOptCheck" />
+          <span id="confirmOptLabel"></span>
+        </label>
       </div>
     </div>
     <div class="confirm-actions">

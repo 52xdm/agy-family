@@ -9,6 +9,7 @@ import { clampSyncIntervalSeconds } from '../../../core/src/sync-interval-policy
 import { safeVersion } from '../../../core/src/version-recovery.mjs';
 import { randomId, sha256Hex } from '../crypto.mjs';
 import {
+  ARCHIVED_DEVICE_ID,
   buildSubscriptionQuotaParams,
   extractBearer,
   extractClientGeo,
@@ -186,7 +187,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
 
     const body = await readJsonBody(request);
     const deviceId = String(body.deviceId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
-    if (!deviceId) return jsonRes({ error: 'Missing valid deviceId.' }, 400);
+    if (!deviceId || deviceId === ARCHIVED_DEVICE_ID) return jsonRes({ error: 'Missing valid deviceId.' }, 400);
 
     const buckets = Array.isArray(body.buckets) ? body.buckets : [];
     if (buckets.length > MAX_BUCKETS_PER_SYNC) {
@@ -377,11 +378,11 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         sql: `SELECT DISTINCT device_id FROM (
            SELECT device_id FROM device_odometers WHERE member_id = ?
            UNION
-           SELECT device_id FROM usage_buckets WHERE member_id = ?
+           SELECT device_id FROM usage_buckets WHERE member_id = ? AND device_id != ?
            UNION
            SELECT device_id FROM member_devices WHERE member_id = ?
          )`,
-        params: [member.id, member.id, member.id],
+        params: [member.id, member.id, ARCHIVED_DEVICE_ID, member.id],
       },
     ];
     if (clientVersion) {

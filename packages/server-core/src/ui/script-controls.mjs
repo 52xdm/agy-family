@@ -5,6 +5,7 @@ let activeCustomSelect = null;
 let activeCustomBtn = null;
 let activeCustomFocusIdx = -1;
 let confirmResolver = null;
+let confirmHasOption = false;
 
 function syncModalScrollLock() {
   const anyOpen = Boolean(document.querySelector('#adminOverlay.open, #guideOverlay.open, #upgradeOverlay.open, #confirmOverlay.open'));
@@ -15,29 +16,51 @@ function syncModalScrollLock() {
 function resolveConfirmDialog(val) {
   const ov = document.getElementById('confirmOverlay');
   if (ov) ov.classList.remove('open');
+  const chk = document.getElementById('confirmOptCheck');
+  const checked = Boolean(chk && chk.checked);
+  const optWrap = document.getElementById('confirmOptWrap');
+  if (optWrap) optWrap.style.display = 'none';
+  if (chk) chk.checked = false;
   syncModalScrollLock();
   if (confirmResolver) {
     const fn = confirmResolver;
+    const withOpt = confirmHasOption;
     confirmResolver = null;
-    fn(Boolean(val));
+    confirmHasOption = false;
+    fn(withOpt ? { confirmed: Boolean(val), checked: Boolean(val) && checked } : Boolean(val));
   }
 }
 
 function showConfirmDialog(opts) {
   const ov = document.getElementById('confirmOverlay');
-  if (!ov) return Promise.resolve(false);
+  const hasOption = Boolean(opts && opts.checkboxLabel);
+  if (!ov) return Promise.resolve(hasOption ? { confirmed: false, checked: false } : false);
   closeCustomSelect();
   const titleEl = document.getElementById('confirmTitle');
   const msgEl = document.getElementById('confirmMsg');
+  const optWrap = document.getElementById('confirmOptWrap');
+  const optChk = document.getElementById('confirmOptCheck');
+  const optLbl = document.getElementById('confirmOptLabel');
   const okBtn = document.getElementById('confirmOkBtn');
   const cancelBtn = document.getElementById('confirmCancelBtn');
   if (titleEl) titleEl.textContent = (opts && opts.title) || (lang === 'zh' ? '确认操作' : 'Confirm action');
   if (msgEl) msgEl.textContent = (opts && opts.message) || '';
+  if (optWrap && optChk && optLbl) {
+    if (hasOption) {
+      optLbl.textContent = opts.checkboxLabel;
+      optChk.checked = Boolean(opts.checkboxDefault);
+      optWrap.style.display = 'flex';
+    } else {
+      optWrap.style.display = 'none';
+      optChk.checked = false;
+    }
+  }
   if (okBtn) okBtn.textContent = (opts && opts.confirmText) || (lang === 'zh' ? '确认' : 'Confirm');
   if (cancelBtn) cancelBtn.textContent = (opts && opts.cancelText) || (lang === 'zh' ? '取消' : 'Cancel');
   ov.classList.add('open');
   syncModalScrollLock();
   setTimeout(() => okBtn?.focus(), 20);
+  confirmHasOption = hasOption;
   return new Promise((resolve) => {
     confirmResolver = resolve;
   });

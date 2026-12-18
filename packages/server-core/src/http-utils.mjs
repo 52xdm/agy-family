@@ -44,6 +44,8 @@ export const RECENT_CLIENT_VERSIONS = [
   '0.6.40',
 ];
 export const MAX_DEVICES_PER_MEMBER = 8;
+// Synthetic device_id holding historical usage buckets preserved after an admin removes a device.
+export const ARCHIVED_DEVICE_ID = '__removed__';
 
 export function normalizeMinClientVersionSetting(raw) {
   const trimmed = String(raw ?? '').trim();

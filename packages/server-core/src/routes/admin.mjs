@@ -8,6 +8,7 @@ import { randomId, randomToken, sha256Hex } from '../crypto.mjs';
 import {
   adminJsonRes,
   ALLOWED_SETTINGS_KEYS,
+  ARCHIVED_DEVICE_ID,
   buildSubscriptionQuotaParams,
   inferPublicOrigin,
   normalizeMinClientVersionSetting,
@@ -592,6 +593,142 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     }));
     if (stmts.length) await runBatchedWrites(db, stmts);
     return adminJsonRes({ ok: true, updated: stmts.length, pinnedSum: pinnedSums.total, pinnedSums });
+  }
+
+  const deviceMatch = path.match(/^\/api\/admin\/members\/([^/]+)\/devices\/([^/]+)$/);
+  if (request.method === 'DELETE' && deviceMatch) {
+    const memberId = safeDecodeURIComponent(deviceMatch[1]);
+    const deviceId = safeDecodeURIComponent(deviceMatch[2]);
+    if (!memberId || !deviceId || deviceId === ARCHIVED_DEVICE_ID) {
+      return adminJsonRes({ error: 'Invalid member or device ID.' }, 400);
+    }
+    const member = await db.get('SELECT id, name FROM members WHERE id = ?', [memberId]);
+    if (!member) return adminJsonRes({ error: 'Member not found.' }, 404);
+
+    const [devRow, covRow, verRow, odoRow] = await runBatchRead(db, [
+      { sql: 'SELECT device_id FROM member_devices WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId], optional: true },
+      { sql: 'SELECT device_id FROM device_sync_coverage WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId], optional: true },
+      { sql: 'SELECT device_id FROM device_version_state WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId], optional: true },
+      { sql: 'SELECT device_id FROM device_odometers WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId], optional: true },
+    ]);
+    const hasDevice = Boolean(devRow?.length || covRow?.length || verRow?.length || odoRow?.length);
+    if (!hasDevice) return adminJsonRes({ error: 'Device not found.' }, 404);
+
+    let body = {};
+    try {
+      body = (await readJsonBody(request)) || {};
+    } catch {
+      body = {};
+    }
+    const purgeParam = url.searchParams.get('purgeUsage');
+    const purgeUsage =
+      purgeParam === '1' ||
+      purgeParam === 'true' ||
+      body?.purgeUsage === true;
+
+    let bucketCount = 0;
+    try {
+      const cntRow = await db.get(
+        'SELECT COUNT(*) AS cnt FROM usage_buckets WHERE member_id = ? AND device_id = ?',
+        [memberId, deviceId],
+      );
+      bucketCount = Number(cntRow?.cnt) || 0;
+    } catch {
+      bucketCount = 0;
+    }
+
+    let fallbackDev = null;
+    try {
+      fallbackDev = await db.get(
+        'SELECT client_kind, client_version, last_seen_at FROM member_devices WHERE member_id = ? AND device_id != ? ORDER BY last_seen_at DESC LIMIT 1',
+        [memberId, deviceId],
+      );
+    } catch {
+      fallbackDev = null;
+    }
+
+    const stmts = [];
+    if (bucketCount > 0) {
+      if (purgeUsage) {
+        stmts.push({
+          sql: 'DELETE FROM usage_buckets WHERE member_id = ? AND device_id = ?',
+          params: [memberId, deviceId],
+        });
+      } else {
+        stmts.push({
+          sql: `INSERT INTO usage_buckets
+            (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
+            SELECT member_id, ?, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at
+            FROM usage_buckets
+            WHERE member_id = ? AND device_id = ?
+            ON CONFLICT (member_id, device_id, bucket_hour_ms, source, model)
+            DO UPDATE SET
+              input_tokens = usage_buckets.input_tokens + excluded.input_tokens,
+              output_tokens = usage_buckets.output_tokens + excluded.output_tokens,
+              cache_read_tokens = usage_buckets.cache_read_tokens + excluded.cache_read_tokens,
+              thinking_tokens = usage_buckets.thinking_tokens + excluded.thinking_tokens,
+              steps = usage_buckets.steps + excluded.steps,
+              est_usd = usage_buckets.est_usd + excluded.est_usd,
+              updated_at = MAX(usage_buckets.updated_at, excluded.updated_at)`,
+          params: [ARCHIVED_DEVICE_ID, memberId, deviceId],
+        });
+        stmts.push({
+          sql: 'DELETE FROM usage_buckets WHERE member_id = ? AND device_id = ?',
+          params: [memberId, deviceId],
+        });
+      }
+    }
+    stmts.push(
+      { sql: 'DELETE FROM device_odometers WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId] },
+      { sql: 'DELETE FROM device_sync_coverage WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId] },
+      { sql: 'DELETE FROM device_version_state WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId] },
+      { sql: 'DELETE FROM member_devices WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId] },
+    );
+    if (fallbackDev) {
+      stmts.push({
+        sql: 'UPDATE members SET last_client_kind = ?, last_client_version = ?, last_seen_at = ? WHERE id = ?',
+        params: [
+          fallbackDev.client_kind || null,
+          fallbackDev.client_version || null,
+          fallbackDev.last_seen_at || null,
+          memberId,
+        ],
+      });
+    } else if (purgeUsage) {
+      stmts.push({
+        sql: 'UPDATE members SET last_client_kind = NULL, last_client_version = NULL, last_seen_at = NULL WHERE id = ?',
+        params: [memberId],
+      });
+    } else {
+      stmts.push({
+        sql: 'UPDATE members SET last_client_kind = NULL, last_client_version = NULL WHERE id = ?',
+        params: [memberId],
+      });
+    }
+    if (purgeUsage && bucketCount > 0) {
+      await invalidateWeeklyBaselines(db, stmts, now);
+    }
+    await runBatchedWrites(db, stmts);
+    if (purgeUsage && bucketCount > 0) {
+      try {
+        await db.run('DELETE FROM quota_solo_samples WHERE member_id = ?', [memberId]);
+      } catch {
+        // Ignore when table not yet created.
+      }
+      try {
+        await db.run('UPDATE quota_pool_changes SET covered_pct = NULL, covered_at = NULL, covered_usd = NULL');
+      } catch {
+        // Ignore on pre-0018 DBs before covered_* columns exist.
+      }
+    }
+    return adminJsonRes({
+      ok: true,
+      memberId,
+      deletedDeviceId: deviceId,
+      purgeUsage,
+      purgedBuckets: purgeUsage ? bucketCount : 0,
+      archivedBuckets: purgeUsage ? 0 : bucketCount,
+    });
   }
 
   const memberMatch = path.match(/^\/api\/admin\/members\/([^/]+)$/);

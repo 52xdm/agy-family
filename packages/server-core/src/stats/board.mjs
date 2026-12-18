@@ -4,7 +4,7 @@ import { estimateCacheSavedUsd, isKnownModelRate } from '../../../core/src/prici
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
 import { normalizeUsageSource, USAGE_SOURCES } from '../../../core/src/usage-sources.mjs';
 import { safeVersion } from '../../../core/src/version-recovery.mjs';
-import { resolveEffectiveMinClientVersion, runBatchRead } from '../http-utils.mjs';
+import { ARCHIVED_DEVICE_ID, resolveEffectiveMinClientVersion, runBatchRead } from '../http-utils.mjs';
 import { compareSemverStr } from '../quota-alerts.mjs';
 import { MAX_FAMILY_MEMBERS } from '../schema.mjs';
 import { deviceCoverageSql } from '../usage-coverage.mjs';
@@ -428,7 +428,9 @@ export async function buildBoardPayload(
     memberObj.cacheSavedUsd += savedUsd;
     memberObj.usedTokens += tok;
     memberObj.steps += steps;
-    memberObj.devices.add(b.device_id);
+    if (b.device_id && b.device_id !== ARCHIVED_DEVICE_ID) {
+      memberObj.devices.add(b.device_id);
+    }
     memberObj.sources[src + 'Usd'] += usd;
     sourceTotals[src + 'Usd'] += usd;
 
@@ -1137,23 +1139,25 @@ export async function buildMemberDetailPayload(
     }
 
     if (b.bucket_hour_ms < win.startMs || b.bucket_hour_ms > win.endMs) continue;
-    const devId = String(b.device_id || 'unknown');
-    const dev = deviceMap.get(devId) || {
-      deviceId: devId,
-      ...emptySourceTotals(),
-      totalUsd: 0,
-      tokens: 0,
-      steps: 0,
-      lastUpdatedAt: 0,
-    };
     const sourceKey = normalizeUsageSource(b.source) + 'Usd';
     sources[sourceKey] = roundUsd(sources[sourceKey] + usd);
-    dev[sourceKey] = roundUsd(dev[sourceKey] + usd);
-    dev.totalUsd = roundUsd(dev.totalUsd + usd);
-    dev.tokens += tok;
-    dev.steps += steps;
-    dev.lastUpdatedAt = Math.max(dev.lastUpdatedAt, Number(b.updated_at) || b.bucket_hour_ms);
-    deviceMap.set(devId, dev);
+    const devId = String(b.device_id || 'unknown');
+    if (devId !== ARCHIVED_DEVICE_ID) {
+      const dev = deviceMap.get(devId) || {
+        deviceId: devId,
+        ...emptySourceTotals(),
+        totalUsd: 0,
+        tokens: 0,
+        steps: 0,
+        lastUpdatedAt: 0,
+      };
+      dev[sourceKey] = roundUsd(dev[sourceKey] + usd);
+      dev.totalUsd = roundUsd(dev.totalUsd + usd);
+      dev.tokens += tok;
+      dev.steps += steps;
+      dev.lastUpdatedAt = Math.max(dev.lastUpdatedAt, Number(b.updated_at) || b.bucket_hour_ms);
+      deviceMap.set(devId, dev);
+    }
 
     periodUsd = roundUsd(periodUsd + usd);
     periodInputUsd += parts.inputUsd;

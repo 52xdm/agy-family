@@ -4,7 +4,7 @@ import { estimateCacheSavedUsd, isKnownModelRate } from '../../../core/src/prici
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
 import { normalizeUsageSource, USAGE_SOURCES } from '../../../core/src/usage-sources.mjs';
 import { safeVersion } from '../../../core/src/version-recovery.mjs';
-import { resolveEffectiveMinClientVersion, runBatchRead } from '../http-utils.mjs';
+import { ARCHIVED_DEVICE_ID, resolveEffectiveMinClientVersion, runBatchRead } from '../http-utils.mjs';
 import { compareSemverStr } from '../quota-alerts.mjs';
 import { MAX_FAMILY_MEMBERS } from '../schema.mjs';
 import { deviceCoverageSql } from '../usage-coverage.mjs';
@@ -247,6 +247,27 @@ export async function buildBoardPayload(
 
   const quotasMap = resolveFamilyQuotas(membersRaw);
 
+  const knownDevicesByMember = new Map();
+  const retiredDevicesByMember = new Map();
+  for (const kd of knownDeviceRows || []) {
+    if (kd.retired_at != null) {
+      if (kd.device_id) {
+        let rSet = retiredDevicesByMember.get(kd.member_id);
+        if (!rSet) {
+          rSet = new Set();
+          retiredDevicesByMember.set(kd.member_id, rSet);
+        }
+        rSet.add(kd.device_id);
+      }
+      continue;
+    }
+    const entry = knownDevicesByMember.get(kd.member_id) || { ids: new Set(), latest: null, list: [] };
+    if (kd.device_id) entry.ids.add(kd.device_id);
+    if (!entry.latest) entry.latest = kd;
+    entry.list.push(kd);
+    knownDevicesByMember.set(kd.member_id, entry);
+  }
+
   const byMember = new Map();
   for (const m of membersRaw || []) {
     byMember.set(m.id, {
@@ -428,7 +449,10 @@ export async function buildBoardPayload(
     memberObj.cacheSavedUsd += savedUsd;
     memberObj.usedTokens += tok;
     memberObj.steps += steps;
-    memberObj.devices.add(b.device_id);
+    const retiredSet = retiredDevicesByMember.get(b.member_id);
+    if (b.device_id && b.device_id !== ARCHIVED_DEVICE_ID && (!retiredSet || !retiredSet.has(b.device_id))) {
+      memberObj.devices.add(b.device_id);
+    }
     memberObj.sources[src + 'Usd'] += usd;
     sourceTotals[src + 'Usd'] += usd;
 
@@ -477,16 +501,6 @@ export async function buildBoardPayload(
   const integrityByMember = new Map();
   for (const ev of riskIntegrityRows) {
     integrityByMember.set(ev.member_id, (integrityByMember.get(ev.member_id) || 0) + 1);
-  }
-
-  const knownDevicesByMember = new Map();
-  for (const kd of knownDeviceRows || []) {
-    if (kd.retired_at != null) continue;
-    const entry = knownDevicesByMember.get(kd.member_id) || { ids: new Set(), latest: null, list: [] };
-    if (kd.device_id) entry.ids.add(kd.device_id);
-    if (!entry.latest) entry.latest = kd;
-    entry.list.push(kd);
-    knownDevicesByMember.set(kd.member_id, entry);
   }
 
   totalUsd = roundUsd(totalUsd);
@@ -1107,6 +1121,12 @@ export async function buildMemberDetailPayload(
     useLocalSources: false,
   };
 
+  const retiredMemberDeviceIds = new Set(
+    allDevices
+      .filter((d) => d.member_id === member.id && d.retired_at != null && d.device_id)
+      .map((d) => d.device_id),
+  );
+
   for (const b of rows || []) {
     const inp = Number(b.input_tokens) || 0;
     const out = Number(b.output_tokens) || 0;
@@ -1138,23 +1158,25 @@ export async function buildMemberDetailPayload(
     }
 
     if (b.bucket_hour_ms < win.startMs || b.bucket_hour_ms > win.endMs) continue;
-    const devId = String(b.device_id || 'unknown');
-    const dev = deviceMap.get(devId) || {
-      deviceId: devId,
-      ...emptySourceTotals(),
-      totalUsd: 0,
-      tokens: 0,
-      steps: 0,
-      lastUpdatedAt: 0,
-    };
     const sourceKey = normalizeUsageSource(b.source) + 'Usd';
     sources[sourceKey] = roundUsd(sources[sourceKey] + usd);
-    dev[sourceKey] = roundUsd(dev[sourceKey] + usd);
-    dev.totalUsd = roundUsd(dev.totalUsd + usd);
-    dev.tokens += tok;
-    dev.steps += steps;
-    dev.lastUpdatedAt = Math.max(dev.lastUpdatedAt, Number(b.updated_at) || b.bucket_hour_ms);
-    deviceMap.set(devId, dev);
+    const devId = String(b.device_id || 'unknown');
+    if (devId !== ARCHIVED_DEVICE_ID && !retiredMemberDeviceIds.has(devId)) {
+      const dev = deviceMap.get(devId) || {
+        deviceId: devId,
+        ...emptySourceTotals(),
+        totalUsd: 0,
+        tokens: 0,
+        steps: 0,
+        lastUpdatedAt: 0,
+      };
+      dev[sourceKey] = roundUsd(dev[sourceKey] + usd);
+      dev.totalUsd = roundUsd(dev.totalUsd + usd);
+      dev.tokens += tok;
+      dev.steps += steps;
+      dev.lastUpdatedAt = Math.max(dev.lastUpdatedAt, Number(b.updated_at) || b.bucket_hour_ms);
+      deviceMap.set(devId, dev);
+    }
 
     periodUsd = roundUsd(periodUsd + usd);
     periodInputUsd += parts.inputUsd;

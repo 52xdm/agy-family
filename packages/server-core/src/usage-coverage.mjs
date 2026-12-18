@@ -1,6 +1,7 @@
 // Each percentage belongs to its own provider reset window. Keep its last change
 // so another device can catch up without chasing identical quota observations.
 import { quotaWindowProblem } from '../../core/src/quota-windows.mjs';
+import { ARCHIVED_DEVICE_ID } from './http-utils.mjs';
 
 const HOUR = 3_600_000;
 const RESET_TOLERANCE = 10 * 60_000;
@@ -291,7 +292,7 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     let usd = 0, tokens = 0, steps = 0, matchingActivity = false;
     for (const b of buckets) {
       if (!byMember.has(b.member_id) || b.bucket_hour_ms < cycleStartMs || b.bucket_hour_ms > Math.min(observedAt, now)) continue;
-      if (b.device_id) {
+      if (b.device_id && b.device_id !== ARCHIVED_DEVICE_ID) {
         let devSet = cycleDevicesByMember.get(b.member_id);
         if (!devSet) {
           devSet = new Set();

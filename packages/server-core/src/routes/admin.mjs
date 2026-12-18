@@ -8,6 +8,7 @@ import { randomId, randomToken, sha256Hex } from '../crypto.mjs';
 import {
   adminJsonRes,
   ALLOWED_SETTINGS_KEYS,
+  ARCHIVED_DEVICE_ID,
   buildSubscriptionQuotaParams,
   inferPublicOrigin,
   normalizeMinClientVersionSetting,
@@ -549,22 +550,6 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     });
   }
 
-  const deviceDeleteMatch = path.match(/^\/api\/admin\/members\/([^/]+)\/devices\/([^/]+)$/);
-  if (request.method === 'DELETE' && deviceDeleteMatch) {
-    const id = safeDecodeURIComponent(deviceDeleteMatch[1]);
-    const targetDeviceId = safeDecodeURIComponent(deviceDeleteMatch[2]).trim();
-    if (!targetDeviceId || targetDeviceId.length > 64) {
-      return adminJsonRes({ error: 'Invalid device ID.' }, 400);
-    }
-    const member = await db.get('SELECT id FROM members WHERE id = ?', [id]);
-    if (!member) return adminJsonRes({ error: 'Member not found.' }, 404);
-    await runBatchedWrites(db, [
-      { sql: 'UPDATE member_devices SET retired_at = ? WHERE member_id = ? AND device_id = ?', params: [now, id, targetDeviceId] },
-      { sql: 'DELETE FROM device_version_state WHERE member_id = ? AND device_id = ?', params: [id, targetDeviceId] },
-    ]);
-    return adminJsonRes({ ok: true, memberId: id, deviceId: targetDeviceId, removed: true });
-  }
-
   if (request.method === 'PUT' && path === '/api/admin/members/quotas') {
     const body = await readJsonBody(request);
     const items = Array.isArray(body?.items) ? body.items : null;
@@ -616,6 +601,128 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     }));
     if (stmts.length) await runBatchedWrites(db, stmts);
     return adminJsonRes({ ok: true, updated: stmts.length, pinnedSum: pinnedSums.total, pinnedSums });
+  }
+
+  const deviceMatch = path.match(/^\/api\/admin\/members\/([^/]+)\/devices\/([^/]+)$/);
+  if (request.method === 'DELETE' && deviceMatch) {
+    const memberId = safeDecodeURIComponent(deviceMatch[1]).trim();
+    const deviceId = safeDecodeURIComponent(deviceMatch[2]).trim();
+    if (!memberId || !deviceId || deviceId.length > 64 || deviceId === ARCHIVED_DEVICE_ID) {
+      return adminJsonRes({ error: 'Invalid member or device ID.' }, 400);
+    }
+    const member = await db.get('SELECT id, name FROM members WHERE id = ?', [memberId]);
+    if (!member) return adminJsonRes({ error: 'Member not found.' }, 404);
+
+    let body = {};
+    try {
+      body = (await readJsonBody(request)) || {};
+    } catch {
+      body = {};
+    }
+    const purgeParam = url.searchParams.get('purgeUsage');
+    const purgeUsage = purgeParam === '1' || purgeParam === 'true' || body?.purgeUsage === true;
+
+    const [devRows, covRows, verRows, odoRows, cntRows] = await runBatchRead(db, [
+      { sql: 'SELECT device_id, retired_at FROM member_devices WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId], optional: true },
+      { sql: 'SELECT device_id FROM device_sync_coverage WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId], optional: true },
+      { sql: 'SELECT device_id FROM device_version_state WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId], optional: true },
+      { sql: 'SELECT device_id FROM device_odometers WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId], optional: true },
+      { sql: 'SELECT COUNT(*) AS cnt FROM usage_buckets WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId], optional: true },
+    ]);
+    const bucketCount = Number(cntRows?.[0]?.cnt) || 0;
+    const activeDevRow = devRows?.[0] && devRows[0].retired_at == null ? devRows[0] : null;
+    const hasDevice = Boolean(
+      activeDevRow ||
+        covRows?.length ||
+        verRows?.length ||
+        (purgeUsage ? odoRows?.length || bucketCount > 0 : !devRows?.length && (odoRows?.length || bucketCount > 0)),
+    );
+    if (!hasDevice) return adminJsonRes({ error: 'Device not found.' }, 404);
+
+    // Soft-retire in `member_devices` (`retired_at = now`) rather than rewriting `usage_buckets` to `__removed__`:
+    // 1. Default mode (`purgeUsage: false`) preserves 100% of historical usage in place with O(1) writes,
+    //    prevents 2x double-counting if the old machine syncs again before `leave`, and retains `client_version`
+    //    / `downgraded_at` / `device_odometers` anti-tamper watermarks.
+    // 2. `purgeUsage: true` deletes the device's `usage_buckets` & `device_odometers` and invalidates weekly
+    //    baselines, solo samples, and covered watermarks in the SAME atomic batch while keeping the tombstoned
+    //    `member_devices` row (`retired_at = now`) so downgrade watermarks stay intact.
+    const stmts = [
+      {
+        sql: `INSERT INTO member_devices (member_id, device_id, platform, client_kind, client_version, last_seen_at, first_seen_at, retired_at)
+              VALUES (?, ?, '', '', '', ?, ?, ?)
+              ON CONFLICT (member_id, device_id) DO UPDATE SET retired_at = excluded.retired_at`,
+        params: [memberId, deviceId, now, now, now],
+      },
+      { sql: 'DELETE FROM device_sync_coverage WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId] },
+      { sql: 'DELETE FROM device_version_state WHERE member_id = ? AND device_id = ?', params: [memberId, deviceId] },
+    ];
+    if (purgeUsage) {
+      if (bucketCount > 0) {
+        stmts.push({
+          sql: 'DELETE FROM usage_buckets WHERE member_id = ? AND device_id = ?',
+          params: [memberId, deviceId],
+        });
+      }
+      stmts.push({
+        sql: 'DELETE FROM device_odometers WHERE member_id = ? AND device_id = ?',
+        params: [memberId, deviceId],
+      });
+    }
+    // Derive fallback active device metadata at commit time via correlated subqueries so a concurrent
+    // `/api/sync` from another remaining device can never be overwritten with a stale pre-read snapshot.
+    stmts.push({
+      sql: `UPDATE members
+            SET
+              last_client_kind = (
+                SELECT NULLIF(d.client_kind, '') FROM member_devices d
+                WHERE d.member_id = members.id AND d.retired_at IS NULL
+                ORDER BY d.last_seen_at DESC LIMIT 1
+              ),
+              last_client_version = (
+                SELECT NULLIF(d.client_version, '') FROM member_devices d
+                WHERE d.member_id = members.id AND d.retired_at IS NULL
+                ORDER BY d.last_seen_at DESC LIMIT 1
+              ),
+              last_seen_at = COALESCE(
+                (
+                  SELECT d.last_seen_at FROM member_devices d
+                  WHERE d.member_id = members.id AND d.retired_at IS NULL
+                  ORDER BY d.last_seen_at DESC LIMIT 1
+                ),
+                CASE WHEN ? THEN NULL ELSE members.last_seen_at END
+              )
+            WHERE id = ?`,
+      params: [purgeUsage ? 1 : 0, memberId],
+    });
+    if (purgeUsage && bucketCount > 0) {
+      await invalidateWeeklyBaselines(db, stmts, now);
+      let qpcCols = [];
+      let hasSoloTable = false;
+      try {
+        qpcCols = (await db.all('PRAGMA table_info(quota_pool_changes)')) || [];
+      } catch {}
+      try {
+        const soloTbl = await db.get("SELECT name FROM sqlite_master WHERE type='table' AND name='quota_solo_samples'");
+        hasSoloTable = Boolean(soloTbl);
+      } catch {}
+      if (hasSoloTable) {
+        stmts.push({ sql: 'DELETE FROM quota_solo_samples WHERE member_id = ?', params: [memberId] });
+      }
+      if (qpcCols.some((c) => c.name === 'covered_pct')) {
+        stmts.push({ sql: 'UPDATE quota_pool_changes SET covered_pct = NULL, covered_at = NULL, covered_usd = NULL', params: [] });
+      }
+    }
+    await runBatchedWrites(db, stmts);
+    return adminJsonRes({
+      ok: true,
+      memberId,
+      deviceId,
+      deletedDeviceId: deviceId,
+      removed: true,
+      purgeUsage,
+      purgedBuckets: purgeUsage ? bucketCount : 0,
+      archivedBuckets: purgeUsage ? 0 : bucketCount,
+    });
   }
 
   const memberMatch = path.match(/^\/api\/admin\/members\/([^/]+)$/);

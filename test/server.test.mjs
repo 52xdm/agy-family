@@ -3,6 +3,7 @@ import net from 'node:net';
 import test from 'node:test';
 import vm from 'node:vm';
 import { safeVersion } from '../packages/core/src/version-recovery.mjs';
+import { sha256Hex } from '../packages/server-core/src/crypto.mjs';
 import { checkOfflineMembersAndAlert, createApp, evaluateQuotaProgress, resolveFamilyQuotas } from '../packages/server-core/src/index.mjs';
 import { ensureSchema } from '../packages/server-core/src/schema.mjs';
 import { maybeAlertMemberQuotaThresholds } from '../packages/server-core/src/quota-alerts.mjs';
@@ -8393,4 +8394,181 @@ test('Stage 6 hardening: agy-family backup CLI works locally, via explicit --url
       checkDb.close();
     }
   }
+});
+
+test('admin can delete individual member devices (keep usage by default or purge usage) without breaking coverage, double-counting, or device ceiling', async () => {
+  const db = createSqliteAdapter(':memory:');
+  const adminKey = 'adm_dev_del_test_0001';
+  let clock = Date.UTC(2026, 5, 10, 10, 0, 0);
+  const app = createApp({ db, adminKey, autoMigrate: true, nowFn: () => clock });
+  const req = async (path, { method = 'GET', headers = {}, body } = {}) =>
+    app(
+      new Request(`https://board.test${path}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'agy-family', ...headers },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      }),
+    );
+
+  // Create member & sync 3 devices (2 on the same hour to verify conflict-safe merge into __removed__)
+  const created = await (
+    await req('/api/admin/members', {
+      method: 'POST',
+      headers: { 'X-Admin-Key': adminKey },
+      body: { name: 'Alice', email: 'alice@family.test', role: 'manager' },
+    })
+  ).json();
+  const aliceHash = await sha256Hex('alice@family.test');
+  const curHour = Math.floor(clock / 3_600_000) * 3_600_000;
+  const resetAt = clock + 6 * 86_400_000;
+
+  const syncDev = (deviceId, { version = '0.7.18', inputTokens = 100_000, steps = 10, at = clock, withQuota = false } = {}) =>
+    req('/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${created.token}` },
+      body: {
+        deviceId,
+        client: { kind: 'cli', version, platform: 'macOS' },
+        account: { emailHash: aliceHash, status: 'verified' },
+        syncedAt: at,
+        usageThroughAt: at,
+        lookbackDays: 31,
+        odometer: { dbFiles: 1, allTimeSteps: steps, allTimeTokens: inputTokens },
+        buckets: [
+          { hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens, outputTokens: 10_000, cacheReadTokens: 0, steps },
+        ],
+        ...(withQuota
+          ? {
+              subscriptionQuota: {
+                planTier: 'Google AI Ultra',
+                source: 'agy-usage',
+                emailHash: aliceHash,
+                observedAt: at,
+                buckets: {
+                  'gemini-5h': { remainingFraction: 0.95, resetTime: new Date(at + 3 * 3_600_000).toISOString() },
+                  'gemini-weekly': { remainingFraction: 0.90, resetTime: new Date(resetAt).toISOString() },
+                  '3p-weekly': { remainingFraction: 1.0, resetTime: new Date(resetAt).toISOString() },
+                },
+              },
+            }
+          : {}),
+      },
+    });
+
+  assert.equal((await syncDev('dev_keep', { version: '0.7.18', inputTokens: 100_000, steps: 10 })).status, 200);
+  assert.equal((await syncDev('dev_old_a', { version: '0.7.14', inputTokens: 200_000, steps: 20 })).status, 200);
+  assert.equal((await syncDev('dev_old_b', { version: '0.7.16', inputTokens: 300_000, steps: 30 })).status, 200);
+
+  // Advance clock & push a newer quota observation from dev_keep ONLY -> dev_old_a & dev_old_b lag behind coverage
+  clock += 30 * 60_000;
+  assert.equal((await syncDev('dev_keep', { version: '0.7.18', inputTokens: 100_000, steps: 10, at: clock, withQuota: true })).status, 200);
+
+  const boardBefore = await (await req('/api/board?period=7d')).json();
+  assert.equal(boardBefore.members[0].deviceCount, 3);
+  assert.equal(boardBefore.summary.subscriptionPools.gemini.status, 'pending');
+  assert.equal(boardBefore.summary.subscriptionPools.gemini.reason, 'coverage');
+  const totalUsdBefore = boardBefore.members[0].usedUsd;
+  const totalTokensBefore = boardBefore.members[0].usedTokens;
+
+  // Reject spoofing synthetic __removed__ deviceId via /api/sync
+  const spoofRes = await syncDev('__removed__', { inputTokens: 50_000, steps: 5 });
+  assert.equal(spoofRes.status, 400);
+
+  // Validation checks
+  assert.equal(
+    (await req(`/api/admin/members/${created.member.id}/devices/__removed__`, { method: 'DELETE', headers: { 'X-Admin-Key': adminKey } })).status,
+    400,
+  );
+  assert.equal(
+    (await req(`/api/admin/members/${created.member.id}/devices/nonexistent`, { method: 'DELETE', headers: { 'X-Admin-Key': adminKey } })).status,
+    404,
+  );
+  assert.equal(
+    (await req(`/api/admin/members/mem_missing/devices/dev_old_a`, { method: 'DELETE', headers: { 'X-Admin-Key': adminKey } })).status,
+    404,
+  );
+  assert.equal(
+    (await req(`/api/admin/members/${created.member.id}/devices/dev_old_a`, { method: 'DELETE' })).status,
+    401,
+  );
+
+  // 1) Delete dev_old_a (default: preserve historical usage)
+  const delA = await (
+    await req(`/api/admin/members/${created.member.id}/devices/dev_old_a`, {
+      method: 'DELETE',
+      headers: { 'X-Admin-Key': adminKey },
+    })
+  ).json();
+  assert.equal(delA.ok, true);
+  assert.equal(delA.purgeUsage, false);
+  assert.equal(delA.archivedBuckets, 1);
+  assert.equal(delA.purgedBuckets, 0);
+
+  // 2) Delete dev_old_b (also default: merges into existing __removed__ bucket for the same hour without conflict!)
+  const delB = await (
+    await req(`/api/admin/members/${created.member.id}/devices/dev_old_b`, {
+      method: 'DELETE',
+      headers: { 'X-Admin-Key': adminKey },
+      body: { purgeUsage: false },
+    })
+  ).json();
+  assert.equal(delB.ok, true);
+  assert.equal(delB.archivedBuckets, 1);
+
+  // Board now shows 1 device, exact same total usage/tokens, AND weekly pool coverage is unblocked -> ready!
+  const boardAfterKeep = await (await req('/api/board?period=7d')).json();
+  assert.equal(boardAfterKeep.members[0].deviceCount, 1);
+  assert.equal(boardAfterKeep.members[0].usedTokens, totalTokensBefore);
+  assert.ok(Math.abs(boardAfterKeep.members[0].usedUsd - totalUsdBefore) < 0.01);
+  assert.equal(boardAfterKeep.summary.subscriptionPools.gemini.status, 'ready');
+
+  // Detail drawer hides __removed__ from devices list while preserving total usage
+  const detailAfterKeep = await (await req(`/api/board/member/${created.member.id}?period=7d`)).json();
+  assert.equal(detailAfterKeep.devices.length, 1);
+  assert.equal(detailAfterKeep.devices[0].deviceTag, '#keep');
+  assert.equal(detailAfterKeep.periodTokens, totalTokensBefore);
+
+  // Admin overview reflects only dev_keep and refreshes member's last_client_version
+  const overview = await (await req('/api/admin/overview', { headers: { 'X-Admin-Key': adminKey } })).json();
+  assert.equal(overview.members[0].devices.length, 1);
+  assert.equal(overview.members[0].devices[0].deviceId, 'dev_keep');
+  assert.equal(overview.members[0].last_client_version, '0.7.18');
+
+  // If retired dev_old_a is still running in the background and re-syncs the same historical bucket,
+  // soft-retirement prevents 2x double-counting (unlike rewriting rows to __removed__) and can be re-retired cleanly!
+  assert.equal((await syncDev('dev_old_a', { version: '0.7.14', inputTokens: 200_000, steps: 20, at: clock })).status, 200);
+  const boardAfterResync = await (await req('/api/board?period=7d')).json();
+  assert.equal(boardAfterResync.members[0].usedTokens, totalTokensBefore, 're-syncing a soft-retired device must never double-count historical usage');
+  assert.equal(boardAfterResync.members[0].deviceCount, 2);
+  assert.equal(
+    (await req(`/api/admin/members/${created.member.id}/devices/dev_old_a`, { method: 'DELETE', headers: { 'X-Admin-Key': adminKey } })).status,
+    200,
+  );
+
+  // 3) Sync a 4th device dev_temp and delete it WITH purgeUsage: true -> usage is permanently removed
+  assert.equal((await syncDev('dev_temp', { version: '0.7.18', inputTokens: 500_000, steps: 50, at: clock })).status, 200);
+  const boardWithTemp = await (await req('/api/board?period=7d')).json();
+  assert.equal(boardWithTemp.members[0].deviceCount, 2);
+  assert.ok(boardWithTemp.members[0].usedTokens > totalTokensBefore);
+
+  const delTemp = await (
+    await req(`/api/admin/members/${created.member.id}/devices/dev_temp?purgeUsage=1`, {
+      method: 'DELETE',
+      headers: { 'X-Admin-Key': adminKey },
+      body: { purgeUsage: true },
+    })
+  ).json();
+  assert.equal(delTemp.ok, true);
+  assert.equal(delTemp.purgeUsage, true);
+  assert.equal(delTemp.purgedBuckets, 1);
+
+  const boardAfterPurge = await (await req('/api/board?period=7d')).json();
+  assert.equal(boardAfterPurge.members[0].deviceCount, 1);
+  assert.equal(boardAfterPurge.members[0].usedTokens, totalTokensBefore);
+
+  // 4) UI includes device delete action and confirm modal checkbox
+  const html = await (await req('/')).text();
+  assert.match(html, /data-act="delete-device"/);
+  assert.match(html, /id="confirmOptWrap"/);
+  assert.match(html, /id="confirmOptCheck"/);
 });

@@ -303,6 +303,9 @@ async function loadAdmin() {
             const ver = dv.clientVersion ? ' v' + dv.clientVersion : '';
             const geo = dv.lastCountry ? (dv.lastCity ? dv.lastCountry + ' · ' + dv.lastCity : dv.lastCountry) : '';
             const ipTxt = dv.lastIp || '—';
+            const devLabel = shortId + ' · ' + plat + ver;
+            const delLabel = lang === 'zh' ? '删除' : 'Delete';
+            const delAria = (lang === 'zh' ? '删除设备 ' : 'Remove device ') + shortId;
             return '<div class="admin-dev-row mono">' +
               '<span style="min-width:0;word-break:break-word">' +
                 '<span style="color:var(--muted)">' + esc(shortId) + '</span> · ' +
@@ -310,7 +313,10 @@ async function loadAdmin() {
                 '<span class="admin-dev-ip">' + esc(ipTxt) + '</span>' +
                 (geo ? ' <span style="color:var(--muted)">(' + esc(geo) + ')</span>' : '') +
               '</span>' +
-              '<span style="color:var(--muted);flex-shrink:0;margin-left:auto">' + esc(fmtAgo(dv.lastSeenAt)) + '</span>' +
+              '<span class="admin-dev-meta">' +
+                '<span style="color:var(--muted)">' + esc(fmtAgo(dv.lastSeenAt)) + '</span>' +
+                '<button type="button" class="admin-dev-del" data-act="delete-device" data-id="' + esc(m.id) + '" data-dev-id="' + esc(dv.deviceId) + '" data-dev-label="' + esc(devLabel) + '" data-member-name="' + esc(m.name) + '" aria-label="' + esc(delAria) + '">' + esc(delLabel) + '</button>' +
+              '</span>' +
             '</div>';
           }).join('') + '</div>'
         : '';
@@ -2095,6 +2101,52 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
       showInvite(res.inviteUri, res.member.name);
       document.getElementById('newInviteOut')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       showToast(lang === 'zh' ? '已重置专属接入命令，请复制发给成员' : 'Invite rotated');
+    });
+    return;
+  }
+  if (act === 'delete-device') {
+    const devId = btn.getAttribute('data-dev-id') || '';
+    if (!devId) return;
+    const shortId = '#' + String(devId).slice(-4);
+    const devLabel = btn.getAttribute('data-dev-label') || shortId;
+    const memberName = btn.getAttribute('data-member-name') || '';
+    const choice = await showConfirmDialog({
+      title: (lang === 'zh' ? '移除设备 ' : 'Remove device ') + shortId,
+      message: lang === 'zh'
+        ? '确认从「' + memberName + '」移除设备 ' + devLabel + '？默认保留该设备已上报的历史用量（不会重复计费）。如该旧设备仍在后台运行且不再使用，建议点击「重置码」或在该机执行 agy-family leave，以免下次同步时再次出现在设备列表中。'
+        : 'Remove device ' + devLabel + ' from "' + memberName + '"? Reported usage history is kept by default without double-counting. If that machine is still running in the background, rotate the member invite code or run "agy-family leave" on it so it does not re-appear on future syncs.',
+      checkboxLabel: lang === 'zh'
+        ? '同时永久清除该设备已上报的历史用量（不可撤销）'
+        : 'Also permanently delete historical usage reported by this device (cannot be undone)',
+      checkboxDefault: false,
+      confirmText: lang === 'zh' ? '确认删除' : 'Remove device',
+    });
+    if (!choice || !choice.confirmed) return;
+    const purgeUsage = Boolean(choice.checked);
+    await withBtnLoading(btn, async () => {
+      try {
+        const res = await adminReq(
+          '/api/admin/members/' + encodeURIComponent(id) + '/devices/' + encodeURIComponent(devId) + (purgeUsage ? '?purgeUsage=1' : ''),
+          {
+            method: 'DELETE',
+            body: JSON.stringify({ purgeUsage }),
+          },
+        );
+        const purged = Number(res?.purgedBuckets || 0);
+        showToast(
+          purgeUsage
+            ? (lang === 'zh'
+                ? '已删除设备 ' + shortId + (purged > 0 ? '，并清除 ' + purged + ' 条历史记录' : '')
+                : 'Removed device ' + shortId + (purged > 0 ? ' & purged ' + purged + ' buckets' : ''))
+            : (lang === 'zh'
+                ? '已删除设备 ' + shortId + '（已保留历史用量）'
+                : 'Removed device ' + shortId + ' (usage history kept)'),
+        );
+        await loadAdmin();
+        await fetchBoard({ silent: true });
+      } catch (err) {
+        showToast(err.message || (lang === 'zh' ? '删除设备失败' : 'Failed to remove device'), 'err');
+      }
     });
     return;
   }

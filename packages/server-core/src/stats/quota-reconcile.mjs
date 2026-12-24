@@ -1187,10 +1187,11 @@ export function computeSubscriptionQuotaAllocation({
   const poolKeyByWindow = { 'gemini-weekly': 'gemini', '3p-weekly': 'thirdParty' };
   const classifyModel = (model) => classifyQuotaPoolForModel(normalizeModelName(model));
   const costOf = (b) => computeBucketCostParts(b, settings).rawQuotaWeightUsd;
+  const displayCostOf = (b) => computeBucketCostParts(b, settings).usd;
   const planTier = masterSubscriptionQuota?.planTier || '';
   const isUltraTier = /\bultra\b/i.test(String(planTier));
   const windows = assessQuotaWindows({ quota: masterSubscriptionQuota, changes, devices, members, buckets, now, quotasByPool: poolQuotas,
-    classify: classifyModel, costOf });
+    classify: classifyModel, costOf, displayCostOf });
 
   // Precompute per-weekly-pool unattributed consumption & sanity flags once across all members (#29).
   const poolUnattributedMeta = {};
@@ -1364,7 +1365,7 @@ export function computeSubscriptionQuotaAllocation({
         : uMeta.unattributedSuspected
           ? (info.reason === 'no-matching-usage' ? 'no-matching-usage' : 'unattributed')
           : info.reason || null;
-      const memberUsage = usage.get(m.id) || { usd: 0, tokens: 0, steps: 0 };
+      const memberUsage = usage.get(m.id) || { usd: 0, displayUsd: 0, tokens: 0, steps: 0 };
       const weight = hasUsage ? (memberUsage[basis] || 0) / denom[basis] : 0;
       const rawMemberPoolPct = unattributedEmpty ? null : attributedConsumed * weight;
       const memberPoolPct = unattributedEmpty ? null : roundPct(rawMemberPoolPct);
@@ -1392,7 +1393,7 @@ export function computeSubscriptionQuotaAllocation({
         unattributedSuspected: uMeta.unattributedSuspected,
         quotaStale, quotaVerified, pendingReason, cycleStartMs: info.cycleStartMs, resetAt: info.resetAt, resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null,
         memberPoolPct, quotaUsedPct: unlimited ? null : quotaUsedPct, status, provisional: unlimited ? false : provisional, basis,
-        memberUsd: roundUsd(memberUsage.usd), memberTokens: memberUsage.tokens, memberSteps: memberUsage.steps,
+        memberUsd: roundUsd(memberUsage.usd), memberDisplayUsd: roundUsd(memberUsage.displayUsd ?? memberUsage.usd), memberTokens: memberUsage.tokens, memberSteps: memberUsage.steps,
         pendingMembers };
     };
     const gemini = evaluatePool('gemini', 'gemini-weekly');

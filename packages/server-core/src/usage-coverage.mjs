@@ -243,20 +243,22 @@ export async function recordCoveredWatermarks(db, board, { skipPools = null, cha
       params: [w.pool, pct, resetAt, obsAt, pct, obsAt, usd, ...(learn ? [row.baseline_json, sample] : []), RESET_TOLERANCE],
     });
   }
-  if (!updates.length) return;
+  if (!updates.length) return false;
   try {
     if (db.batch) await db.batch(updates);
     else for (const { sql, params } of updates) await db.run(sql, params);
+    return true;
   } catch (err) {
     // Ignore only pre-0018 databases before covered_* columns are added.
     if (!/(?:no such column: |no column named )(?:quota_pool_changes\.)?covered_/i.test(String(err?.message || err))) throw err;
+    return false;
   }
 }
 
 export const deviceCoverageSql = `SELECT d.*, c.through_at FROM member_devices d LEFT JOIN device_sync_coverage c
   ON c.member_id=d.member_id AND c.device_id=d.device_id ORDER BY d.last_seen_at DESC`;
 
-export function assessQuotaWindows({ quota, changes, devices, members, buckets, classify, costOf, now, quotasMap = null, quotasByPool = null }) {
+export function assessQuotaWindows({ quota, changes, devices, members, buckets, classify, costOf, displayCostOf = null, now, quotasMap = null, quotasByPool = null }) {
   const byMember = new Map(members.map((m) => [m.id, new Map()]));
   const memberNameById = new Map(members.map((m) => [m.id, String(m.name || m.id).trim() || m.id]));
   for (const d of devices) {
@@ -296,7 +298,7 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     const poolQuotas = quotasByPool?.[family] || quotasMap;
     const usage = new Map();
     const cycleDevicesByMember = new Map();
-    let usd = 0, tokens = 0, steps = 0, matchingActivity = false;
+    let usd = 0, displayUsd = 0, tokens = 0, steps = 0, matchingActivity = false;
     for (const b of buckets) {
       if (!byMember.has(b.member_id) || b.bucket_hour_ms < cycleStartMs || b.bucket_hour_ms > Math.min(observedAt, now)) continue;
       if (b.device_id && b.device_id !== ARCHIVED_DEVICE_ID) {
@@ -312,11 +314,13 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
       const s = b.steps || 0;
       const rawUsd = typeof costOf === 'function' ? Number(costOf(b)) : 0;
       const u = Number.isFinite(rawUsd) && rawUsd > 0 ? rawUsd : 0;
-      if (!u && !t && !s) continue;
-      const member = usage.get(b.member_id) || { usd: 0, tokens: 0, steps: 0 };
-      member.usd += u; member.tokens += t; member.steps += s;
+      const rawDisp = typeof displayCostOf === 'function' ? Number(displayCostOf(b)) : u;
+      const du = Number.isFinite(rawDisp) && rawDisp > 0 ? rawDisp : 0;
+      if (!u && !du && !t && !s) continue;
+      const member = usage.get(b.member_id) || { usd: 0, displayUsd: 0, tokens: 0, steps: 0 };
+      member.usd += u; member.displayUsd += du; member.tokens += t; member.steps += s;
       usage.set(b.member_id, member);
-      usd += u; tokens += t; steps += s;
+      usd += u; displayUsd += du; tokens += t; steps += s;
       // Buckets finalized in the same hour as `previous_at` (with `updated_at <= previous_at`) predated the drop;
       // only strictly later hours or buckets updated after `previous_at` count as matching activity (#29).
       const hasFreshUpdate =
@@ -365,8 +369,8 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
       coveredPct, coveredAt, coveredUsd,
       uncoveredMemberIds: reason === 'coverage' ? uncoveredMemberIds : [],
       uncoveredMembers: reason === 'coverage' ? uncoveredMembers : [],
-      usd: Math.round(usd * 10_000) / 10_000, tokens, steps,
-      status: reason ? 'pending' : 'ready', reason }, totals: { usd, tokens, steps }, usage };
+      usd: Math.round(usd * 10_000) / 10_000, displayUsd: Math.round(displayUsd * 10_000) / 10_000, tokens, steps,
+      status: reason ? 'pending' : 'ready', reason }, totals: { usd, displayUsd, tokens, steps }, usage };
   }
   return out;
 }

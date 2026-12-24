@@ -176,6 +176,18 @@ export function evaluateSubscriptionQuotaRow(row, now = Date.now()) {
   else if (statuses.includes('low')) status = 'low';
   else if (statuses.every((s) => s === 'unknown')) status = 'unknown';
 
+  const windowExpiredResetAt = {};
+  const recordExpired = (id, rawReset, pct, activeReset) => {
+    const numReset = Number(rawReset);
+    if (pct === 100 && activeReset === null && numReset > QUOTA_EPOCH_SENTINEL_MS && numReset <= now) {
+      windowExpiredResetAt[id] = numReset;
+    }
+  };
+  recordExpired('gemini-5h', row.gemini_5h_reset_at, gemini.fiveHourPct, gemini.fiveHourResetAt);
+  recordExpired('gemini-weekly', row.gemini_weekly_reset_at, gemini.weeklyPct, gemini.weeklyResetAt);
+  recordExpired('3p-5h', row.third_party_5h_reset_at, thirdParty.fiveHourPct, thirdParty.fiveHourResetAt);
+  recordExpired('3p-weekly', row.third_party_weekly_reset_at, thirdParty.weeklyPct, thirdParty.weeklyResetAt);
+
   return {
     configured: true,
     status,
@@ -186,6 +198,7 @@ export function evaluateSubscriptionQuotaRow(row, now = Date.now()) {
     observedAt,
     updatedAt,
     stale,
+    ...(Object.keys(windowExpiredResetAt).length ? { windowExpiredResetAt } : {}),
     gemini,
     thirdParty,
   };

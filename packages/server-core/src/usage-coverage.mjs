@@ -278,12 +278,29 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     const pct = fam?.[period + 'Pct'];
     if (pct == null) continue;
     const resetAt = fam[period + 'ResetAt'] || null;
-    const poolRow = changes.find((r) => r.pool === pool && sameReset(r.reset_at, resetAt)) || null;
+    const anyPoolRow = changes.find((r) => r.pool === pool) || null;
+    const poolRow = anyPoolRow && sameReset(anyPoolRow.reset_at, resetAt) ? anyPoolRow : null;
     const change = poolRow && poolRow.remaining_pct === pct ? poolRow : null;
     const observedAt = change?.observed_at || quota.windowObservedAt?.[pool] || quota.observedAt;
     const previousPct = change?.previous_pct ?? null;
     const prevAt = Number(change?.previous_at) || 0;
-    const cycleStartMs = Math.floor(((resetAt || observedAt) - hours * HOUR) / HOUR) * HOUR;
+    const isFullResetless = !resetAt && pct >= 100;
+    const obsTs = Number(observedAt) > 0 ? Math.min(Number(observedAt), now) : 0;
+    const rawExpiredQuotaReset = Number(quota.windowExpiredResetAt?.[pool]) || 0;
+    const expiredQuotaResetAt = rawExpiredQuotaReset > 0 && rawExpiredQuotaReset <= now ? rawExpiredQuotaReset : 0;
+    const rawChangeReset = Number(anyPoolRow?.reset_at) || 0;
+    const expiredChangeResetAt =
+      rawChangeReset > 0 && rawChangeReset <= now && (Number(anyPoolRow?.observed_at) || 0) >= obsTs
+        ? rawChangeReset
+        : 0;
+    const expiredResetAt = Math.max(expiredQuotaResetAt, expiredChangeResetAt);
+    const idleSinceMs = isFullResetless ? Math.max(expiredResetAt, obsTs) : 0;
+    const rollingStartMs = Math.floor((now - hours * HOUR) / HOUR) * HOUR;
+    const idleFloorMs = idleSinceMs > 0 ? Math.floor(idleSinceMs / HOUR) * HOUR : rollingStartMs;
+    const cycleStartMs = isFullResetless
+      ? Math.max(rollingStartMs, idleFloorMs)
+      : Math.floor(((resetAt || observedAt) - hours * HOUR) / HOUR) * HOUR;
+    const bucketEndMs = isFullResetless ? now : Math.min(observedAt, now);
     const rawCoveredAt = poolRow?.covered_at != null && Number.isFinite(Number(poolRow.covered_at)) ? Number(poolRow.covered_at) : null;
     // Allow a preserved 100% pre-start watermark (`covered_pct >= 99.5`) when a rolling 7-day
     // reset timer begins >= 1h after the pool sat idle at 100% (`resetAt != null` already matches this cycle).
@@ -300,7 +317,16 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     const cycleDevicesByMember = new Map();
     let usd = 0, displayUsd = 0, tokens = 0, steps = 0, matchingActivity = false;
     for (const b of buckets) {
-      if (!byMember.has(b.member_id) || b.bucket_hour_ms < cycleStartMs || b.bucket_hour_ms > Math.min(observedAt, now)) continue;
+      if (!byMember.has(b.member_id) || b.bucket_hour_ms < cycleStartMs || b.bucket_hour_ms > bucketEndMs) continue;
+      if (
+        isFullResetless &&
+        b.bucket_hour_ms === idleFloorMs &&
+        b.updated_at != null &&
+        Number.isFinite(Number(b.updated_at))
+      ) {
+        const bUpd = Number(b.updated_at);
+        if ((expiredResetAt > 0 && bUpd <= expiredResetAt) || (obsTs > expiredResetAt && bUpd < obsTs)) continue;
+      }
       if (b.device_id && b.device_id !== ARCHIVED_DEVICE_ID) {
         let devSet = cycleDevicesByMember.get(b.member_id);
         if (!devSet) {

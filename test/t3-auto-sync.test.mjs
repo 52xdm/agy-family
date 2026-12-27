@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -99,7 +100,9 @@ async function setupBoard(t) {
     try {
       await server?.close();
     } finally {
-      rmSync(home, { recursive: true, force: true, maxRetries: 8 });
+      // Unlike rmSync in Node 22, async rm retries an initial EBUSY on the
+      // directory itself while the detached worker releases its cwd.
+      await rm(home, { recursive: true, force: true, maxRetries: 8 });
     }
   });
   server = await startNodeServer({

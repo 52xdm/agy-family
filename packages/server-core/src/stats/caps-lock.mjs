@@ -502,7 +502,9 @@ export function evaluateMemberLockState({
 
       if (gDeferred || cDeferred) {
         const deferPending = scopedPending(gDeferred ? gPool : null, cDeferred ? tpPool : null);
-        const unattributedDefer = Boolean((gDeferred && isPoolUnattributed(gPool)) || (cDeferred && isPoolUnattributed(tpPool)));
+        const suspectPools = [gDeferred && gPool, cDeferred && tpPool].filter(isPoolUnattributed);
+        const deferReason = !suspectPools.length ? 'provisional'
+          : suspectPools.every(p => p.pendingReason === 'low-report-rate') ? 'low-report-rate' : 'unattributed';
         const maxUnattributedPct = Math.max(
           gDeferred ? Number(gPool?.unattributedPct) || 0 : 0,
           cDeferred ? Number(tpPool?.unattributedPct) || 0 : 0,
@@ -516,7 +518,7 @@ export function evaluateMemberLockState({
           until: null,
           lockedAt: null,
           deferred: true,
-          deferReason: unattributedDefer ? 'unattributed' : 'provisional',
+          deferReason,
           deferredPools,
           ...(maxUnattributedPct > 0 ? { unattributedPct: maxUnattributedPct } : {}),
           pendingMembers: deferPending,

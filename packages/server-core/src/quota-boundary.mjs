@@ -1,6 +1,20 @@
 // Buckets are cumulative. The most recent observation at or before a reset
 // is the part of that hour which must not be charged to the new cycle.
 const HOUR = 3_600_000;
+const WEEK = 168 * HOUR;
+
+// Explicit resets exclude the reading at that instant. A normal renewal
+// begins inclusively, so a reading at the exact start belongs to the new week.
+export function weeklyStartAt(resetAt, cycleFloorAt, now) {
+  if (cycleFloorAt > 0 && cycleFloorAt <= now && (!resetAt || cycleFloorAt < resetAt)) return cycleFloorAt;
+  return resetAt > now && resetAt - WEEK <= now ? resetAt - WEEK : 0;
+}
+
+export function weeklyUsageFloor(resetAt, cycleFloorAt, now) {
+  const start = weeklyStartAt(resetAt, cycleFloorAt, now);
+  if (start && start === cycleFloorAt) return start;
+  return start % HOUR ? start - 1 : 0;
+}
 
 // Append the previous reading only on growth, in the same atomic UPSERT as
 // the new totals. Newline-delimited arrays avoid parsing and rebuilding a
@@ -22,7 +36,10 @@ export const checkpointOnIncreaseSql = `CASE
 // Only bring boundary hours across D1, including the previous cycle for late syncs.
 export const quotaCheckpointColumn = `CASE WHEN quota_checkpoints IS NOT NULL AND bucket_hour_ms IN (
   SELECT cycle_floor_at - cycle_floor_at % 3600000 FROM quota_pool_changes WHERE cycle_floor_at IS NOT NULL
+  UNION SELECT gemini_weekly_reset_at - gemini_weekly_reset_at % 3600000 - ${WEEK} FROM subscription_quotas WHERE gemini_weekly_reset_at % 3600000 != 0
+  UNION SELECT third_party_weekly_reset_at - third_party_weekly_reset_at % 3600000 - ${WEEK} FROM subscription_quotas WHERE third_party_weekly_reset_at % 3600000 != 0
   UNION SELECT cycle_start_ms - cycle_start_ms % 3600000 FROM weekly_pool_snapshots WHERE cycle_start_ms % 3600000 != 0
+  UNION SELECT cycle_reset_at - cycle_reset_at % 3600000 FROM weekly_pool_snapshots WHERE cycle_reset_at % 3600000 != 0
 ) THEN quota_checkpoints END AS quota_checkpoints`;
 
 const counters = ['input_tokens', 'output_tokens', 'cache_read_tokens', 'thinking_tokens', 'steps'];
@@ -60,4 +77,16 @@ export function usageAfterFloor(row, floorAt) {
   const delta = { ...row };
   counters.forEach((key, i) => { delta[key] = Math.max(0, (Number(row[key]) || 0) - prior[i + 1]); });
   return delta;
+}
+
+// A later upload can replace the last hourly total of a sealed week. Recover
+// just the reading before renewal, never the combined total for both weeks.
+export function usageBeforeReset(row, resetAt) {
+  if (row.updated_at != null && Number(row.updated_at) < resetAt) return row;
+  if (!row.quota_checkpoints) return null;
+  const prior = observationAt(row.quota_checkpoints, resetAt - row.bucket_hour_ms - 1);
+  if (!prior) return null;
+  const snapshot = { ...row, updated_at: Number(row.bucket_hour_ms) + prior[0] };
+  counters.forEach((key, i) => { snapshot[key] = prior[i + 1]; });
+  return snapshot;
 }

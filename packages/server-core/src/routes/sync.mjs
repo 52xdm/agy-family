@@ -69,6 +69,46 @@ import { acceptedCoverage, invalidateWeeklyBaselines, recordCoveredWatermarks, r
 import { sendDedupedAlert } from '../webhooks.mjs';
 import { matchesNativeFork, nativeForkUpgrade } from '../native-fork-upgrade.mjs';
 
+function significantUsage(deltas, pools = null) {
+  let addedSteps = 0, addedTokens = 0, addedUsd = 0;
+  for (const delta of deltas) {
+    if (pools?.length && !pools.includes(delta.pool)) continue;
+    addedSteps += delta.steps;
+    addedTokens += delta.tokens;
+    addedUsd += delta.usd;
+  }
+  return addedSteps >= 1 && (addedUsd >= 0.05 || addedTokens >= 2000)
+    ? { addedSteps, addedUsd: roundUsd(addedUsd) } : null;
+}
+
+// An hourly counter has no request start time. The pre-write board tells us
+// which pools are locked at receipt, not when the user started a turn.
+async function usageReceivedDuringLock({ db, member, settings, now, envDefaults, deltas }) {
+  const grace = 3 * 60_000;
+  const mode = member.lock_until && Number(member.lock_until) <= now ? 'auto' : normalizeMemberLockMode(member.lock_mode);
+  if (mode === 'unlocked') return null;
+  if (mode === 'locked') {
+    const lockedAt = Number(member.locked_at) || null;
+    if (lockedAt && now < lockedAt + grace) return null;
+    const usage = significantUsage(deltas.filter(d => !lockedAt || d.hourEnd > lockedAt));
+    return usage && { ...usage, lockedAt, label: '管理员手动锁定' };
+  }
+  // Retain the existing notification throttle. last_seen_at is not a lock timestamp.
+  const lastSeen = Number(member.last_seen_at);
+  if (member.role === 'manager' || normalizeOverQuotaAction(settings.overQuotaAction) !== 'auto-lock' ||
+      !lastSeen || now - lastSeen < grace) return null;
+  const recent = deltas.filter(d => d.hourEnd > now - 2 * 3_600_000);
+  if (!significantUsage(recent)) return null;
+  const board = await buildBoardPayload(db, { period: 'today', envDefaults, now, preloadedSettings: settings });
+  const lock = board.members.find(m => m.id === member.id)?.lock;
+  if (!lock?.locked) return null;
+  const usage = significantUsage(recent, lock.lockedPools);
+  if (!usage) return null;
+  const pool = lock.lockedPools?.length === 1 ? lock.lockedPools[0] : null;
+  const prefix = pool === 'thirdParty' ? 'Claude ' : pool === 'gemini' ? 'Gemini ' : '';
+  return { ...usage, lockedAt: null, pool, label: lock.source === 'auto-cap' ? '超限自动锁定' : prefix + '超额自动锁定' };
+}
+
 function isSubscriptionQuotaRowNoOp(existingRow, scope, memberId, norm) {
   if (!existingRow || existingRow.scope !== scope) return false;
   if (memberId && existingRow.member_id !== memberId) return false;
@@ -504,13 +544,8 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     const writeStmts = [];
     const rollbackFindings = [];
     const increasedPools = new Set();
-    const bypassIncreasedPools = new Set();
-    let bypassHasUnclassified = false;
+    const usageDeltas = [];
     const prevMemberLastSeenAt = Number(member.last_seen_at) || 0;
-    let addedSteps = 0;
-    let addedTokens = 0;
-    let addedUsd = 0;
-    let maxIncreasedBucketHour = 0;
 
     // Inspect previous device version once up front so we can both detect suspicious downgrades
     // and treat the one-time <=0.7.7 -> >=0.7.8 t3code/acp fork-dedup upgrade cleanly without
@@ -648,22 +683,15 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         const deltaSteps = Math.max(0, nb.steps - prevSteps);
         const deltaTok = Math.max(0, curTok - prevTok);
         const deltaUsd = Math.max(0, nb.estUsd - prevEstUsd);
+        const pool = classifyQuotaPoolForModel(nb.model);
         if (deltaSteps > 0 || deltaTok > 0 || deltaUsd > 0) {
-          addedSteps += deltaSteps;
-          addedTokens += deltaTok;
-          addedUsd += deltaUsd;
-          if (nb.normalizedHour > maxIncreasedBucketHour) maxIncreasedBucketHour = nb.normalizedHour;
-          const bpk = classifyQuotaPoolForModel(normalizeModelName(nb.model));
-          if (bpk) bypassIncreasedPools.add(bpk);
-          else bypassHasUnclassified = true;
+          usageDeltas.push({ pool, hourEnd: nb.normalizedHour + 3_600_000,
+            steps: deltaSteps, tokens: deltaTok, usd: deltaUsd });
         }
         const qMult = lookupQuotaMultiplier(nb.model, {
           quotaMultipliers: settings.quotaMultipliers || null,
         }).multiplier;
-        if (curTok >= prevTok + 1000 || deltaUsd * qMult >= 0.05) {
-          const pk = classifyQuotaPoolForModel(normalizeModelName(nb.model));
-          if (pk) increasedPools.add(pk);
-        }
+        if (pool && (curTok >= prevTok + 1000 || deltaUsd * qMult >= 0.05)) increasedPools.add(pool);
         const skipDedupUpgradeRollback = isHostedDedupUpgrade && (nb.source === 't3code' || nb.source === 'acp');
         const correctNative = matchesNativeFork(nativeUpgrade, nb, ex, buckets[nb.index]?.forkCopies);
         if (correctNative) {
@@ -1091,91 +1119,22 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       }
     }
 
-    // Detect locked member bypassing local client PreInvocation hook (3-min grace after lock activation)
-    let lockBypassSummary = '';
-    if (
-      accountStatus !== 'mismatch' &&
-      addedSteps >= 1 &&
-      (addedUsd >= 0.05 || addedTokens >= 2000)
-    ) {
-      const LOCK_BYPASS_GRACE_MS = 3 * 60_000;
-      const rawLockMode = normalizeMemberLockMode(member.lock_mode);
-      const lockUntilMs = Number(member.lock_until) || null;
-      const manualLockedNow = rawLockMode === 'locked' && (!lockUntilMs || lockUntilMs > now);
-      const manualUnlockedNow = rawLockMode === 'unlocked' && (!lockUntilMs || lockUntilMs > now);
-      const lockedAtMs = Number(member.locked_at) || 0;
-      let bypassKindLabel = '';
-
-      if (
-        manualLockedNow &&
-        (!lockedAtMs || (now >= lockedAtMs + LOCK_BYPASS_GRACE_MS && maxIncreasedBucketHour + 3_600_000 > lockedAtMs))
-      ) {
-        bypassKindLabel = '管理员手动锁定';
-      } else if (
-        !manualUnlockedNow &&
-        member.role !== 'manager' &&
-        normalizeOverQuotaAction(settings.overQuotaAction) === 'auto-lock' &&
-        prevMemberLastSeenAt > 0 &&
-        now - prevMemberLastSeenAt >= LOCK_BYPASS_GRACE_MS &&
-        maxIncreasedBucketHour + 3_600_000 > now - 2 * 3_600_000
-      ) {
-        const preRaw = {};
-        const preBoard = await buildBoardPayload(db, {
-          period: 'today',
-          envDefaults,
-          now,
-          preloadedSettings: settings,
-          outRaw: preRaw,
+    // Keep the event key for existing integrations. Receiving usage during a
+    // lock does not prove a bypass: it can be a backfill or a turn in flight.
+    const lockUsage = accountStatus !== 'mismatch' && usageDeltas.length
+      ? await usageReceivedDuringLock({ db, member, settings, now, envDefaults, deltas: usageDeltas }) : null;
+    let lockUsageSummary = '';
+    if (lockUsage) {
+      const recent = await db.get(
+        `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'lock.bypassed' AND detected_at >= ? LIMIT 1`,
+        [member.id, deviceId, now - 6 * 3_600_000],
+      );
+      if (!recent) {
+        lockUsageSummary = `${member.name} 的设备 #${deviceId.slice(-4)} 在「${lockUsage.label}」时上报用量（+${lockUsage.addedSteps} 轮 / +$${lockUsage.addedUsd.toFixed(2)}）。请求发生时间待核实，可能包含锁前补报或在途任务。`;
+        writeStmts.push({
+          sql: 'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          params: [randomId('int'), member.id, member.name, deviceId, 'lock.bypassed', 'warn', lockUsageSummary.slice(0, 400), now],
         });
-        const preMember = (preBoard.members || []).find((m) => m.id === member.id) || null;
-        const preCaps =
-          preRaw.capsByMemberId?.get(member.id) ||
-          computeMemberCapsFromBuckets(preRaw.buckets || [], member, settings, now);
-        const preLock = evaluateMemberLockState({
-          member,
-          settings,
-          quotaMode: preBoard.summary.quotaMode,
-          quotaStatus: preMember ? preMember.quotaStatus : 'ok',
-          quotaProvisional: Boolean(preMember?.quotaProvisional),
-          quotaPct: preMember ? preMember.quotaPct : null,
-          subscriptionUsage: preMember?.subscriptionUsage || null,
-          capStatus: preCaps.capStatus,
-          capReason: preCaps.capReason,
-          resetAt: preBoard.summary.quotaResetAt || null,
-          now,
-        });
-        if (preLock.locked) {
-          const scopedPools = Array.isArray(preLock.lockedPools) && preLock.lockedPools.length > 0 ? preLock.lockedPools : null;
-          if (!scopedPools || bypassHasUnclassified || scopedPools.some((p) => bypassIncreasedPools.has(p))) {
-            const poolScopeLabel = scopedPools?.length === 1
-              ? (scopedPools[0] === 'thirdParty' ? 'Claude ' : 'Gemini ')
-              : '';
-            bypassKindLabel = preLock.source === 'auto-cap' ? '超限自动锁定' : `${poolScopeLabel}超额自动锁定`;
-          }
-        }
-      }
-
-      if (bypassKindLabel) {
-        const recentBypass = await db.get(
-          `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'lock.bypassed' AND detected_at >= ? LIMIT 1`,
-          [member.id, deviceId, now - 6 * 3_600_000],
-        );
-        if (!recentBypass) {
-          lockBypassSummary = `${member.name} 的设备 #${deviceId.slice(-4)} 在处于「${bypassKindLabel}」状态期间仍新增消费（+${addedSteps} 轮 / +$${roundUsd(addedUsd).toFixed(2)}），疑似手动禁用/删除了本地 Hook 绕过客户端锁定，或通过未安装 Hook 的入口继续使用。`;
-          writeStmts.push({
-            sql: 'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            params: [
-              randomId('int'),
-              member.id,
-              member.name,
-              deviceId,
-              'lock.bypassed',
-              'high',
-              lockBypassSummary.slice(0, 400),
-              now,
-            ],
-          });
-        }
       }
     }
 
@@ -1286,15 +1245,19 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         fetchFn,
       });
     }
-    if (lockBypassSummary) {
+    if (lockUsageSummary) {
       await sendDedupedAlert({
         db,
         alertKey: `integrity:lock-bypass:${member.id}:${deviceId}:${syncDayKey}`,
         kind: 'integrity.lock_bypassed',
-        title: `[${settings.boardTitle}] 被锁定成员绕过客户端拦截继续使用`,
-        message: lockBypassSummary,
+        title: `[${settings.boardTitle}] 锁定期间收到用量上报，待核实`,
+        message: lockUsageSummary,
         settings,
-        payload: { memberId: member.id, memberName: member.name, deviceId, addedSteps, addedUsd: roundUsd(addedUsd) },
+        payload: {
+          memberId: member.id, memberName: member.name, deviceId, pool: lockUsage.pool || null,
+          addedSteps: lockUsage.addedSteps, addedUsd: lockUsage.addedUsd,
+          lockedAt: lockUsage.lockedAt, reportedAt: now, requestStartedAt: null,
+        },
         now,
         fetchFn,
       });
@@ -1361,9 +1324,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       (masterQuotaUpdated ||
         coveredWatermarkUpdated ||
         crossedUnattributedCoverage ||
-        addedSteps > 0 ||
-        addedTokens > 0 ||
-        addedUsd > 0)
+        usageDeltas.length > 0)
     ) {
       await recordWeeklyPoolSnapshots(db, todayBoard, { now });
     }

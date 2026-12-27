@@ -2865,7 +2865,7 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
     .version-pill.has-update { display: inline-flex; }
     .sync-pill { margin-left: auto; height: 24px; padding: 0 4px 0 7px; font-size: 10.5px; flex-shrink: 0; }
     .header-controls { width: 100%; gap: 6px; }
-    .range-picker { flex: 1; min-width: 0; }
+    .range-picker { flex: 1 1 auto; min-width: 0; }
     .range-trigger { width: 100%; justify-content: space-between; padding: 0 8px; font-size: 12px; height: 28px; }
     .seg-group { height: 28px; }
     .seg-group button { padding: 0 8px; font-size: 11.5px; }

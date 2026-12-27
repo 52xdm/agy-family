@@ -423,7 +423,7 @@ function formatMasterQuotaLine(mq) {
     const cd = formatResetCountdown(resetAt);
     return `${pct}%${cd ? ` (${cd})` : ''}`;
   };
-  const tier = mq.planTier ? ` (${mq.planTier})` : '';
+  const tier = mq.planTierReference ? ' (plan unconfirmed)' : mq.planTier ? ` (${mq.planTier})` : '';
   const g = mq.gemini || {};
   const tp = mq.thirdParty || {};
   return `Master${tier}: Gemini 5h ${fmtSlot(g.fiveHourPct, g.fiveHourResetAt)} · wk ${fmtSlot(g.weeklyPct, g.weeklyResetAt)} | Claude 5h ${fmtSlot(tp.fiveHourPct, tp.fiveHourResetAt)} · wk ${fmtSlot(tp.weeklyPct, tp.weeklyResetAt)}`;

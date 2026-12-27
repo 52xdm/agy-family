@@ -1,7 +1,7 @@
 // Admin anti-tamper audit diagnostics: pool coverage gaps, multi-drop intersection correlation,
 // and solo-window drop-rate calibration summary.
 
-import { quotaCheckpointColumn, usageAfterFloor } from '../quota-boundary.mjs';
+import { quotaCheckpointColumn, usageAfterFloor, weeklyUsageFloor } from '../quota-boundary.mjs';
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
 import { safeVersion } from '../../../core/src/version-recovery.mjs';
 import { resolveEffectiveMinClientVersion } from '../http-utils.mjs';
@@ -40,11 +40,11 @@ export async function buildAdminAuditDiagnostics(
       ? Math.floor((tpResetAt - 7 * DAY_MS) / HOUR_MS) * HOUR_MS
       : Math.floor((now - 7 * DAY_MS) / HOUR_MS) * HOUR_MS;
   const rawGFloor = Number(subscriptionPools?.gemini?.cycleFloorAt) || 0;
-  const gFloorAt = rawGFloor > gBaseStart && rawGFloor <= now && (!gResetAt || rawGFloor < gResetAt) ? rawGFloor : 0;
+  const gFloorAt = weeklyUsageFloor(gResetAt, rawGFloor > gBaseStart ? rawGFloor : null, now);
   const gFloorHour = gFloorAt > 0 ? Math.floor(gFloorAt / HOUR_MS) * HOUR_MS : 0;
   const gCycleStart = gFloorAt > 0 ? Math.max(gBaseStart, gFloorHour) : gBaseStart;
   const rawTpFloor = Number(subscriptionPools?.thirdParty?.cycleFloorAt) || 0;
-  const tpFloorAt = rawTpFloor > tpBaseStart && rawTpFloor <= now && (!tpResetAt || rawTpFloor < tpResetAt) ? rawTpFloor : 0;
+  const tpFloorAt = weeklyUsageFloor(tpResetAt, rawTpFloor > tpBaseStart ? rawTpFloor : null, now);
   const tpFloorHour = tpFloorAt > 0 ? Math.floor(tpFloorAt / HOUR_MS) * HOUR_MS : 0;
   const tpCycleStart = tpFloorAt > 0 ? Math.max(tpBaseStart, tpFloorHour) : tpBaseStart;
   const earliestStart = Math.min(gCycleStart, tpCycleStart, Math.floor((now - 7 * DAY_MS) / HOUR_MS) * HOUR_MS);

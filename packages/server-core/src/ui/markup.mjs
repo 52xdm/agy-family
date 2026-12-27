@@ -337,7 +337,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
           </div>
           <label class="quota-unlock-check">
             <input type="checkbox" id="newMemberUsageSinceNow" />
-            <span data-i18n="newMemberUsageSinceNowLbl">仅从现在开始统计（拉新进组成员请勾选，避免计入入组前 31 天历史）</span>
+            <span data-i18n="newMemberUsageSinceNowLbl">从当前小时起计，可能包含本小时内早于入组的用量</span>
           </label>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
             <button class="btn btn-primary" id="createMemberBtn" data-i18n="genInvite">创建成员并生成邀请码</button>
@@ -499,7 +499,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
                   </span>
                 </label>
               </div>
-              <div class="settings-inline-hint" data-i18n="overQuotaActionHint">仅作用于家庭组绑定账号（切个人号自动放行、主号/管理员默认豁免）；双池订阅模式下单池超额（如 Claude）仅暂停该池模型，切回仍有额度的池子（如 Gemini）可继续使用；绕过本地拦截继续消耗将触发 lock.bypassed 高危告警。</div>
+              <div class="settings-inline-hint" data-i18n="overQuotaActionHint">仅作用于家庭组绑定账号（切个人号自动放行、主号/管理员默认豁免）；双池订阅模式下单池超额（如 Claude）仅暂停该池模型，切回仍有额度的池子（如 Gemini）可继续使用；锁定期间收到用量上报会提示核实，可能包含锁前补报或在途任务。</div>
             </div>
           </section>
 

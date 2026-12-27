@@ -1,6 +1,6 @@
 // Family board aggregation, member drill-down payloads, offline member alerts, and CSV export.
 
-import { quotaCheckpointColumn } from '../quota-boundary.mjs';
+import { quotaCheckpointColumn, usageAfterFloor, weeklyStartAt, weeklyUsageFloor } from '../quota-boundary.mjs';
 import { estimateCacheSavedUsd, isKnownModelRate } from '../../../core/src/pricing.mjs';
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
 import { normalizeUsageSource, USAGE_SOURCES } from '../../../core/src/usage-sources.mjs';
@@ -24,6 +24,7 @@ import {
   roundUsd,
 } from './pricing-format.mjs';
 import {
+  classifyQuotaPoolForModel,
   computeSubscriptionQuotaAllocation,
   evaluateQuotaProgress,
   loadAllSubscriptionQuotas,
@@ -46,6 +47,35 @@ import {
 } from './caps-lock.mjs';
 
 const DEFAULT_ONLINE_WINDOW_MS = 15 * 60 * 1000;
+
+// The cycle preset follows the subscription. Monthly spending caps and AI
+// Credits still use the configured billing month, independent of this filter.
+function cycleWindow(win, allocation, offsetMs) {
+  if (win.period !== 'cycle' || !allocation.active) return win;
+  const poolStarts = {};
+  const floors = {};
+  for (const [key, pool] of Object.entries(allocation.pools)) {
+    if (!pool.available) continue;
+    const start = weeklyStartAt(pool.resetAt, pool.cycleFloorAt, win.endMs);
+    if (!start) continue;
+    poolStarts[key] = start;
+    floors[key] = weeklyUsageFloor(pool.resetAt, pool.cycleFloorAt, win.endMs);
+  }
+  if (!Object.keys(poolStarts).length) return win;
+  const startMs = Math.min(...Object.values(poolStarts));
+  const firstDay = Math.floor((startMs + offsetMs) / DAY_MS);
+  const days = Math.floor((win.endMs + offsetMs) / DAY_MS) - firstDay + 1;
+  const fromDate = new Date(startMs + offsetMs).toISOString().slice(0, 10);
+  return { ...win, startMs, days, fromDate, poolStarts, floors };
+}
+
+function cycleRow(row, win) {
+  if (row.bucket_hour_ms > win.endMs) return null;
+  const key = classifyQuotaPoolForModel(normalizeModelName(row.model));
+  const start = win.poolStarts[key] ?? win.startMs;
+  if (row.bucket_hour_ms + HOUR_MS <= start) return null;
+  return usageAfterFloor(row, win.floors[key] ?? start);
+}
 
 export function resolveOnlineWindowMs(settings = null) {
   const syncSec = Math.max(15, Number(settings?.syncIntervalSeconds) || 180);
@@ -126,7 +156,7 @@ export async function buildBoardPayload(
   const settings = preloadedSettings || (await loadSettings(db, envDefaults));
   const sourceFilter = USAGE_SOURCES.includes(source) ? source : 'all';
   const offsetMs = (Number(settings.timezoneOffsetMin) || 0) * 60 * 1000;
-  const win = getPeriodWindow(period, {
+  let win = getPeriodWindow(period, {
     now,
     timezoneOffsetMin: settings.timezoneOffsetMin,
     cycleResetDay: settings.cycleResetDay,
@@ -161,8 +191,7 @@ export async function buildBoardPayload(
     trendEndDayStartMs = customEndDay;
     trendStartMs = Math.max(win.startMs, customEndDay - 44 * DAY_MS);
   }
-  const trendDaysCount = Math.max(1, Math.min(45, Math.floor((trendEndDayStartMs - trendStartMs) / DAY_MS) + 1));
-  const trendEndMs = trendStartMs + trendDaysCount * DAY_MS - 1;
+  const trendEndMs = trendEndDayStartMs + DAY_MS - 1;
 
   // Previous comparison window of equal duration for period-over-period delta badge
   let prevStartMs = win.startMs - DAY_MS;
@@ -247,6 +276,36 @@ export async function buildBoardPayload(
   const versionBlockedRows = effectiveMinClientVersion ? boardReadResults[8] || [] : [];
 
   const quotasMap = resolveFamilyQuotas(membersRaw);
+
+  const { masterSubscriptionQuota, memberQuotasById } = reconcileFamilySubscriptionQuota(subQuotaRows, membersRaw, now, {
+    poolChanges: rawSubPoolChanges,
+  });
+  const poolTotalCredits = masterSubscriptionQuota.configured ? 0 : Math.max(0, Number(settings.poolTotalCredits) || 0);
+  const creditsPerUsd = Math.max(1, Number(settings.creditsPerUsd) || 100);
+  const activeMemberCount = (membersRaw || []).length;
+  const maskPublicEmail = Boolean(settings.maskPublicEmail);
+  const maskPublicIp = Boolean(settings.maskPublicIp);
+  const subPoolChanges = masterSubscriptionQuota.configured ? rawSubPoolChanges : [];
+  const subDropSnapshots = masterSubscriptionQuota.configured ? rawSubDropSnapshots : [];
+  const subAlloc =
+    poolTotalCredits === 0
+      ? computeSubscriptionQuotaAllocation({
+          masterSubscriptionQuota,
+          buckets,
+          membersRaw,
+          devices: knownDeviceRows,
+          changes: subPoolChanges,
+          dropSnapshots: subDropSnapshots,
+          quotasMap,
+          quotasByPool: resolveFamilyPoolQuotas(membersRaw),
+          settings,
+          now,
+        })
+      : { active: false, pools: null, primaryResetAt: null, primaryResetInMs: null, maxPoolConsumedPct: null, byMemberId: new Map() };
+  const quotaMode = poolTotalCredits > 0 ? 'pool' : subAlloc.active ? 'subscription' : 'relative';
+  win = cycleWindow(win, subAlloc, offsetMs);
+  if (win.poolStarts) trendStartMs = todayStartMs - (win.days - 1) * DAY_MS;
+  const trendDaysCount = Math.max(1, Math.min(45, Math.floor((trendEndDayStartMs - trendStartMs) / DAY_MS) + 1));
 
   const knownDevicesByMember = new Map();
   const retiredDevicesByMember = new Map();
@@ -370,7 +429,8 @@ export async function buildBoardPayload(
   let liveTodayTotalUsd = 0;
   const liveTodayUsdByMember = new Map();
 
-  for (const b of buckets || []) {
+  for (const raw of buckets || []) {
+    let b = raw;
     let liveParts;
     const memberObj = byMember.get(b.member_id) || null;
     if (memberObj) {
@@ -391,11 +451,18 @@ export async function buildBoardPayload(
     const src = normalizeUsageSource(b.source);
     if (sourceFilter !== 'all' && src !== sourceFilter) continue;
 
+    if (win.poolStarts) {
+      // Keep the unfiltered row for billing and lock evaluation.
+      if (memberObj && raw.bucket_hour_ms >= cycleInfo.cycleStartMs) cycleUsedUsd += (liveParts || price(raw)).usd;
+      b = cycleRow(raw, win);
+      if (!b) continue;
+      if (b !== raw) liveParts = null;
+    }
     const inHourly = hourlyMap.has(b.bucket_hour_ms);
     const inTrend = b.bucket_hour_ms >= trendStartMs && b.bucket_hour_ms <= trendEndMs;
     const inCycle = b.bucket_hour_ms >= cycleInfo.cycleStartMs;
     const inPrev = b.bucket_hour_ms >= prevStartMs && b.bucket_hour_ms <= prevEndMs;
-    const inWin = b.bucket_hour_ms >= win.startMs && b.bucket_hour_ms <= win.endMs;
+    const inWin = Boolean(win.poolStarts) || (b.bucket_hour_ms >= win.startMs && b.bucket_hour_ms <= win.endMs);
     if (!inHourly && !inTrend && !inCycle && !inPrev && !inWin) continue;
 
     const inp = Number(b.input_tokens) || 0;
@@ -430,16 +497,17 @@ export async function buildBoardPayload(
       }
     }
 
-    if (b.bucket_hour_ms >= cycleInfo.cycleStartMs && memberObj) {
+    if (!win.poolStarts && inCycle && memberObj) {
       cycleUsedUsd += usd;
     }
 
-    if (b.bucket_hour_ms >= prevStartMs && b.bucket_hour_ms <= prevEndMs && memberObj) {
+    // A monthly comparison is misleading for a combined view of different weekly windows.
+    if (!win.poolStarts && inPrev && memberObj) {
       prevTotalUsd += usd;
       prevTotalTokens += tok;
     }
 
-    if (b.bucket_hour_ms < win.startMs || b.bucket_hour_ms > win.endMs) continue;
+    if (!inWin) continue;
 
     if (!memberObj) continue;
 
@@ -525,32 +593,6 @@ export async function buildBoardPayload(
   const monthlyPlanCurrency = ['USD', 'CNY', 'EUR', 'JPY'].includes(String(settings.monthlyPlanCurrency || 'USD').toUpperCase())
     ? String(settings.monthlyPlanCurrency || 'USD').toUpperCase()
     : 'USD';
-  const { masterSubscriptionQuota, memberQuotasById } = reconcileFamilySubscriptionQuota(subQuotaRows, membersRaw, now, {
-    poolChanges: rawSubPoolChanges,
-  });
-  const poolTotalCredits = masterSubscriptionQuota.configured ? 0 : Math.max(0, Number(settings.poolTotalCredits) || 0);
-  const creditsPerUsd = Math.max(1, Number(settings.creditsPerUsd) || 100);
-  const activeMemberCount = (membersRaw || []).length;
-  const maskPublicEmail = Boolean(settings.maskPublicEmail);
-  const maskPublicIp = Boolean(settings.maskPublicIp);
-  const subPoolChanges = masterSubscriptionQuota.configured ? rawSubPoolChanges : [];
-  const subDropSnapshots = masterSubscriptionQuota.configured ? rawSubDropSnapshots : [];
-  const subAlloc =
-    poolTotalCredits === 0
-      ? computeSubscriptionQuotaAllocation({
-          masterSubscriptionQuota,
-          buckets,
-          membersRaw,
-          devices: knownDeviceRows,
-          changes: subPoolChanges,
-          dropSnapshots: subDropSnapshots,
-          quotasMap,
-          quotasByPool: resolveFamilyPoolQuotas(membersRaw),
-          settings,
-          now,
-        })
-      : { active: false, pools: null, primaryResetAt: null, primaryResetInMs: null, maxPoolConsumedPct: null, byMemberId: new Map() };
-  const quotaMode = poolTotalCredits > 0 ? 'pool' : subAlloc.active ? 'subscription' : 'relative';
   const capsByMemberId = new Map();
 
   const members = (membersRaw || []).map((raw) => {
@@ -738,7 +780,7 @@ export async function buildBoardPayload(
   const deltaTokensPct = prevTotalTokens > 0 ? roundPct(((totalTokens - prevTotalTokens) / prevTotalTokens) * 100) : null;
 
   const windowDaysForAvg =
-    win.period === 'today' ? 1 : win.period === '7d' ? 7 : win.period === '30d' ? 30 : Math.max(1, cycleInfo.daysElapsedExact);
+    win.poolStarts ? win.days : win.period === 'today' ? 1 : win.period === '7d' ? 7 : win.period === '30d' ? 30 : Math.max(1, cycleInfo.daysElapsedExact);
   const dailyAvgUsd = roundUsd(totalUsd / windowDaysForAvg);
   const projectedCycleUsd = roundUsd((cycleUsedUsd / Math.max(0.25, cycleInfo.daysElapsedExact)) * cycleInfo.daysTotal);
   const projectedCyclePoolPct =
@@ -823,6 +865,7 @@ export async function buildBoardPayload(
       fromDate: win.fromDate,
       toDate: win.toDate,
       days: win.days,
+      ...(win.poolStarts ? { poolStarts: win.poolStarts } : {}),
     },
     generatedAt: now,
     rules: {
@@ -836,7 +879,7 @@ export async function buildBoardPayload(
       cycleResetDay: Number(settings.cycleResetDay) || 1,
       warnPct: Number(settings.warnPct) || 80,
       offlineAlertHours: Number(settings.offlineAlertHours) || 48,
-      timezoneOffsetMin: Number(settings.timezoneOffsetMin) || 480,
+      timezoneOffsetMin: Number(settings.timezoneOffsetMin ?? 480),
       monthlyPlanCost,
       monthlyPlanCurrency,
       pricingSource: settings.pricingCache?.source || 'builtin',
@@ -1002,7 +1045,7 @@ export async function buildMemberDetailPayload(
   const maskPublicEmail = Boolean(settings.maskPublicEmail);
   const maskPublicIp = Boolean(settings.maskPublicIp);
 
-  const win = getPeriodWindow(period, {
+  let win = getPeriodWindow(period, {
     now,
     timezoneOffsetMin: settings.timezoneOffsetMin,
     cycleResetDay: settings.cycleResetDay,
@@ -1077,6 +1120,26 @@ export async function buildMemberDetailPayload(
   const creditsPerUsd = Math.max(1, Number(settings.creditsPerUsd) || 100);
 
   const price = createBucketPricer(settings);
+  const detailPoolChanges = masterSubscriptionQuota.configured ? rawDetailPoolChanges : [];
+  const detailDropSnapshots = masterSubscriptionQuota.configured ? rawDetailDropSnapshots : [];
+  const subAllocDetail =
+    poolTotalCredits === 0
+      ? computeSubscriptionQuotaAllocation({
+          masterSubscriptionQuota,
+          buckets: groupRows,
+          membersRaw: activeMembers,
+          devices: allDevices,
+          changes: detailPoolChanges,
+          dropSnapshots: detailDropSnapshots,
+          quotasMap,
+          quotasByPool: resolveFamilyPoolQuotas(activeMembers),
+          settings,
+          now,
+        })
+      : { active: false, byMemberId: new Map() };
+  const offsetMs = (Number(settings.timezoneOffsetMin) || 0) * 60_000;
+  win = cycleWindow(win, subAllocDetail, offsetMs);
+
   const memberAllRows = groupRows.filter((r) => r.member_id === member.id);
   const caps = computeMemberCapsFromBuckets(memberAllRows, member, settings, now);
 
@@ -1092,16 +1155,18 @@ export async function buildMemberDetailPayload(
     if (gr.bucket_hour_ms >= todayWin.startMs) groupTodayUsd += u;
     if (gr.bucket_hour_ms >= weeklyWin.startMs) groupWeeklyUsd += u;
     if (gr.bucket_hour_ms >= cycleWin.startMs) groupCycleUsd += u;
-    if (gr.bucket_hour_ms >= win.startMs && gr.bucket_hour_ms <= win.endMs) groupPeriodUsd += u;
+    if (win.poolStarts) {
+      const selected = cycleRow(gr, win);
+      if (selected) groupPeriodUsd += selected === gr ? u : price(selected).usd;
+    } else if (gr.bucket_hour_ms >= win.startMs && gr.bucket_hour_ms <= win.endMs) groupPeriodUsd += u;
   }
   groupTodayUsd = roundUsd(groupTodayUsd);
   groupWeeklyUsd = roundUsd(groupWeeklyUsd);
   groupCycleUsd = roundUsd(groupCycleUsd);
   groupPeriodUsd = roundUsd(groupPeriodUsd);
 
-  const offsetMs = (Number(settings.timezoneOffsetMin) || 0) * 60 * 1000;
   const sevenDaysStart = weeklyWin.startMs;
-  const queryStart = Math.min(win.startMs, sevenDaysStart, now - 24 * HOUR_MS);
+  const queryStart = Math.min(Math.floor(win.startMs / HOUR_MS) * HOUR_MS, sevenDaysStart, now - 24 * HOUR_MS);
   const rows = memberAllRows.filter((r) => r.bucket_hour_ms >= queryStart && r.bucket_hour_ms <= latestGroupWin);
 
   const curHour = Math.floor(now / HOUR_MS) * HOUR_MS;
@@ -1146,7 +1211,9 @@ export async function buildMemberDetailPayload(
       .map((d) => d.device_id),
   );
 
-  for (const b of rows || []) {
+  for (const raw of rows || []) {
+    const b = win.poolStarts ? cycleRow(raw, win) : raw;
+    if (!b) continue;
     const inp = Number(b.input_tokens) || 0;
     const out = Number(b.output_tokens) || 0;
     const cached = Number(b.cache_read_tokens) || 0;
@@ -1176,7 +1243,7 @@ export async function buildMemberDetailPayload(
       }
     }
 
-    if (b.bucket_hour_ms < win.startMs || b.bucket_hour_ms > win.endMs) continue;
+    if (!win.poolStarts && (b.bucket_hour_ms < win.startMs || b.bucket_hour_ms > win.endMs)) continue;
     const sourceKey = normalizeUsageSource(b.source) + 'Usd';
     sources[sourceKey] = roundUsd(sources[sourceKey] + usd);
     const devId = String(b.device_id || 'unknown');
@@ -1290,23 +1357,6 @@ export async function buildMemberDetailPayload(
     d.sharePct = daily7dTotalUsd > 0 ? roundPct(((Number(d.usd) || 0) / daily7dTotalUsd) * 100) : 0;
   }
 
-  const detailPoolChanges = masterSubscriptionQuota.configured ? rawDetailPoolChanges : [];
-  const detailDropSnapshots = masterSubscriptionQuota.configured ? rawDetailDropSnapshots : [];
-  const subAllocDetail =
-    poolTotalCredits === 0
-      ? computeSubscriptionQuotaAllocation({
-          masterSubscriptionQuota,
-          buckets: groupRows,
-          membersRaw: activeMembers,
-          devices: allDevices,
-          changes: detailPoolChanges,
-          dropSnapshots: detailDropSnapshots,
-          quotasMap,
-          quotasByPool: resolveFamilyPoolQuotas(activeMembers),
-          settings,
-          now,
-        })
-      : { active: false, byMemberId: new Map() };
   const subDetailMember = subAllocDetail.active ? subAllocDetail.byMemberId.get(member.id) || null : null;
 
   const evalCommon = {

@@ -2,8 +2,8 @@
 // family percentage share resolution, and pricing-weighted weekly pool attribution.
 
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
-import { QUOTA_STALE_MS, QUOTA_WINDOWS, normalizeQuotaSource } from '../../../core/src/quota-windows.mjs';
-import { usageAfterFloor } from '../quota-boundary.mjs';
+import { QUOTA_JITTER_PCT, QUOTA_STALE_MS, QUOTA_WINDOWS, normalizeQuotaSource } from '../../../core/src/quota-windows.mjs';
+import { usageAfterFloor, weeklyUsageFloor } from '../quota-boundary.mjs';
 import { runBatchRead } from '../http-utils.mjs';
 import { assessQuotaWindows, previousWeeklyRate } from '../usage-coverage.mjs';
 import { normalizeUnlimitedQuotaPools } from './caps-lock.mjs';
@@ -212,7 +212,8 @@ const TIER_RANK = Object.freeze({
 });
 
 function pickConsensusPlanTier(masterRow, memberEntries) {
-  if (masterRow?.plan_tier) return normalizePlanTierLabel(masterRow.plan_tier);
+  const masterTier = normalizePlanTierLabel(masterRow?.plan_tier);
+  if (masterTier) return { tier: masterTier };
   const votes = new Map();
   for (const e of memberEntries) {
     const tier = normalizePlanTierLabel(e.row?.plan_tier || '');
@@ -236,7 +237,8 @@ function pickConsensusPlanTier(masterRow, memberEntries) {
       bestScore = { count: info.count, rank, latestObserved: info.latestObserved };
     }
   }
-  return best;
+  // Keep the consensus for rate selection, but don't present a peer's tier as the manager's.
+  return best ? { tier: best, reference: { source: 'member', observedAt: bestScore.latestObserved || null } } : { tier: '' };
 }
 
 function filterOutlierCandidates(list, { now, poolKey = '', rawFullResets = [] }) {
@@ -648,7 +650,7 @@ function reconcileQuotaBucket(candidates, { now, maxAgeMs, poolKey = '', cycleFl
               c.verified &&
               c.provider !== 'manual' &&
               c.observedAt > (best ? best.observedAt : windowWinner.observedAt) &&
-              c.effPct - windowWinner.effPct <= 2 + 1e-9
+              c.effPct - windowWinner.effPct <= QUOTA_JITTER_PCT + 1e-9
                 ? c
                 : best,
             null,
@@ -724,7 +726,7 @@ export function reconcileFamilySubscriptionQuota(allRows = [], membersRaw = [], 
     }
   }
 
-  const authPlanTier = pickConsensusPlanTier(masterRow, eligibleMembers);
+  const { tier: authPlanTier, reference: planTierReference } = pickConsensusPlanTier(masterRow, eligibleMembers);
   const tierAlignedMembers = authPlanTier
     ? eligibleMembers.filter((e) => {
         if (e.isMaster) return true;
@@ -865,6 +867,7 @@ export function reconcileFamilySubscriptionQuota(allRows = [], membersRaw = [], 
   return {
     masterSubscriptionQuota: {
       ...evaluated,
+      ...(planTierReference ? { planTierReference } : {}),
       syncMode,
       windowObservedAt: windowInfo(w => w.observedAt),
       windowSource: windowInfo(w => w.provider),
@@ -1122,11 +1125,12 @@ function parseSnapshotWindowMs(snap) {
 }
 
 function computePoolUnattributedPct({
-  poolKey, info, buckets, dropSnapshots, memberIdSet, classify, costOf, planTier, effectiveCoveredPct = null,
+  poolKey, info, buckets, dropSnapshots, memberIdSet, classify, costOf, planTier, now, effectiveCoveredPct = null,
 }) {
   const consumed = roundPct(100 - info.remainingPct);
   if (consumed <= 0) return { pct: 0, intervals: [] };
   const intervals = [];
+  const usageFloor = weeklyUsageFloor(info.resetAt, info.cycleFloorAt, now);
   if (info.reason === 'no-matching-usage' && Number(info.dropPct) > 0) {
     const lo = Math.max(0, info.remainingPct);
     const hi = Math.min(100, info.remainingPct + Number(info.dropPct));
@@ -1179,7 +1183,7 @@ function computePoolUnattributedPct({
     for (const row of buckets || []) {
       if (!memberIdSet.has(row.member_id)) continue;
       if (row.bucket_hour_ms < startHour || row.bucket_hour_ms > endAt) continue;
-      const b = usageAfterFloor(row, info.cycleFloorAt);
+      const b = usageAfterFloor(row, usageFloor);
       if (!b) continue;
       if (
         b.bucket_hour_ms === startHour &&
@@ -1269,7 +1273,8 @@ function computePoolPendingCoveragePct({ poolKey, info, denom, planTier, previou
   if (!(uncoveredDropPct > 0)) return 0;
   const consumed = roundPct(100 - info.remainingPct);
   // A full reading before the first included hour can still contain last week's rolling costs.
-  const beforeStart = info.coveredPct != null && Number(info.coveredPct) >= 99.5 && info.coveredAt < info.cycleStartMs;
+  const firstHour = Math.floor(info.cycleStartMs / HOUR_MS) * HOUR_MS;
+  const beforeStart = info.coveredPct != null && Number(info.coveredPct) >= 99.5 && info.coveredAt < firstHour;
   const coveredUsd = beforeStart ? 0 : Math.max(0, Number(info.coveredUsd) || 0);
   const deltaUsd = Math.max(0, roundUsd((Number(denom?.usd) || 0) - coveredUsd));
   const baselineRate = resolvePoolBaselineUsdPerPct({ info, planTier, poolKey, refPct: uncoveredDropPct, previousRate });
@@ -1347,6 +1352,7 @@ export function computeSubscriptionQuotaAllocation({
     const unattrRes = unlimited
       ? { pct: 0, intervals: [] }
       : computePoolUnattributedPct({
+          now,
           poolKey,
           info,
           buckets,
@@ -1386,11 +1392,8 @@ export function computeSubscriptionQuotaAllocation({
           Number(s.remaining_pct) >= info.remainingPct - 0.5 &&
           (denom.usd || 0) < minCycleUsd,
       );
-    // On Google AI Ultra, if a single member is about to shoulder 100% of a >= 20% weekly pool drop
-    // across a multi-member family while reported USD falls well below Ultra's conservative sole-reporter
-    // floor ($0.70/1%), treat the pool as suspected unattributed so auto-lock will not falsely punish
-    // the only honest reporter on Day 1 (#29) without raising false family-wide alarms (#56).
-    const singleReporterUltraFloorUsd = Math.max(5.0, consumed * 0.7);
+    // Protect the sole reporter (#29) using the same pool-specific floor as
+    // the family audit. Gemini's higher floor falsely flags normal Claude usage.
     const hasSingleReporterUltraMismatch = Boolean(
       !unlimited &&
         isUltraTier &&
@@ -1399,7 +1402,7 @@ export function computeSubscriptionQuotaAllocation({
         positiveShareMembers >= 2 &&
         reportingMemberCount === 1 &&
         consumed >= 20 &&
-        (denom.usd || 0) < singleReporterUltraFloorUsd,
+        (denom.usd || 0) < minCycleUsd,
     );
     const unattributedSuspected = Boolean(
       !unlimited &&
@@ -1489,7 +1492,7 @@ export function computeSubscriptionQuotaAllocation({
         : needsReading
           ? (quotaStale ? 'stale-quota' : 'unverified-quota')
         : uMeta.unattributedSuspected
-          ? (info.reason === 'no-matching-usage' ? 'no-matching-usage' : 'unattributed')
+          ? (info.reason === 'no-matching-usage' ? info.reason : uMeta.unattributedPct > 0 ? 'unattributed' : 'low-report-rate')
           : info.reason || null;
       const memberUsage = usage.get(m.id) || { usd: 0, displayUsd: 0, tokens: 0, steps: 0 };
       const weight = hasUsage ? (memberUsage[basis] || 0) / denom[basis] : 0;

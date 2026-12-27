@@ -10,7 +10,7 @@ const resetAt = start + 48 * hour;
 const email = 'manager@example.test';
 const emailHash = hashEmailSha256(email);
 
-async function fixture(t) {
+async function fixture(t, firstReset = resetAt) {
   const db = createSqliteAdapter(':memory:');
   t.after(() => db.close());
   let now = start;
@@ -28,7 +28,8 @@ async function fixture(t) {
   const { token, member } = await request('admin/members', { name: 'Manager', email, role: 'manager' });
   const sync = (minute, steps, remainingFraction, deviceId = 'desktop', claude = null) => {
     now = start + Math.round(minute * 60_000);
-    const resetTime = new Date(now < resetAt ? resetAt : resetAt + 168 * hour).toISOString();
+    const weeks = Math.max(0, Math.floor((now - firstReset) / (168 * hour)) + 1);
+    const resetTime = new Date(firstReset + weeks * 168 * hour).toISOString();
     const buckets = [];
     if (steps) buckets.push({ hourMs: start, source: 'cli', model: 'Gemini 4 Neon', inputTokens: steps * 100_000, steps });
     if (claude?.steps) buckets.push({ hourMs: start, source: 'cli', model: 'Claude Opus 5.5',
@@ -47,9 +48,9 @@ async function fixture(t) {
   };
   return {
     sync,
-    board: () => request('board?period=7d'),
+    board: (period = '7d', source = 'all') => request('board?period=' + period + '&source=' + source),
     overview: () => request('admin/overview'),
-    detail: () => request('board/member/' + member.id + '?period=7d'),
+    detail: (period = '7d') => request('board/member/' + member.id + '?period=' + period),
     db,
     mark: minute => request('admin/quota/cycle-floor', {
       pool: 'gemini-weekly', floorAt: minute == null ? null : start + Math.round(minute * 60_000),
@@ -86,6 +87,68 @@ test('#60: a same-hour cumulative update must not bring pre-reset usage back int
   assert.equal((await db.get('SELECT quota_checkpoints FROM usage_buckets')).quota_checkpoints, raw.quota_checkpoints);
   await mark(null);
   assert.equal((await board()).members[0].subscriptionUsage.gemini.memberSteps, 105);
+});
+
+test('#62: cycle leaderboard, trend and member totals follow each weekly pool without altering monthly caps', async t => {
+  const { sync, board, detail, mark } = await fixture(t);
+  await sync(5, 100, 0.4, 'desktop', { steps: 50, remainingFraction: 0.5 });
+  await sync(15, 0, 1, 'desktop', { steps: 0, remainingFraction: 0.5 });
+  await sync(20, 102, 0.98, 'desktop', { steps: 57, remainingFraction: 0.47 });
+  await sync(25, 0, 0.98, 'desktop', { steps: 0, remainingFraction: 1 });
+  await sync(30, 105, 0.96, 'desktop', { steps: 60, remainingFraction: 0.96 });
+  const cycle = await board('cycle');
+  assert.equal(cycle.windowStartMs, start + 15 * 60_000);
+  assert.deepEqual(cycle.window.poolStarts, { gemini: start + 15 * 60_000, thirdParty: start + 25 * 60_000 });
+  assert.equal(cycle.summary.totalSteps, 8);
+  assert.equal(cycle.members[0].steps, 8);
+  assert.equal(cycle.dailyTrend.length, 1);
+  assert.equal(cycle.dailyTrend[0].steps, 8);
+  assert.equal(cycle.hourly.at(-1).steps, 8);
+  assert.equal((await board('cycle', 'desktop')).summary.totalSteps, 0);
+  const person = await detail('cycle');
+  assert.equal(person.periodSteps, 8);
+  assert.equal(person.periodUsd, cycle.summary.totalUsd);
+  assert.equal(person.quota.period.sharePct, 100);
+  const today = await detail('today');
+  assert.equal(today.periodSteps, 165);
+  assert.deepEqual(person.caps, today.caps);
+  assert.deepEqual(person.lock, today.lock);
+  await mark(22);
+  assert.equal((await board('cycle')).summary.totalSteps, 6);
+  await mark(null);
+  assert.equal((await board('cycle')).summary.totalSteps, 108);
+});
+
+test('#62: an official weekly rollover at 10:15 splits the same hour on the board and in quota allocation', async t => {
+  const boundary = start + 15 * 60_000;
+  const { sync, board, detail, overview } = await fixture(t, boundary);
+  const monthly = await board('cycle');
+  assert.equal(monthly.window.fromDate, '2026-12-01');
+  assert.equal(monthly.window.poolStarts, undefined);
+  await sync(5, 100, 0.4);
+  await sync(20, 105, 0.98);
+  const cycle = await board('cycle');
+  assert.equal(cycle.window.startMs, boundary);
+  assert.equal(cycle.summary.totalSteps, 5);
+  assert.equal(cycle.members[0].subscriptionUsage.gemini.memberSteps, 5);
+  assert.equal((await detail('cycle')).periodSteps, 5);
+  assert.equal((await board('today')).summary.totalSteps, 105);
+  const admin = await overview();
+  assert.equal(admin.quotaHistory.periods.current.pools.gemini.totalSteps, 5);
+  assert.equal(admin.auditDiagnostics.pools.find(p => p.key === 'gemini').reportedUsd, cycle.summary.totalUsd);
+});
+
+test('#62: late backfill keeps the observation exactly at a weekly rollover in the new week', async t => {
+  const { sync, board, overview } = await fixture(t, start + 15 * 60_000);
+  await sync(5, 100, 0.4);
+  await sync(15, 105, 0.98);
+  assert.equal((await board('cycle')).summary.totalSteps, 5);
+  assert.equal((await overview()).quotaHistory.periods.previous.pools.gemini.totalSteps, 100);
+  await sync(168 * 60 + 16, 0, 1);
+  await sync(168 * 60 + 20, 111, 1);
+  const history = (await overview()).quotaHistory.periods;
+  assert.equal(history.previous.pools.gemini.totalSteps, 11);
+  assert.equal(history.current.pools.gemini.totalSteps, 0);
 });
 
 test('#60: manual mid-hour reset uses each device’s last observed counters at the selected time', async t => {

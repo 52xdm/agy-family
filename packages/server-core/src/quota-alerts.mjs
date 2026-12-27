@@ -1,7 +1,7 @@
 // Quota anomaly detection, session watermark auditing, solo-rate sampling,
 // and deduped member/master threshold alerts.
 
-import { quotaCheckpointColumn, usageAfterFloor } from './quota-boundary.mjs';
+import { quotaCheckpointColumn, usageAfterFloor, weeklyUsageFloor } from './quota-boundary.mjs';
 import { normalizeModelName } from '../../core/src/protobuf.mjs';
 import { quotaWindowProblem } from '../../core/src/quota-windows.mjs';
 import { randomId } from './crypto.mjs';
@@ -158,7 +158,7 @@ export function compareSemverStr(a, b) {
 
 export async function maybeAlertLowMasterQuota({ db, masterQuota, settings, now, fetchFn }) {
   if (!masterQuota?.configured || !settings?.webhookUrl) return;
-  const tierTag = masterQuota.planTier ? ` (${masterQuota.planTier})` : '';
+  const tierTag = masterQuota.planTier && !masterQuota.planTierReference ? ` (${masterQuota.planTier})` : '';
   const usable = (id, pct) => quotaWindowProblem(masterQuota, id) ? null : pct ?? null;
   const g5h = usable('gemini-5h', masterQuota.gemini?.fiveHourPct);
   const gWk = usable('gemini-weekly', masterQuota.gemini?.weeklyPct);
@@ -393,10 +393,8 @@ export async function maybeRecordSoloQuotaSamples({
     const idleFloorMs = idleSinceMs > 0 ? Math.floor(idleSinceMs / HOUR_MS) * HOUR_MS : rollingStartMs;
     const baseCycleStartMs = Math.floor(((nextResetAt || nextObs) - 7 * DAY_MS) / HOUR_MS) * HOUR_MS;
     const rawPoolFloor = Number(cycleFloorByPool?.[p.key]) || 0;
-    const poolFloorAt =
-      !isFullResetless && rawPoolFloor > baseCycleStartMs && rawPoolFloor <= now && (!nextResetAt || rawPoolFloor < nextResetAt)
-        ? rawPoolFloor
-        : 0;
+    const poolFloorAt = isFullResetless ? 0 :
+      weeklyUsageFloor(nextResetAt, rawPoolFloor > baseCycleStartMs ? rawPoolFloor : 0, now);
     const poolFloorHourMs = poolFloorAt > 0 ? Math.floor(poolFloorAt / HOUR_MS) * HOUR_MS : 0;
     const cycleStartMs = isFullResetless
       ? Math.max(rollingStartMs, idleFloorMs)
@@ -798,6 +796,7 @@ export async function maybeDetectUnattributedQuotaDrop({
     if (quotaWindowProblem(nextMasterQuota, poolWinKey) || nextMasterQuota.windowSource?.[poolWinKey] === 'manual') continue;
     const prevPoolObs = Number(prevMasterQuota?.windowObservedAt?.[poolWinKey] || prevObs);
     const nextPoolObs = Number(nextMasterQuota?.windowObservedAt?.[poolWinKey] || nextObs);
+    const poolFloorAt = weeklyUsageFloor(nextResetAt, cycleFloorByPool?.[p.key], now);
 
     let alertedPoolThisCall = false;
 
@@ -838,7 +837,7 @@ export async function maybeDetectUnattributedQuotaDrop({
         for (const row of recentRows) {
           if (!activeIdSet.has(row.member_id)) continue;
           if (classifyQuotaPoolForModel(normalizeModelName(row.model)) !== p.key) continue;
-          const r = usageAfterFloor(row, cycleFloorByPool?.[p.key]);
+          const r = usageAfterFloor(row, poolFloorAt);
           if (!r) continue;
           const usd = computeBucketQuotaWeightUsdServer(r, settings);
           poolWindowUsd += usd;
@@ -923,9 +922,6 @@ export async function maybeDetectUnattributedQuotaDrop({
       if (consumedPct >= 20) {
         const HOUR_MS = 3_600_000;
         const baseCycleStartMs = Math.floor((nextResetAt - 7 * DAY_MS) / HOUR_MS) * HOUR_MS;
-        const rawPoolFloor = Number(cycleFloorByPool?.[p.key]) || 0;
-        const poolFloorAt =
-          rawPoolFloor > baseCycleStartMs && rawPoolFloor <= now && rawPoolFloor < nextResetAt ? rawPoolFloor : 0;
         const poolFloorHourMs = poolFloorAt > 0 ? Math.floor(poolFloorAt / HOUR_MS) * HOUR_MS : 0;
         const cycleStartMs = poolFloorAt > 0 ? Math.max(baseCycleStartMs, poolFloorHourMs) : baseCycleStartMs;
         const canReuseCycle =
@@ -1174,9 +1170,12 @@ export async function maybeAlertMemberQuotaThresholds({
       if (deferred) {
         alertKey += ':provisional';
         const pending = pool.pendingMembers?.join('、') || '其他成员';
-        modeLabel = pool.unattributedSuspected
-          ? `暂估超额（占总池 ${tm.poolUsedPct}% / 份额 ${tm.quotaPct}%），因该池存在未归因消耗，暂缓自动锁定（建议核查未接入同步端的设备）`
-          : `暂估超额（占总池 ${tm.poolUsedPct}% / 份额 ${tm.quotaPct}%），该池暂缓自动锁定，待 ${pending} 同步核实`;
+        const reason = pool.pendingReason === 'low-report-rate'
+          ? '该池上报费率低于参考下限，尚未确认漏报，暂缓自动锁定'
+          : pool.unattributedSuspected
+            ? '因该池存在未归因消耗，暂缓自动锁定（建议核查未接入同步端的设备）'
+            : `该池暂缓自动锁定，待 ${pending} 同步核实`;
+        modeLabel = `暂估超额（占总池 ${tm.poolUsedPct}% / 份额 ${tm.quotaPct}%），${reason}`;
       }
     }
     const lockedPools = Array.isArray(tm.lock?.lockedPools) && tm.lock.lockedPools.length === 1 ? tm.lock.lockedPools[0] : null;

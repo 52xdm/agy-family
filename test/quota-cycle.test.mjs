@@ -6,6 +6,7 @@ import { createApp } from '../packages/server-core/src/index.mjs';
 import { ensureSchema } from '../packages/server-core/src/schema.mjs';
 import { invalidateWeeklyBaselines, recordCoveredWatermarks, recordPoolChanges } from '../packages/server-core/src/usage-coverage.mjs';
 import { computeSubscriptionQuotaAllocation } from '../packages/server-core/src/stats/quota-reconcile.mjs';
+import { evaluateMemberLockState } from '../packages/server-core/src/stats/caps-lock.mjs';
 import { syncServerPricingCache } from '../packages/server-core/src/stats/pricing-format.mjs';
 
 const hour = 3_600_000;
@@ -36,6 +37,44 @@ async function save(db, q, changes, amounts) {
   const { quotaWindows } = allocate(q, changes, amounts);
   await recordCoveredWatermarks(db, { members, masterSubscriptionQuota: q, summary: { quotaWindows } }, { changes });
 }
+
+test('#64: a second device catching up cannot unlock a still-over-quota sole Claude reporter', () => {
+  const observedAt = current.observedAt;
+  const now = observedAt + 10_000;
+  const settings = { overQuotaAction: 'auto-lock', autoLockRequireFullSync: false };
+  const devices = members.map(({ id }) => ({ member_id: id, device_id: id, through_at: now, last_seen_at: now }));
+  const bucket = { member_id: 'A', device_id: 'A', model: 'Claude Opus 5.5', steps: 177,
+    bucket_hour_ms: Math.floor(observedAt / hour) * hour, input_tokens: 4_964_125 };
+  function assess(throughAt, buckets = [bucket], dropSnapshots = []) {
+    const allocation = computeSubscriptionQuotaAllocation({
+      masterSubscriptionQuota: { ...quota(observedAt, reset + week, 53), gemini: { weeklyPct: 100, weeklyResetAt: reset + week } },
+      membersRaw: members, buckets, settings, now, dropSnapshots,
+      devices: [...devices, { member_id: 'A', device_id: 'A2', through_at: throughAt, last_seen_at: now }],
+    });
+    const subscriptionUsage = allocation.byMemberId.get('A');
+    const lock = evaluateMemberLockState({ member: members[0], quotaMode: 'subscription', subscriptionUsage, settings, now });
+    return { pool: subscriptionUsage.thirdParty, lock };
+  }
+  const offline = assess(observedAt - 20 * 60_000);
+  assert.equal(offline.pool.pendingReason, 'coverage');
+  assert.deepEqual(offline.lock.lockedPools, ['thirdParty']);
+  const covered = assess(now);
+  assert.equal(covered.pool.memberUsd, 19.8565);
+  assert.equal(covered.pool.quotaUsedPct, 141);
+  assert.equal(covered.pool.unattributedPct, 0);
+  assert.equal(covered.pool.pendingReason, null);
+  assert.deepEqual(covered.lock.lockedPools, ['thirdParty']);
+  const backfill = assess(now, [bucket, { ...bucket, member_id: 'B', device_id: 'B' }]);
+  assert.equal(backfill.lock.locked, false);
+  assert.equal(backfill.pool.quotaUsedPct, 70.5);
+  const gap = assess(now, [bucket], [{
+    id: `unattr:thirdParty:${observedAt - 3 * hour}:${observedAt - 2 * hour}`,
+    mode: 'unattributed', pool: 'thirdParty', detected_at: observedAt - 2 * hour, remaining_pct: 60, drop_pct: 10,
+  }]);
+  assert.equal(gap.pool.unattributedPct, 10);
+  assert.equal(gap.lock.locked, false);
+  assert.equal(gap.lock.deferReason, 'unattributed');
+});
 
 test('#35: only a trusted adjacent weekly sample can explain missing coverage', async t => {
   const db = createSqliteAdapter();

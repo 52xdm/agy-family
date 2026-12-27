@@ -1,8 +1,8 @@
 // Each percentage belongs to its own provider reset window. Keep its last change
 // so another device can catch up without chasing identical quota observations.
-import { usageAfterFloor } from './quota-boundary.mjs';
+import { usageAfterFloor, weeklyStartAt, weeklyUsageFloor } from './quota-boundary.mjs';
 import { quotaWindowProblem } from '../../core/src/quota-windows.mjs';
-import { ARCHIVED_DEVICE_ID } from './http-utils.mjs';
+import { ARCHIVED_DEVICE_ID, formatShortDeviceTag } from './http-utils.mjs';
 
 const HOUR = 3_600_000;
 const RESET_TOLERANCE = 10 * 60_000;
@@ -372,6 +372,8 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
         ? rawCycleFloor
         : 0;
     const cycleFloorHourMs = cycleFloorAt > 0 ? Math.floor(cycleFloorAt / HOUR) * HOUR : 0;
+    const weekStart = period === 'weekly' ? weeklyStartAt(resetAt, cycleFloorAt, now) : 0;
+    const usageFloor = weekStart ? weeklyUsageFloor(resetAt, cycleFloorAt, now) : cycleFloorAt;
     const cycleStartMs = isFullResetless
       ? Math.max(rollingStartMs, idleFloorMs)
       : cycleFloorAt > 0
@@ -400,7 +402,7 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     let usd = 0, displayUsd = 0, tokens = 0, steps = 0, matchingActivity = false;
     for (const row of buckets) {
       if (!byMember.has(row.member_id) || row.bucket_hour_ms < cycleStartMs || row.bucket_hour_ms > bucketEndMs) continue;
-      const b = usageAfterFloor(row, cycleFloorAt);
+      const b = usageAfterFloor(row, usageFloor);
       if (!b) continue;
       if (b.updated_at != null && Number.isFinite(Number(b.updated_at))) {
         const bUpd = Number(b.updated_at);
@@ -441,6 +443,7 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     let expectedMembers = 0;
     const uncoveredMemberIds = [];
     const uncoveredMembers = [];
+    const uncoveredDevices = [];
     for (const [memberId, knownDevices] of byMember.entries()) {
       const cycleUsedIds = cycleDevicesByMember.get(memberId) || new Set();
       // Members explicitly assigned 0% in this pool (e.g. web-only Google Family members or admins with 0% share)
@@ -450,18 +453,27 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
       const isZeroQuota = poolQuotas?.get(memberId)?.quotaPct === 0;
       if (isZeroQuota && !usage.has(memberId)) continue;
       expectedMembers++;
-      const relevant = [];
+      let deviceCount = 0;
+      let pending = false;
+      const checkDevice = (id, throughAt, lastSeenAt) => {
+        deviceCount++;
+        if (throughAt >= observedAt) return;
+        pending = true;
+        if (period === 'weekly') {
+          uncoveredDevices.push({ memberId, tag: formatShortDeviceTag(id), usageThroughAt: throughAt || null, lastSeenAt });
+        }
+      };
       for (const [devId, meta] of knownDevices.entries()) {
         if (meta.retiredAt !== null) continue;
-        // Ignore retired devices that had no sync or usage in the current cycle.
+        // Ignore inactive devices with no sync or usage in the current cycle.
         const isActiveInCycle = meta.lastSeenAt === null || meta.lastSeenAt >= cycleStartMs || meta.throughAt >= cycleStartMs || cycleUsedIds.has(devId);
-        if (isActiveInCycle) relevant.push(meta.throughAt);
+        if (isActiveInCycle) checkDevice(devId, meta.throughAt, meta.lastSeenAt);
       }
       // A database predating device telemetry can still contain hourly rows from an unconfirmed device.
       for (const devId of cycleUsedIds) {
-        if (!knownDevices.has(devId)) relevant.push(0);
+        if (!knownDevices.has(devId)) checkDevice(devId, 0, null);
       }
-      if (relevant.length > 0 && relevant.every((at) => at >= observedAt)) {
+      if (deviceCount && !pending) {
         coveredMembers++;
       } else {
         uncoveredMemberIds.push(memberId);
@@ -472,10 +484,11 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     const problem = quotaWindowProblem(quota, pool);
     const reason = pct >= 100 ? null : problem || (coveredMembers < coverageDenom ? 'coverage' : !matchingActivity ? 'no-matching-usage' : null);
     out[pool] = { info: { pool, remainingPct: pct, previousPct, previousAt: prevAt || null, dropPct: previousPct == null ? null : Math.round((previousPct - pct) * 10) / 10,
-      observedAt, resetAt, cycleStartMs, cycleFloorAt: cycleFloorAt || null, evidenceStart, coveredMembers, memberCount: coverageDenom,
+      observedAt, resetAt, cycleStartMs: weekStart || cycleStartMs, cycleFloorAt: cycleFloorAt || null, evidenceStart, coveredMembers, memberCount: coverageDenom,
       coveredPct, coveredAt, coveredUsd,
       uncoveredMemberIds: reason === 'coverage' ? uncoveredMemberIds : [],
       uncoveredMembers: reason === 'coverage' ? uncoveredMembers : [],
+      ...(reason === 'coverage' && uncoveredDevices.length ? { uncoveredDevices } : {}),
       usd: Math.round(usd * 10_000) / 10_000, displayUsd: Math.round(displayUsd * 10_000) / 10_000, tokens, steps,
       status: reason ? 'pending' : 'ready', reason }, totals: { usd, displayUsd, tokens, steps }, usage };
   }

@@ -882,7 +882,7 @@ function formatStatusText(board, cfg) {
         const g = mq.gemini || {};
         const tp = mq.thirdParty || {};
         const fmtP = (pct, ms) => (pct !== null && pct !== undefined ? `${numSafe(pct)}%${ms ? ` (${fmtResetCdShort(ms)})` : ''}` : '—');
-        const tier = mq.planTier ? ` (${sanitizePlainInline(mq.planTier, 40)})` : '';
+        const tier = mq.planTierReference ? '（套餐待核验）' : mq.planTier ? ` (${sanitizePlainInline(mq.planTier, 40)})` : '';
         return `主号订阅额度${tier}：Gemini 5h ${fmtP(g.fiveHourPct, g.fiveHourResetInMs)} · 周 ${fmtP(g.weeklyPct, g.weeklyResetInMs)} | Claude 5h ${fmtP(tp.fiveHourPct, tp.fiveHourResetInMs)} · 周 ${fmtP(tp.weeklyPct, tp.weeklyResetInMs)}`;
       })()
     : '';
@@ -942,9 +942,11 @@ function formatStatusText(board, cfg) {
           ? ' · 🔒Gemini已锁'
           : ' · 🔒已锁定'
       : m.lock?.deferred
-        ? m.lock.deferReason === 'unattributed'
-          ? ' · ⏳暂缓锁(未归因)'
-          : (lockPending.length ? ` · ⏳暂缓锁(待${lockPending.join('、')}同步)` : ' · ⏳暂缓自动锁')
+        ? m.lock.deferReason === 'low-report-rate'
+          ? ' · ⏳暂缓锁(费率待核实)'
+          : m.lock.deferReason === 'unattributed'
+            ? ' · ⏳暂缓锁(未归因)'
+            : (lockPending.length ? ` · ⏳暂缓锁(待${lockPending.join('、')}同步)` : ' · ⏳暂缓自动锁')
         : '';
     const hasUnlimitedPool = Boolean(m.subscriptionUsage?.gemini?.unlimited || m.subscriptionUsage?.thirdParty?.unlimited);
     const isZeroQ = m.quotaPct === 0 && !m.isAutoQuota && !hasUnlimitedPool;

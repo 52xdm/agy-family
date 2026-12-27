@@ -335,10 +335,7 @@ export function formatBoardIp(rawIp, maskIp = true) {
   return s;
 }
 
-export function formatShortDeviceTag(rawId) {
-  const s = String(rawId || '').trim();
-  return s ? `#${s.slice(-4)}` : '';
-}
+export { formatShortDeviceTag } from '../http-utils.mjs';
 
 export function roundUsd(n) {
   return Math.round((Number(n) || 0) * 10_000) / 10_000;

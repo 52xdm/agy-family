@@ -73,14 +73,14 @@ const I18N = {
     recommendedTag: '推荐',
     autoLockFullSyncLbl: '用量同步核实后再自动锁定',
     autoLockFullSyncDesc: '仅限订阅模式。开启后，暂估超额只提醒，Gemini 和 Claude 分别核实。设备长期离线会推迟该池的自动锁定，不影响手动锁定和独立费用上限。',
-    overQuotaActionHint: '仅限家庭组绑定账号，管理员默认豁免。双池订阅中，单池超额只暂停该池。默认情况下，暂估超额且已上报用量较大时也会自动锁定，补传后若未超额则自动解除。绕过拦截继续消耗将触发 lock.bypassed 高危告警。',
+    overQuotaActionHint: '仅限家庭组绑定账号，管理员默认豁免。双池订阅中，单池超额只暂停该池。默认情况下，暂估超额且已上报用量较大时也会自动锁定，补传后若未超额则自动解除。锁定期间收到用量上报会提示核实，可能包含锁前补报或在途任务。',
     maskEmailLbl: '页面邮箱脱敏', maskIpLbl: '页面 IP 脱敏',
     unlimitedPoolsLbl: '不限量周池（仅订阅模式）', unlimitedGeminiLbl: 'Gemini 周池不限量', unlimitedClaudeLbl: 'Claude / 第三方周池不限量',
     unlimitedPoolDesc: '照常统计用量，但不判超额、不提醒、不自动锁（独立费用上限仍生效）', unlimitedTag: '不限量',
     warnPct: '份额预警比例 (%)', offlineHrs: '离线判定 (h)',
     syncIntervalLbl: '组员同步间隔',
     syncIntervalHintLbl: '同步说明',
-    syncIntervalHint: 'Stop hook 与 sync --watch 共用（最低 15 秒）。用量和订阅额度同一次上传，未同步前默认 180 秒。',
+    syncIntervalHint: 'Stop hook 在每轮对话结束时触发，sync --watch 仅在运行时定期同步。间隔默认 180 秒，最低 15 秒。设备在线无法证明后台同步或请求前检查正在运行。',
     tzLbl: '统计时区',
     viewKeyLbl: '家庭组查看密码（留空则公开，新邀请码自动携带）',
     minClientVerLbl: '最低客户端版本门禁（可选择版本、输入筛选，或跟随最新）',
@@ -92,9 +92,9 @@ const I18N = {
     save: '保存配置', testWebhook: '发送测试通知', edit: '编辑', pause: '停用', resume: '恢复',
     lockMember: '锁定', unlockMember: '解锁', lockedTag: '已手动锁', autoLockedTag: '已自动锁', exemptTag: '已豁免',
     lockModeLbl: '客户端锁定状态', lockReasonLbl: '锁定原因（选填，将展示给成员）',
-    usageSinceLbl: '用量起计时间（留空则不限制，忽略早于该小时的历史用量）',
-    purgeBeforeSinceLbl: '同时清理起计时间之前已入库的历史用量',
-    newMemberUsageSinceNowLbl: '仅从现在开始统计（拉新进组成员请勾选，避免计入入组前 31 天历史）',
+    usageSinceLbl: '用量起计时间（按小时统计，留空则不限制）',
+    purgeBeforeSinceLbl: '同时清理起计小时之前已入库的历史用量',
+    newMemberUsageSinceNowLbl: '从当前小时起计，可能包含本小时内早于入组的用量',
     rotate: '重置码', addDeviceInvite: '新增设备码', del: '移除', saveMember: '保存', cancel: '取消',
     cycleFloorSummary: '官方中途重置兜底：手动标记本轮周池起算时间（不删历史用量）',
     cycleFloorHint: '若 Google 在周周期中途临时回满额度但保留旧重置时间，系统会自动识别显著回弹；如遇未捕获的官方重置，可在此指定本轮周池分摊的起算时间，不删除任何历史记录。',
@@ -153,14 +153,14 @@ const I18N = {
     recommendedTag: 'Recommended',
     autoLockFullSyncLbl: 'Wait for usage sync before auto-locking',
     autoLockFullSyncDesc: 'Subscriptions only. Provisional overages trigger alerts only. Gemini and Claude are verified separately. Offline devices can delay a pool lock, but not manual locks or individual spending caps.',
-    overQuotaActionHint: 'Applies only to bound family accounts. Managers are exempt from auto-lock. Each subscription pool is enforced separately. By default, substantial reported usage can trigger a provisional lock that clears if later syncs bring usage under the limit. Bypassing enforcement raises a lock.bypassed alert.',
+    overQuotaActionHint: 'Applies only to bound family accounts. Managers are exempt from auto-lock. Each subscription pool is enforced separately. By default, substantial reported usage can trigger a provisional lock that clears if later syncs bring usage under the limit. Usage reported during a lock may include late reports or work already in progress.',
     maskEmailLbl: 'Mask emails on board', maskIpLbl: 'Mask IP addresses on board',
     unlimitedPoolsLbl: 'Unlimited weekly pools (subscription mode)', unlimitedGeminiLbl: 'Gemini weekly pool unlimited', unlimitedClaudeLbl: 'Claude / 3rd-party weekly pool unlimited',
     unlimitedPoolDesc: 'Usage is still tracked, but never flagged over, alerted or auto-locked (explicit USD caps still apply)', unlimitedTag: 'Unlimited',
     warnPct: 'Share warn %', offlineHrs: 'Offline hours',
     syncIntervalLbl: 'Sync interval',
     syncIntervalHintLbl: 'Sync interval',
-    syncIntervalHint: 'Shared by Stop hook and sync --watch (min 15s). Usage and quota upload together; 180s until synced.',
+    syncIntervalHint: 'The Stop hook runs after each turn. Periodic sync requires a running sync --watch process. The interval defaults to 180s (min 15s). Online status alone cannot confirm background sync or pre-request checks.',
     tzLbl: 'Timezone',
     viewKeyLbl: 'Family group view key (optional; auto-carried in new invites)',
     minClientVerLbl: 'Minimum client version gate (pick version, type to filter, or follow latest)',
@@ -172,9 +172,9 @@ const I18N = {
     save: 'Save changes', testWebhook: 'Send test alert', edit: 'Edit', pause: 'Pause', resume: 'Resume',
     lockMember: 'Lock', unlockMember: 'Unlock', lockedTag: 'Manual lock', autoLockedTag: 'Auto-locked', exemptTag: 'Exempt',
     lockModeLbl: 'Client lock status', lockReasonLbl: 'Lock reason (optional, shown to member)',
-    usageSinceLbl: 'Count usage from (blank = no cutoff; buckets before this hour are ignored)',
-    purgeBeforeSinceLbl: 'Also purge existing buckets recorded before this cutoff',
-    newMemberUsageSinceNowLbl: 'Count usage from now only (check when adding a new member to skip prior 31d history)',
+    usageSinceLbl: 'Count usage from (hourly buckets, blank for no cutoff)',
+    purgeBeforeSinceLbl: 'Also purge stored usage before the first included hour',
+    newMemberUsageSinceNowLbl: 'Start with the current hour, including any usage earlier this hour before joining',
     rotate: 'Rotate', addDeviceInvite: 'Add device', del: 'Remove', saveMember: 'Save', cancel: 'Cancel',
     cycleFloorSummary: 'Mid-cycle reset fallback: set weekly split start time (keeps history)',
     cycleFloorHint: 'When Google resets a weekly pool mid-cycle while keeping the old reset time, significant rebounds are cut off automatically; use this to mark a custom split start time without deleting usage history.',
@@ -316,6 +316,11 @@ function renderMemberLockTag(lockInfo, opts) {
     const poolPrefix = defPools.length === 1
       ? (defPools[0] === 'thirdParty' ? 'Claude ' : 'Gemini ')
       : '';
+    if (lockInfo.deferReason === 'low-report-rate') {
+      const label = lang === 'zh' ? '暂缓自动锁（费率待核实）' : 'Auto-lock held · check rate';
+      const tip = poolPrefix + (lang === 'zh' ? '上报费率低于参考下限，尚未确认漏报。' : 'Reported cost per percentage point is below the usual minimum. Missing usage is unconfirmed.');
+      return '<span class="ntag ntag-warn ntag-lock-note" title="' + esc(tip) + '">' + clockSvg + '<span>' + esc(label) + '</span></span>';
+    }
     if (lockInfo.deferReason === 'unattributed') {
       const uPct = Number(lockInfo.unattributedPct) || 0;
       const uNoteZh = uPct > 0 ? '（已剥离 ' + uPct + '%）' : '';
@@ -479,13 +484,29 @@ function fmtResetCountdown(ms) {
   return remH > 0 ? d + 'd' + remH + 'h' : d + 'd';
 }
 
+function fmtBoardTime(ms, offsetMin = boardTzOffsetMin) {
+  const d = new Date(Number(ms) + Number(offsetMin) * 60_000);
+  if (!ms || !Number.isFinite(d.getTime())) return '';
+  const iso = d.toISOString();
+  return iso.slice(5, 10).replace('-', '/') + ' ' + iso.slice(11, 16);
+}
+function fmtBoardClock(ms) {
+  return new Date(Number(ms) + boardTzOffsetMin * 60_000).toISOString().slice(11, 19);
+}
 function fmtResetTimeShort(resetAtMs, withDate) {
-  if (!resetAtMs || !Number.isFinite(Number(resetAtMs))) return '';
-  const dt = new Date(Number(resetAtMs));
-  const hh = String(dt.getHours()).padStart(2, '0');
-  const mm = String(dt.getMinutes()).padStart(2, '0');
-  if (!withDate) return hh + ':' + mm;
-  return (dt.getMonth() + 1) + '/' + dt.getDate() + ' ' + hh + ':' + mm;
+  const time = fmtBoardTime(resetAtMs);
+  return withDate ? time : time.slice(6);
+}
+
+function usageStartHour(ms) {
+  return Math.floor(ms / 3_600_000) * 3_600_000;
+}
+function usageStartHint(ms, tzMin = boardTzOffsetMin) {
+  if (!(ms > 0)) return '';
+  const time = fmtBoardTime(usageStartHour(ms), tzMin);
+  return lang === 'zh'
+    ? '实际从 ' + time + ' 起计，可能包含该小时内早于所选时间的用量。'
+    : 'Usage counts from ' + time + ', including earlier activity in the same hour.';
 }
 
 function quotaWindowInfo(mq, key) {
@@ -503,7 +524,28 @@ function quotaWindowInfo(mq, key) {
   const label = !verified ? (zh ? '未核验' : 'Unverified') : stale ? (zh ? '已过期' : 'Stale') :
     origin === 'manual' ? (zh ? '管理员' : 'Admin') : (zh ? '已核验' : 'Verified');
   return { warn: stale || !verified, text: [source, fmtAgo(observed), label].join(' · '),
-    time: observed ? new Date(observed).toLocaleString() : '' };
+    time: fmtBoardTime(observed) };
+}
+function quotaTierLabel(mq) {
+  return mq.planTier && !mq.planTierReference ? mq.planTier : (lang === 'zh' ? '套餐待核验' : 'Plan unconfirmed');
+}
+function quotaTierReference(mq) {
+  if (!mq.planTierReference) return '';
+  return [lang === 'zh' ? '成员参考' : 'Member reference', mq.planTier, fmtAgo(mq.planTierReference.observedAt)].join(' · ');
+}
+function quotaReadings(mq) {
+  const list = [];
+  for (const [key, prefix, name] of [['gemini', 'gemini', 'Gemini'], ['thirdParty', '3p', 'Claude']]) {
+    for (const [field, duration, zh, en] of [['weekly', 'weekly', '周池', 'weekly'], ['fiveHour', '5h', '5 小时', '5h']]) {
+      const id = prefix + '-' + duration;
+      const pct = mq?.[key]?.[field + 'Pct'];
+      const observedAt = pct == null ? null : mq?.windowObservedAt?.[id] || mq?.observedAt;
+      list.push({ id, label: name + ' ' + (lang === 'zh' ? zh : en), pct, observedAt,
+        resetAt: mq?.[key]?.[field + 'ResetAt'],
+        usable: pct != null && mq?.windowVerified?.[id] !== false && !(mq?.windowStale?.[id] ?? mq?.stale) });
+    }
+  }
+  return list;
 }
 function mqHealthCls(pct) {
   if (pct === null || pct === undefined) return '';
@@ -560,8 +602,8 @@ function applyI18n() {
   const updLine = document.getElementById('updatedLine');
   if (updLine) {
     updLine.title = lang === 'zh'
-      ? '页面最后拉取时间（成员端数据按「配额与规则」中的同步间隔上报）'
-      : 'Last board refresh time (member devices upload on the configured sync interval)';
+      ? '页面最后刷新时间（看板时区）。展开待核对项可查看设备用量同步进度。'
+      : 'Last refresh in the board time zone. Expand pending items to see device upload progress.';
   }
   const minVerEl = document.getElementById('setMinClientVer');
   if (minVerEl) {
@@ -1111,7 +1153,7 @@ async function fetchBoard(opts) {
       }
       const updEl = document.getElementById('updatedLine');
       if (updEl) {
-        updEl.textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        updEl.textContent = fmtBoardClock(Date.now());
       }
       return;
     }
@@ -1217,6 +1259,7 @@ async function fetchBoard(opts) {
     lastBoardFetchedAt = Date.now();
     lastBoardData = data;
     renderBoard(data, { silent });
+    updateOpenQuotaPanel(data);
     if (isTabOrManual) {
       triggerReveal(document.getElementById('memberRows'));
       triggerReveal(document.getElementById('modelList'));

@@ -82,6 +82,7 @@ function setAdminUnlockedState(unlocked) {
   if (!unlocked) {
     clearTimeout(quotaRefreshTimer);
     quotaRefreshState = null;
+    panelQuota = null;
   }
   const modal = document.getElementById('adminModal');
   if (modal) modal.classList.toggle('is-locked', !unlocked);
@@ -378,15 +379,8 @@ async function loadAdmin() {
         const p = (n) => String(n).padStart(2, '0');
         return d.getUTCFullYear() + '-' + p(d.getUTCMonth() + 1) + '-' + p(d.getUTCDate()) + 'T' + p(d.getUTCHours()) + ':' + p(d.getUTCMinutes());
       };
-      const fmtUsageSinceShort = (ms) => {
-        if (!ms) return '';
-        const d = new Date(ms + tzMin * 60_000);
-        if (Number.isNaN(d.getTime())) return '';
-        const p = (n) => String(n).padStart(2, '0');
-        return (lang === 'zh' ? '起计 ' : 'since ') + p(d.getUTCMonth() + 1) + '/' + p(d.getUTCDate()) + ' ' + p(d.getUTCHours()) + ':' + p(d.getUTCMinutes());
-      };
       const usageSinceInputVal = fmtBoardDtInput(curUsageSinceMs);
-      const usageSinceMeta = curUsageSinceMs ? ' · ' + fmtUsageSinceShort(curUsageSinceMs) : '';
+      const usageSinceMeta = curUsageSinceMs ? (lang === 'zh' ? ' · 起计 ' : ' · since ') + fmtBoardTime(usageStartHour(curUsageSinceMs), tzMin) : '';
       const tzTagStr = fmtTzTag(tzMin);
 
       return '<div class="member-admin-card" data-mid="' + esc(m.id) + '">' +
@@ -443,6 +437,7 @@ async function loadAdmin() {
           '<div class="field">' +
             '<label>' + esc(t('usageSinceLbl')) + ' <span class="mono" style="opacity:.7">(' + esc(tzTagStr) + ')</span></label>' +
             '<input data-f="usageSince" data-orig-val="' + esc(usageSinceInputVal) + '" data-tz-min="' + esc(String(tzMin)) + '" class="mono" type="datetime-local" value="' + esc(usageSinceInputVal) + '" />' +
+            '<div class="quota-live-hint" data-usage-hint aria-live="polite">' + esc(usageStartHint(curUsageSinceMs, tzMin)) + '</div>' +
             '<label class="quota-unlock-check" style="margin-top:6px"><input type="checkbox" data-f="purgeBeforeUsageSince" /><span>' + esc(t('purgeBeforeSinceLbl')) + '</span></label>' +
           '</div>' +
           '<div class="field"><label>' + esc(t('emailLbl')) + '</label><input data-f="email" class="mono" autocomplete="off" placeholder="' + esc(editEmailPh) + '" value="" /></div>' +
@@ -2304,7 +2299,16 @@ document.getElementById('adminMemberList').addEventListener('change', (e) => {
   }
 });
 
+function boardDateTimeValue(input) {
+  // datetime-local encodes the wall clock as a UTC number, regardless of the browser's time zone.
+  return input.valueAsNumber - Number(input.dataset.tzMin) * 60_000;
+}
+function updateUsageStartHint(input) {
+  const hint = input.parentElement.querySelector('[data-usage-hint]');
+  hint.textContent = usageStartHint(boardDateTimeValue(input), Number(input.dataset.tzMin));
+}
 document.getElementById('adminMemberList').addEventListener('input', (e) => {
+  if (e.target.matches('input[data-f="usageSince"]')) return updateUsageStartHint(e.target);
   const inp = e.target.closest('input[data-quota-mid]');
   if (!inp) return;
   const id = inp.getAttribute('data-quota-mid');
@@ -2347,7 +2351,10 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
       setVal('email', '');
     }
     const sinceInp = form.querySelector('input[data-f="usageSince"]');
-    if (sinceInp) sinceInp.value = sinceInp.getAttribute('data-orig-val') || '';
+    if (sinceInp) {
+      sinceInp.value = sinceInp.getAttribute('data-orig-val') || '';
+      updateUsageStartHint(sinceInp);
+    }
     const purgeChk = form.querySelector('input[data-f="purgeBeforeUsageSince"]');
     if (purgeChk) purgeChk.checked = false;
     const clearLockChk = form.querySelector('input[data-f="clearManualLock"]');
@@ -2424,12 +2431,7 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
         if (nextSinceVal === '') {
           patchBody.usageSince = null;
         } else {
-          const dtM = nextSinceVal.match(/^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2})(?::(\\d{2}))?$/);
-          const elTzMin = Number(usageSinceEl.getAttribute('data-tz-min'));
-          const tzOffMs = (Number.isFinite(elTzMin) ? elTzMin : boardTzOffsetMin) * 60_000;
-          const parsedTs = dtM
-            ? Date.UTC(Number(dtM[1]), Number(dtM[2]) - 1, Number(dtM[3]), Number(dtM[4]), Number(dtM[5]), Number(dtM[6] || 0)) - tzOffMs
-            : new Date(nextSinceVal).getTime();
+          const parsedTs = boardDateTimeValue(usageSinceEl);
           if (!Number.isFinite(parsedTs) || parsedTs <= 0) {
             if (errSpan) errSpan.textContent = lang === 'zh' ? '起计时间格式无效' : 'Invalid cutoff datetime';
             return;
@@ -2447,7 +2449,7 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
       if (effectiveSince) {
         const elTzMin = Number(usageSinceEl?.getAttribute('data-tz-min'));
         const tzMinForConfirm = Number.isFinite(elTzMin) ? elTzMin : boardTzOffsetMin;
-        const dConfirm = new Date(effectiveSince + tzMinForConfirm * 60_000);
+        const dConfirm = new Date(usageStartHour(effectiveSince) + tzMinForConfirm * 60_000);
         const pad2 = (n) => String(n).padStart(2, '0');
         const cutoffLabel = Number.isNaN(dConfirm.getTime())
           ? ''
@@ -2477,11 +2479,10 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
           body: JSON.stringify(patchBody),
         });
         const purged = Number(res?.purgedBeforeCutoff || 0);
-        showToast(
-          purged > 0
-            ? (lang === 'zh' ? '已保存成员设置，并清理 ' + purged + ' 条起计前历史记录' : 'Member updated & purged ' + purged + ' pre-cutoff buckets')
-            : (lang === 'zh' ? '已保存成员设置' : 'Member updated'),
-        );
+        const saved = purged > 0
+          ? (lang === 'zh' ? '已保存成员设置，并清理 ' + purged + ' 条起计前历史记录' : 'Member updated & purged ' + purged + ' pre-cutoff buckets')
+          : (lang === 'zh' ? '已保存成员设置' : 'Member updated');
+        showToast([saved, usageStartHint(res.usageSince)].filter(Boolean).join(' · '));
         await loadAdmin();
         await fetchBoard({ silent: true });
       } catch (err) {
@@ -2909,6 +2910,7 @@ document.getElementById('adminSnapshotsList')?.addEventListener('click', (e) => 
 function renderMasterQuotaPanel(data) {
   // Master Subscription Quota panel
   const mq = data.masterSubscriptionQuota || null;
+  panelQuota = mq;
   const mqView = document.getElementById('adminMasterQuotaView');
   const clearMqBtn = document.getElementById('clearMasterQuotaBtn');
   const floorDetails = document.getElementById('cycleFloorDetails');
@@ -2952,7 +2954,7 @@ function renderMasterQuotaPanel(data) {
         const resetTxt = cd
           ? (lang === 'zh' ? cd + ' 后重置' : 'resets in ' + cd)
           : (hasVal && pct === 100 ? (lang === 'zh' ? '满额待触发' : 'Full / ready') : '—');
-        const tip = resetAt ? new Date(resetAt).toLocaleString() : '';
+        const tip = fmtBoardTime(resetAt, tzMin);
         const floorLine = floorAt
           ? '<div class="mq-window-info mono" style="margin-top:4px;display:flex;align-items:center;justify-content:space-between;gap:6px">' +
               '<span>' + esc((lang === 'zh' ? '本轮起算 ' : 'Split from ') + fmtFloorShort(floorAt)) + '</span>' +
@@ -2977,7 +2979,8 @@ function renderMasterQuotaPanel(data) {
       mqView.innerHTML =
         '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:12px;flex-wrap:wrap">' +
           '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-            (mq.planTier ? '<span class="mq-tier-pill">' + esc(mq.planTier) + '</span>' : '') +
+            '<span class="mq-tier-pill">' + esc(quotaTierLabel(mq)) + '</span>' +
+            (mq.planTierReference ? '<span class="muted">' + esc(quotaTierReference(mq)) + '</span>' : '') +
             (mq.accountLabel ? '<span class="mono" style="color:var(--ink);font-weight:500">' + esc(mq.accountLabel) + '</span>' : '') +
             contribTag +
           '</div>' +
@@ -2997,8 +3000,24 @@ function renderMasterQuotaPanel(data) {
 
 let quotaRefreshTimer;
 let quotaRefreshState;
+let panelQuota;
 function watchingQuotaPanel() {
   return currentAdminTab === 'master' && hasAdminAuth() && document.getElementById('adminOverlay')?.classList.contains('open');
+}
+function updateOpenQuotaPanel(board) {
+  if (!watchingQuotaPanel() || !['expired', 'failed'].includes(quotaRefreshState?.state)) return;
+  const mq = board.masterSubscriptionQuota;
+  if (!mq?.configured) return;
+  const before = quotaReadings(panelQuota);
+  const newer = quotaReadings(mq).some((w, i) => w.usable &&
+    (w.observedAt > (before[i].observedAt || 0) || (w.observedAt === before[i].observedAt && !before[i].usable)));
+  if (!newer) return;
+  const pools = board.summary?.subscriptionPools;
+  renderMasterQuotaPanel({
+    masterSubscriptionQuota: mq,
+    quotaCycleFloors: { gemini: pools?.gemini?.cycleFloorAt, thirdParty: pools?.thirdParty?.cycleFloorAt },
+  });
+  showQuotaRefresh(quotaRefreshState);
 }
 function showQuotaRefresh(state) {
   clearTimeout(quotaRefreshTimer);
@@ -3033,7 +3052,19 @@ function showQuotaRefresh(state) {
     else message = zh ? '未能更新，请在主号设备上检查额度。' : 'Refresh failed. Check quota on the manager device.';
     message += ' (' + reason + ')';
   }
-  box.textContent = message ? message + ' · ' + fmtAgo(state.updatedAt) : '';
+  const readings = quotaReadings(panelQuota);
+  const hasNewerReading = readings.some(w => w.usable && w.observedAt > state?.updatedAt &&
+    panelQuota.windowVerified?.[w.id] === true && panelQuota.windowSource?.[w.id] !== 'manual');
+  if ((stage === 'expired' || stage === 'failed') && hasNewerReading) {
+    const missing = readings.filter(w => !w.usable).map(w => w.label);
+    const result = stage === 'expired' ? (zh ? '已过期' : 'expired') : (zh ? '失败' : 'failed');
+    box.className = missing.length ? 'warn' : '';
+    box.textContent = (zh ? '历史刷新请求' : 'Previous refresh ') + result + ' · ' + fmtAgo(state.updatedAt) +
+      (reason ? ' (' + reason + ')' : '') + (zh ? '，随后已收到核验读数。' : '. Verified readings arrived later.') +
+      (missing.length ? (zh ? '仍待核验 ' : ' Still pending for ') + missing.join(zh ? '、' : ', ') : '');
+  } else {
+    box.textContent = message ? message + ' · ' + fmtAgo(state.updatedAt) : '';
+  }
   if (waiting && watchingQuotaPanel()) {
     quotaRefreshTimer = setTimeout(async () => {
       if (!watchingQuotaPanel()) return;
@@ -3041,10 +3072,11 @@ function showQuotaRefresh(state) {
         const next = await adminReq('/api/admin/master-quota/refresh');
         if (quotaRefreshState !== state || !watchingQuotaPanel()) return;
         showQuotaRefresh(next);
-        if (next.state === 'captured') {
+        if (['captured', 'expired', 'failed'].includes(next.state)) {
           const data = await adminReq('/api/admin/overview');
           if (quotaRefreshState !== next || !watchingQuotaPanel()) return;
           renderMasterQuotaPanel(data);
+          showQuotaRefresh(data.quotaRefresh || next);
           await fetchBoard({silent:true});
         }
       } catch {

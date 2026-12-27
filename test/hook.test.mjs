@@ -631,7 +631,13 @@ test('per-pool model-aware auto-lock: Claude over-quota blocks Claude/auto, allo
   const hour = 3_600_000;
   const curHour = Math.floor(clock / hour) * hour;
   const resetIso = new Date(clock + 4 * 24 * hour).toISOString();
-  const app = createApp({ db, adminKey: 'pl-key', publicBaseUrl: 'https://pl.example.com', nowFn: () => clock });
+  const webhooks = [];
+  const app = createApp({ db, adminKey: 'pl-key', publicBaseUrl: 'https://pl.example.com', nowFn: () => clock,
+    fetchFn: async (_url, init) => {
+      webhooks.push(JSON.parse(init.body));
+      return Response.json({ ok: true });
+    },
+  });
   const appFetch = (url, init) => app(new Request(url, init));
   const req = (path, { method = 'GET', headers = {}, body } = {}) =>
     app(new Request(`https://pl.example.com${path}`, {
@@ -641,7 +647,9 @@ test('per-pool model-aware auto-lock: Claude over-quota blocks Claude/auto, allo
     }));
   const adminHeaders = { 'X-Admin-Key': 'pl-key' };
 
-  await req('/api/admin/settings', { method: 'PATCH', headers: adminHeaders, body: { overQuotaAction: 'auto-lock' } });
+  await req('/api/admin/settings', { method: 'PATCH', headers: adminHeaders, body: {
+    overQuotaAction: 'auto-lock', webhookUrl: 'https://hooks.example.test/quota', webhookType: 'generic',
+  } });
   const mgr = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Mgr', role: 'manager', quotaPct: 50 } })).json();
   const bob = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Bob', role: 'member', email: 'bob@gmail.com', quotaPct: 50 } })).json();
   const web = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'WebOnly', role: 'member', quotaPct: 0 } })).json();
@@ -738,18 +746,33 @@ test('per-pool model-aware auto-lock: Claude over-quota blocks Claude/auto, allo
   const bypassAfterGemini = await db.all("SELECT * FROM integrity_events WHERE member_id = ? AND kind = 'lock.bypassed'", [bob.member.id]);
   assert.equal(bypassAfterGemini.length, 0, 'Legitimate Gemini usage while only Claude is locked must not fire lock.bypassed');
 
-  clock += 4 * 60_000;
-  await req('/api/sync', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${bob.token}` },
-    body: syncAt(clock, 'dev_bob', 18, 5_500_000, [
-      { hourMs: curHour, source: 'cli', model: 'Claude Opus 5.5', inputTokens: 5_400_000, steps: 15 },
-      { hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 100_000, steps: 3 },
-    ], null, bobHash),
-  });
-  const bypassAfterClaude = await db.all("SELECT * FROM integrity_events WHERE member_id = ? AND kind = 'lock.bypassed'", [bob.member.id]);
+  // #65: thresholds and totals both belong to the locked pool. A tiny Claude
+  // change plus a large Gemini turn cannot trigger or inflate the warning.
+  const reportMixed = async (claude, gemini, steps, geminiSteps) => {
+    clock += 4 * 60_000;
+    const res = await req('/api/sync', {
+      method: 'POST', headers: { Authorization: `Bearer ${bob.token}` },
+      body: syncAt(clock, 'dev_bob', steps + geminiSteps, claude + gemini, [
+        { hourMs: curHour, source: 'cli', model: 'Claude Opus 5.5', inputTokens: claude, steps },
+        { hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: gemini, steps: geminiSteps },
+      ], null, bobHash),
+    });
+    assert.equal(res.status, 200);
+    const overview = await (await req('/api/admin/overview', { headers: adminHeaders })).json();
+    return overview.integrityEvents.filter(e => e.kind === 'lock.bypassed');
+  };
+  assert.deepEqual(await reportMixed(5_000_100, 200_000, 13, 4), []);
+  const bypassAfterClaude = await reportMixed(5_165_100, 6_446_667, 19, 54);
   assert.equal(bypassAfterClaude.length, 1, 'Continued Claude usage while Claude is locked must fire lock.bypassed');
   assert.match(bypassAfterClaude[0].summary, /Claude 超额自动锁定/);
+  assert.match(bypassAfterClaude[0].summary, /\+6 轮.*\+\$0\.66/);
+  assert.match(bypassAfterClaude[0].summary, /时间待核实/);
+  const warning = webhooks.find(w => w.kind === 'integrity.lock_bypassed');
+  assert.equal(warning.addedSteps, 6);
+  assert.equal(warning.addedUsd, 0.66);
+  assert.equal(warning.reportedAt, clock);
+  assert.equal(warning.lockedAt, null);
+  assert.doesNotMatch(warning.title + warning.message, /绕过|禁用|删除/);
 
   // 4. Explicit 0% web-only member who consumes Claude gets FULL lock (no lockedPools exemption for Gemini)
   const webSync = await (await req('/api/sync', {

@@ -720,6 +720,8 @@ export const STYLES_BASE = `  :root {
   }
   .range-dates:empty { display: none; }
   .range-dates::before { content: "· "; opacity: 0.7; }
+  .range-dates.split-cycle { white-space: pre; text-align: left; font-size: 10.5px; line-height: 12px; }
+  .range-dates.split-cycle::before { content: none; }
   .range-chev {
     color: var(--muted);
     flex-shrink: 0;
@@ -1622,6 +1624,10 @@ export const STYLES_BASE = `  :root {
     flex-shrink: 0;
   }
   .callout.show { display: flex; }
+  #coverageBanner { flex-direction: column; align-items: stretch; line-height: 1.5; overflow-wrap: anywhere; }
+  #coverageBanner summary { cursor: pointer; font-weight: 600; }
+  #coverageBanner details > div { margin: 6px 0 0 14px; }
+  #coverageBanner details span { display: inline-block; max-width: 100%; }
   .callout.warn-box {
     background: var(--danger-bg);
     border-color: color-mix(in srgb, var(--danger) 30%, var(--hairline));

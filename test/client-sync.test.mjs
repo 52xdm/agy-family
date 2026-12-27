@@ -1758,3 +1758,38 @@ test('#52: throttled Stop stages step-digest watermarks locally, recovers use-an
     'must not poison account-ledger.json excluded totals before runSyncOnce refreshes live CLI login',
   );
 });
+
+test('#58: updating a standalone collector must not install an IDE hook', async t => {
+  const home = profile(t);
+  const stub = new URL('./fixtures/update-stub.mjs', import.meta.url).href;
+  const update = (...extra) => runNode(process.execPath, ['--import', stub, cli, 'update', ...extra], {
+    env: { ...process.env, AGY_TEST_PROFILE: home, HOME: home, USERPROFILE: home },
+  });
+  await runCli(home, '', ['master', 'bind', '--email', 'collector@example.test', '--no-hook', '--no-probe']);
+  assert.doesNotMatch((await update()).stdout, /fixture: hook on/);
+  await runCli(home, '', ['hook', 'on']);
+  assert.match((await update()).stdout, /fixture: hook on/);
+  assert.doesNotMatch((await update('--no-hook')).stdout, /fixture: hook on/);
+});
+
+test('#54: doctor distinguishes concurrent family and personal sessions without exposing source emails or hashes', async t => {
+  const { runFamilyDoctor, formatDoctorReport } = await import('../packages/cli/src/doctor.mjs');
+  const { writeActiveAccountCache } = await import('../packages/core/src/account.mjs');
+  const { writeClientMemberships } = await import('../packages/cli/src/client-state.mjs');
+  const home = profile(t);
+  const now = Date.now();
+  const expectedEmailHash = hashEmailSha256('family54@example.test');
+  const other = hashEmailSha256('private54@example.test');
+  writeClientMemberships(home, { activeId: 'primary', memberships: [
+    { id: 'primary', url: 'https://example.test', token: 'fixture-private', expectedEmailHash, memberId: 'm1' },
+  ] });
+  writeActiveAccountCache(expectedEmailHash, { home, slot: 'desktop', source: 'hook', now });
+  writeActiveAccountCache(other, { home, slot: 'cli', source: 'statusline', now });
+  const report = await runFamilyDoctor({ home, offline: true, now });
+  const [member] = report.checks.find(c => c.id === 'memberships').memberships;
+  assert.deepEqual(member.accountBySource, { desktopApp: 'matched', ide: 'unknown', cli: 'mismatch' });
+  assert.equal(member.accountStatus, 'mixed');
+  assert.match(formatDoctorReport(report), /桌面端.*匹配.*IDE.*待确认.*CLI.*非绑定/);
+  const raw = JSON.stringify(report);
+  for (const item of [expectedEmailHash, other, 'family54@', 'private54@', 'fixture-private']) assert.equal(raw.includes(item), false);
+});

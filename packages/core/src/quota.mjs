@@ -1,7 +1,7 @@
-// Standalone, zero-secret, zero-external-tool subscription quota capture & master sync for agy-family.
+// Subscription quota capture, optional official CLI probes, and master sync.
 // Captures official Antigravity CLI `statusLine` JSON payloads (plan_tier + 5h/weekly remaining_fraction & reset_time)
 // into `~/.config/agy-family/quota-cache.json`, chaining cleanly with any existing user statusLine command.
-// NEVER reads, stores, or transmits Google OAuth tokens or client secrets.
+// Local identity hints can come from credential files. Never include those files in a board payload.
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';

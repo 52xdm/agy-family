@@ -214,7 +214,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
   </section>
 
   <footer class="foot">
-    <span data-i18n="privacyNote">隐私承诺：客户端仅只读扫描本地 SQLite 数值元数据，绝不上传 Prompt、代码、文件路径或 Google 凭据。</span>
+    <span data-i18n="privacyNote">客户端在本机识别账号。看板接收用量、额度及设备与账号校验信息，不接收对话、代码、文件路径或 Google 凭据。</span>
     <span class="foot-right mono">
       <a class="foot-link" id="footerGithubLink" href="https://github.com/xy-tuoren/agy-family" target="_blank" rel="noopener noreferrer">GitHub</a>
       <span aria-hidden="true">·</span>
@@ -227,7 +227,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
 <div class="overlay" id="guideOverlay" role="dialog" aria-modal="true" aria-labelledby="guideModalTitle">
   <div class="modal-card">
     <div class="modal-head">
-      <h2 id="guideModalTitle" data-i18n="guideTitle">30 秒加入家庭组（零隐私泄露）</h2>
+      <h2 id="guideModalTitle" data-i18n="guideTitle">30 秒加入家庭组</h2>
       <button class="btn btn-ghost btn-icon" id="closeGuide" title="Close" aria-label="Close">✕</button>
     </div>
     <div id="guideBody"></div>

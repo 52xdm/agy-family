@@ -24,7 +24,8 @@ export const MAX_FAMILY_MEMBERS = 6;
 // 2026-12-20.1 = one-time Gemini pool watermark/solo calibration for built-in Carbon 3x quotaMultiplier (#50).
 // 2026-12-21.1 = weekly_pool_snapshots table for pre-reset per-pool usage snapshots & inverse rebalancing.
 // 2026-12-25.1 = quota_pool_changes.cycle_floor_at (#60) and member_tokens additional device invites (#57).
-export const SCHEMA_VERSION = '2026-12-25.1';
+// 2026-12-26.1 = earlier hourly observations for mid-hour quota resets (#60).
+export const SCHEMA_VERSION = '2026-12-26.1';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
 export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
 export const DEVICES_BACKFILLED_KEY = 'devices_backfilled_v1';
@@ -83,6 +84,7 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     steps INTEGER NOT NULL DEFAULT 0,
     est_usd REAL NOT NULL DEFAULT 0,
     native_forks_fixed INTEGER NOT NULL DEFAULT 0,
+    quota_checkpoints TEXT,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (member_id, device_id, bucket_hour_ms, source, model)
   )`,
@@ -308,7 +310,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
 });
 
 const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
-  ['usage_buckets', [['native_forks_fixed', 'ALTER TABLE usage_buckets ADD COLUMN native_forks_fixed INTEGER NOT NULL DEFAULT 0']]],
+  ['usage_buckets', [
+    ['native_forks_fixed', 'ALTER TABLE usage_buckets ADD COLUMN native_forks_fixed INTEGER NOT NULL DEFAULT 0'],
+    ['quota_checkpoints', 'ALTER TABLE usage_buckets ADD COLUMN quota_checkpoints TEXT'],
+  ]],
   ['subscription_quotas', quotaMetadataColumns.map(([name, type]) =>
     [name, `ALTER TABLE subscription_quotas ADD COLUMN ${name} ${type}`])],
   [
@@ -462,6 +467,9 @@ export async function ensureSchema(db) {
     }
   }
 
+  // Create this only after upgrading old databases that lacked the column.
+  await db.run('CREATE INDEX IF NOT EXISTS idx_quota_checkpoints_hour ON usage_buckets(bucket_hour_ms) WHERE quota_checkpoints IS NOT NULL');
+
   // One-time backfill of pre-existing device rows & downgrade timestamps into member_devices
   // (guarded by DEVICES_BACKFILLED_KEY so future invite rotations that intentionally clear
   // member_devices are never resurrected on subsequent schema upgrades).
@@ -563,6 +571,9 @@ export async function pruneStaleRecords(
     { sql: 'DELETE FROM quota_solo_samples WHERE detected_at < ?', params: [now - quotaSnapshotsTtlMs] },
     { sql: 'DELETE FROM integrity_events WHERE detected_at < ?', params: [now - integrityEventsTtlMs] },
     { sql: 'DELETE FROM usage_buckets WHERE bucket_hour_ms < ?', params: [now - usageBucketsTtlMs] },
+    // Cover the current week plus the previous week's late-backfill window.
+    { sql: 'UPDATE usage_buckets SET quota_checkpoints = NULL WHERE quota_checkpoints IS NOT NULL AND bucket_hour_ms < ?',
+      params: [now - 15 * DAY_MS] },
   ];
   const weeklySnapStmts = [
     {

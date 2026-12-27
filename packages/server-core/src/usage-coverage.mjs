@@ -1,5 +1,6 @@
 // Each percentage belongs to its own provider reset window. Keep its last change
 // so another device can catch up without chasing identical quota observations.
+import { usageAfterFloor } from './quota-boundary.mjs';
 import { quotaWindowProblem } from '../../core/src/quota-windows.mjs';
 import { ARCHIVED_DEVICE_ID } from './http-utils.mjs';
 
@@ -397,14 +398,14 @@ export function assessQuotaWindows({ quota, changes, devices, members, buckets, 
     const usage = new Map();
     const cycleDevicesByMember = new Map();
     let usd = 0, displayUsd = 0, tokens = 0, steps = 0, matchingActivity = false;
-    for (const b of buckets) {
-      if (!byMember.has(b.member_id) || b.bucket_hour_ms < cycleStartMs || b.bucket_hour_ms > bucketEndMs) continue;
+    for (const row of buckets) {
+      if (!byMember.has(row.member_id) || row.bucket_hour_ms < cycleStartMs || row.bucket_hour_ms > bucketEndMs) continue;
+      const b = usageAfterFloor(row, cycleFloorAt);
+      if (!b) continue;
       if (b.updated_at != null && Number.isFinite(Number(b.updated_at))) {
         const bUpd = Number(b.updated_at);
         if (isFullResetless && b.bucket_hour_ms === idleFloorMs) {
           if ((expiredResetAt > 0 && bUpd <= expiredResetAt) || (obsTs > expiredResetAt && bUpd < obsTs)) continue;
-        } else if (cycleFloorAt > 0 && b.bucket_hour_ms === cycleFloorHourMs && bUpd <= cycleFloorAt) {
-          continue;
         }
       }
       if (b.device_id && b.device_id !== ARCHIVED_DEVICE_ID) {

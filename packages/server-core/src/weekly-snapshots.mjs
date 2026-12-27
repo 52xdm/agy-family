@@ -2,6 +2,7 @@
 // inverse fair-use quota rebalancing (mean-reversion carryover with floor).
 // IMPORTANT: Keep free of `node:*` imports so Cloudflare Workers bundles cleanly.
 
+import { usageAfterFloor } from './quota-boundary.mjs';
 import { normalizeModelName } from '../../core/src/protobuf.mjs';
 import { ARCHIVED_DEVICE_ID, runBatchedWrites } from './http-utils.mjs';
 import {
@@ -530,15 +531,12 @@ function aggregatePoolBucketsInWindow({
       ? Math.floor(strictResetCapMs / HOUR_MS) * HOUR_MS
       : null;
 
-  for (const b of buckets || []) {
-    if (!b || !b.member_id) continue;
-    if (memberIdSet && !memberIdSet.has(b.member_id)) continue;
-    const h = Number(b.bucket_hour_ms);
+  for (const row of buckets || []) {
+    if (!row?.member_id || (memberIdSet && !memberIdSet.has(row.member_id))) continue;
+    const h = Number(row.bucket_hour_ms);
     if (!Number.isFinite(h) || h < startHourFloor) continue;
-    if (hasMidHourStartFloor && h === startHourFloor) {
-      const upd = Number(b.updated_at);
-      if (Number.isFinite(upd) && upd <= startMs) continue;
-    }
+    const b = hasMidHourStartFloor ? usageAfterFloor(row, startMs) : row;
+    if (!b) continue;
     if (resetHourFloor != null) {
       if (h > resetHourFloor) continue;
       // When resetAt sits mid-hour (e.g. 14:37), Week 2's cycleStartMs floors to 14:00; only keep
@@ -1576,7 +1574,7 @@ export function buildAdminQuotaHistory({
       available: true,
       kind: 'current',
       isRelativeOnly: false,
-      cycleStartMs: Number(poolInfo.cycleStartMs) || null,
+      cycleStartMs: Number(poolInfo.cycleFloorAt) || Number(poolInfo.cycleStartMs) || null,
       cycleResetAt: Number(poolInfo.resetAt) || null,
       sealedAt: null,
       remainingPct: roundPct(Number(poolInfo.remainingPct) || 0),

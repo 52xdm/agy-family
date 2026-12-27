@@ -1,5 +1,6 @@
 // Family board aggregation, member drill-down payloads, offline member alerts, and CSV export.
 
+import { quotaCheckpointColumn } from '../quota-boundary.mjs';
 import { estimateCacheSavedUsd, isKnownModelRate } from '../../../core/src/pricing.mjs';
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
 import { normalizeUsageSource, USAGE_SOURCES } from '../../../core/src/usage-sources.mjs';
@@ -11,8 +12,7 @@ import { deviceCoverageSql } from '../usage-coverage.mjs';
 import { sendDedupedAlert } from '../webhooks.mjs';
 import {
   buildPublicQuotaMultipliersSummary,
-  computeBucketCostParts,
-  computeBucketUsdServer,
+  createBucketPricer,
   DAY_MS,
   formatBoardEmail,
   formatBoardIp,
@@ -208,7 +208,7 @@ export async function buildBoardPayload(
       sql: 'SELECT id, name, role, color, quota_pct, quota_pct_gemini, quota_pct_3p, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_reason, lock_until, locked_at FROM members WHERE active = 1 ORDER BY created_at ASC',
     },
     {
-      sql: 'SELECT member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
+      sql: `SELECT member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at, ${quotaCheckpointColumn} FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?`,
       params: [queryStart, queryEnd],
     },
     {
@@ -365,11 +365,13 @@ export async function buildBoardPayload(
     slot._members.set(memberObj.id, prev);
   };
 
+  const price = createBucketPricer(settings);
   const bucketsByMember = new Map();
   let liveTodayTotalUsd = 0;
   const liveTodayUsdByMember = new Map();
 
   for (const b of buckets || []) {
+    let liveParts;
     const memberObj = byMember.get(b.member_id) || null;
     if (memberObj) {
       let mBuckets = bucketsByMember.get(b.member_id);
@@ -379,7 +381,8 @@ export async function buildBoardPayload(
       }
       mBuckets.push(b);
       if (b.bucket_hour_ms >= todayStartMs && b.bucket_hour_ms <= now) {
-        const liveUsd = computeBucketUsdServer(b, settings);
+        liveParts = price(b);
+        const liveUsd = liveParts.usd;
         liveTodayTotalUsd += liveUsd;
         liveTodayUsdByMember.set(b.member_id, (liveTodayUsdByMember.get(b.member_id) || 0) + liveUsd);
       }
@@ -400,7 +403,7 @@ export async function buildBoardPayload(
     const cached = Number(b.cache_read_tokens) || 0;
     const thinking = Number(b.thinking_tokens) || 0;
     const tok = inp + out + cached;
-    const parts = computeBucketCostParts(b, settings);
+    const parts = liveParts || price(b);
     const usd = parts.usd;
     const steps = Number(b.steps) || 0;
     const modName = normalizeModelName(b.model);
@@ -1032,7 +1035,7 @@ export async function buildMemberDetailPayload(
     },
     { sql: 'SELECT * FROM subscription_quotas', optional: true },
     {
-      sql: 'SELECT member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
+      sql: `SELECT member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at, ${quotaCheckpointColumn} FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?`,
       params: [earliestGroupWin, latestGroupWin],
     },
     { sql: deviceCoverageSql, optional: true },
@@ -1073,6 +1076,7 @@ export async function buildMemberDetailPayload(
   const poolTotalCredits = masterSubscriptionQuota.configured ? 0 : Math.max(0, Number(settings.poolTotalCredits) || 0);
   const creditsPerUsd = Math.max(1, Number(settings.creditsPerUsd) || 100);
 
+  const price = createBucketPricer(settings);
   const memberAllRows = groupRows.filter((r) => r.member_id === member.id);
   const caps = computeMemberCapsFromBuckets(memberAllRows, member, settings, now);
 
@@ -1084,7 +1088,7 @@ export async function buildMemberDetailPayload(
   let groupPeriodUsd = 0;
   for (const gr of groupRows || []) {
     if (!activeIdSet.has(gr.member_id)) continue;
-    const u = computeBucketUsdServer(gr, settings);
+    const u = price(gr).usd;
     if (gr.bucket_hour_ms >= todayWin.startMs) groupTodayUsd += u;
     if (gr.bucket_hour_ms >= weeklyWin.startMs) groupWeeklyUsd += u;
     if (gr.bucket_hour_ms >= cycleWin.startMs) groupCycleUsd += u;
@@ -1148,7 +1152,7 @@ export async function buildMemberDetailPayload(
     const cached = Number(b.cache_read_tokens) || 0;
     const thinking = Number(b.thinking_tokens) || 0;
     const tok = inp + out + cached;
-    const parts = computeBucketCostParts(b, settings);
+    const parts = price(b);
     const usd = parts.usd;
     const steps = Number(b.steps) || 0;
     const modName = normalizeModelName(b.model);

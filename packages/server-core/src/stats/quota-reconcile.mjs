@@ -3,10 +3,11 @@
 
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
 import { QUOTA_STALE_MS, QUOTA_WINDOWS, normalizeQuotaSource } from '../../../core/src/quota-windows.mjs';
+import { usageAfterFloor } from '../quota-boundary.mjs';
 import { runBatchRead } from '../http-utils.mjs';
 import { assessQuotaWindows, previousWeeklyRate } from '../usage-coverage.mjs';
 import { normalizeUnlimitedQuotaPools } from './caps-lock.mjs';
-import { computeBucketCostParts, DAY_MS, HOUR_MS, roundPct, roundQuotaDisplayPct, roundUsd } from './pricing-format.mjs';
+import { createBucketPricer, DAY_MS, HOUR_MS, roundPct, roundQuotaDisplayPct, roundUsd } from './pricing-format.mjs';
 
 const QUOTA_EPOCH_SENTINEL_MS = 86_400_000;
 
@@ -1175,9 +1176,11 @@ function computePoolUnattributedPct({
     const { startAt, startHour, endAt } = parseSnapshotWindowMs(snap);
     let windowHasActivity = false;
     let windowUsd = 0;
-    for (const b of buckets || []) {
-      if (!memberIdSet.has(b.member_id)) continue;
-      if (b.bucket_hour_ms < startHour || b.bucket_hour_ms > endAt) continue;
+    for (const row of buckets || []) {
+      if (!memberIdSet.has(row.member_id)) continue;
+      if (row.bucket_hour_ms < startHour || row.bucket_hour_ms > endAt) continue;
+      const b = usageAfterFloor(row, info.cycleFloorAt);
+      if (!b) continue;
       if (
         b.bucket_hour_ms === startHour &&
         b.updated_at != null &&
@@ -1300,9 +1303,14 @@ export function computeSubscriptionQuotaAllocation({
   // Unlimited pools still report usage but never judge a member over / warn, so they never limit, alert or lock.
   const unlimitedPools = new Set(normalizeUnlimitedQuotaPools(settings.unlimitedQuotaPools));
   const poolKeyByWindow = { 'gemini-weekly': 'gemini', '3p-weekly': 'thirdParty' };
-  const classifyModel = (model) => classifyQuotaPoolForModel(normalizeModelName(model));
-  const costOf = (b) => computeBucketCostParts(b, settings).rawQuotaWeightUsd;
-  const displayCostOf = (b) => computeBucketCostParts(b, settings).usd;
+  const modelPools = new Map();
+  const classifyModel = model => {
+    if (!modelPools.has(model)) modelPools.set(model, classifyQuotaPoolForModel(normalizeModelName(model)));
+    return modelPools.get(model);
+  };
+  const price = createBucketPricer(settings);
+  const costOf = b => price(b).rawQuotaWeightUsd;
+  const displayCostOf = b => price(b).usd;
   const planTier = masterSubscriptionQuota?.planTier || '';
   const isUltraTier = /\bultra\b/i.test(String(planTier));
   const windows = assessQuotaWindows({ quota: masterSubscriptionQuota, changes, devices, members, buckets, now, quotasByPool: poolQuotas,

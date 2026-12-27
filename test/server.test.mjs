@@ -9720,6 +9720,15 @@ test('Issue #57: additional device invite authenticates second device under same
   assert.equal(aliceRow.steps, 5);
   assert.equal(aliceRow.recentDevices.length, 2);
 
+  // Concurrent invites must never push the oldest device out of the 16 extra-token slots.
+  const invite = () => req(`/api/admin/members/${alice.member.id}/device-invite`, {
+    method: 'POST', headers: adminHeaders, body: {},
+  });
+  for (let n = 1; n < 15; n++) assert.equal((await invite()).status, 201);
+  const pair = await Promise.all([invite(), invite()]);
+  assert.deepEqual(pair.map(r => r.status).sort(), [201, 409]);
+  assert.equal((await req('/api/member/status', { headers: { Authorization: `Bearer ${addDev.token}` } })).status, 200);
+
   // Rotating Alice's invite revokes BOTH original AND additional device tokens!
   const rot = await (await req(`/api/admin/members/${alice.member.id}/rotate`, { method: 'POST', headers: adminHeaders })).json();
   assert.equal((await req('/api/sync', { method: 'POST', headers: { Authorization: `Bearer ${alice.token}` }, body: { deviceId: 'home_pc', buckets: [] } })).status, 401);

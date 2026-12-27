@@ -1,6 +1,7 @@
 // Quota anomaly detection, session watermark auditing, solo-rate sampling,
 // and deduped member/master threshold alerts.
 
+import { quotaCheckpointColumn, usageAfterFloor } from './quota-boundary.mjs';
 import { normalizeModelName } from '../../core/src/protobuf.mjs';
 import { quotaWindowProblem } from '../../core/src/quota-windows.mjs';
 import { randomId } from './crypto.mjs';
@@ -411,18 +412,18 @@ export async function maybeRecordSoloQuotaSamples({
     const cycleRows = canReusePreloaded
       ? preloadedBuckets.filter((r) => r.bucket_hour_ms >= cycleStartMs && r.bucket_hour_ms <= now + HOUR_MS)
       : (await db.all(
-          'SELECT member_id, bucket_hour_ms, model, input_tokens, output_tokens, cache_read_tokens, steps, est_usd, updated_at FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
+          `SELECT member_id, bucket_hour_ms, model, input_tokens, output_tokens, cache_read_tokens, steps, est_usd, updated_at, ${quotaCheckpointColumn} FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?`,
           [cycleStartMs, now + HOUR_MS],
         )) || [];
     const curTotals = {};
-    for (const r of cycleRows) {
-      if (!activeIdSet.has(r.member_id)) continue;
+    for (const row of cycleRows) {
+      if (!activeIdSet.has(row.member_id)) continue;
+      const r = usageAfterFloor(row, poolFloorAt);
+      if (!r) continue;
       if (r.updated_at != null && Number.isFinite(Number(r.updated_at))) {
         const rUpd = Number(r.updated_at);
         if (isFullResetless && r.bucket_hour_ms === idleFloorMs) {
           if ((expiredResetAt > 0 && rUpd <= expiredResetAt) || (obsTs > expiredResetAt && rUpd < obsTs)) continue;
-        } else if (poolFloorAt > 0 && r.bucket_hour_ms === poolFloorHourMs && rUpd <= poolFloorAt) {
-          continue;
         }
       }
       if (classifyQuotaPoolForModel(normalizeModelName(r.model)) !== p.key) continue;
@@ -829,14 +830,16 @@ export async function maybeDetectUnattributedQuotaDrop({
                 Number(r.bucket_hour_ms) >= windowStart - 2 * 3_600_000,
             )
           : (await db.all(
-              'SELECT member_id, model, input_tokens, output_tokens, cache_read_tokens, est_usd FROM usage_buckets WHERE updated_at > ? AND updated_at != ? AND bucket_hour_ms >= ?',
+              `SELECT member_id, bucket_hour_ms, model, input_tokens, output_tokens, cache_read_tokens, est_usd, updated_at, ${quotaCheckpointColumn} FROM usage_buckets WHERE updated_at > ? AND updated_at != ? AND bucket_hour_ms >= ?`,
               [windowStart, prevUpd || prevObs, windowStart - 2 * 3_600_000],
             )) || [];
         const reportedByMember = new Map();
         let poolWindowUsd = 0;
-        for (const r of recentRows) {
-          if (!activeIdSet.has(r.member_id)) continue;
-          if (classifyQuotaPoolForModel(normalizeModelName(r.model)) !== p.key) continue;
+        for (const row of recentRows) {
+          if (!activeIdSet.has(row.member_id)) continue;
+          if (classifyQuotaPoolForModel(normalizeModelName(row.model)) !== p.key) continue;
+          const r = usageAfterFloor(row, cycleFloorByPool?.[p.key]);
+          if (!r) continue;
           const usd = computeBucketQuotaWeightUsdServer(r, settings);
           poolWindowUsd += usd;
           reportedByMember.set(r.member_id, (reportedByMember.get(r.member_id) || 0) + usd);
@@ -933,25 +936,17 @@ export async function maybeDetectUnattributedQuotaDrop({
         const cycleRows = canReuseCycle
           ? preloadedBuckets.filter((r) => r.bucket_hour_ms >= cycleStartMs && r.bucket_hour_ms <= now + HOUR_MS)
           : (await db.all(
-              'SELECT member_id, bucket_hour_ms, model, input_tokens, output_tokens, cache_read_tokens, est_usd, updated_at FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?',
+              `SELECT member_id, bucket_hour_ms, model, input_tokens, output_tokens, cache_read_tokens, est_usd, updated_at, ${quotaCheckpointColumn} FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms <= ?`,
               [cycleStartMs, now + HOUR_MS],
             )) || [];
         const reportedByMember = new Map();
         const otherPoolReportedByMember = new Map();
         let cyclePoolUsd = 0;
-        for (const r of cycleRows) {
-          if (!activeIdSet.has(r.member_id)) continue;
-          const bucketPool = classifyQuotaPoolForModel(normalizeModelName(r.model));
-          if (
-            bucketPool === p.key &&
-            poolFloorAt > 0 &&
-            r.bucket_hour_ms === poolFloorHourMs &&
-            r.updated_at != null &&
-            Number.isFinite(Number(r.updated_at)) &&
-            Number(r.updated_at) <= poolFloorAt
-          ) {
-            continue;
-          }
+        for (const row of cycleRows) {
+          if (!activeIdSet.has(row.member_id)) continue;
+          const bucketPool = classifyQuotaPoolForModel(normalizeModelName(row.model));
+          const r = usageAfterFloor(row, poolFloorAt);
+          if (!r) continue;
           const usd = computeBucketQuotaWeightUsdServer(r, settings);
           if (bucketPool === p.key) {
             cyclePoolUsd += usd;

@@ -92,7 +92,7 @@ export function diffSyncBuckets(buckets, syncedHashes = null, { fullSync = false
 // Supply numeric counters only for fully attributable hours. A desktop hour
 // may combine two independently filtered surfaces. Never expose local digests.
 function describeNativeForks(scan, attr, raw, buckets, { sinceMs, now, memberUsageSinceMs }) {
-  if (!scan.complete || attr.hasMismatchSource || !['verified', 'unbound'].includes(attr.accountStatus)) return;
+  if (!scan.complete || attr.hasMismatchSource || attr.hasDeferredUnknown || !['verified', 'unbound'].includes(attr.accountStatus)) return;
   const report = { removedSteps: 0, removedTokens: 0, affected: 0 };
   const copies = scan.nativeCopies || [];
   if (!copies.length) return report;
@@ -269,6 +269,8 @@ export async function buildSyncPayload({
     syncedHashes,
     ledger: accountLedger,
     multiGroup: effectiveMultiGroup,
+    cliStatusAt: detected.cliStatusAt,
+    entries: scan.entries,
     now: postScanNow,
   });
 
@@ -297,7 +299,7 @@ export async function buildSyncPayload({
   // When bound mode excludes Orca (default, trustHostedSources off), drop prior Orca entries
   // so old mixed totals cannot carry into later mismatch and delta syncs.
   if (cleanExpected && !trustHostedSources) {
-    for (const map of [nextSyncedHashes, attr.nextLedger.lastRaw, attr.nextLedger.excluded]) {
+    for (const map of [nextSyncedHashes, attr.nextLedger.lastRaw, attr.nextLedger.excluded, attr.nextLedger.unknown || {}]) {
       for (const key of Object.keys(map)) if (key.split('|', 2)[1] === 'orca') delete map[key];
     }
   }
@@ -404,6 +406,7 @@ export async function buildSyncPayload({
       changedBuckets: diff.changedBuckets,
       deltaSaved: Math.max(0, diff.totalBuckets - diff.changedBuckets),
       accountStatus: effectiveStatus,
+      deferredUnknown: attr.hasDeferredUnknown,
       pausedByMismatch: attr.pausedByMismatch && diff.buckets.length === 0,
       skippedHostedDbs: Number(scan.skippedHostedDbs) || 0,
       skippedHostedSources: Array.isArray(scan.skippedHostedSources) ? scan.skippedHostedSources : [],

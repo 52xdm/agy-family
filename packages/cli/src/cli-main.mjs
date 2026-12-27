@@ -347,10 +347,10 @@ Join a Family Group (Member — supports multiple bound family groups on one dev
                                                 Opt in/out of unverified hosted stores (Orca/T3/ACP) under bound-account mode (enable only if Orca uses your family account exclusively)
   agy-family status [--period today|7d|cycle|30d] [--group <name|index>] [--url <url>] [--view-key <key>]
                                                 View your quota progress and family leaderboard
-  agy-family audit [group]                      Inspect the exact last transmitted JSON payload
+  agy-family audit [group]                      Inspect the last saved member sync payload
   agy-family pricing [sync]                     View or sync 3-tier model pricing cache (models.dev / litellm)
   agy-family hook [on|off|status]               Manage Antigravity IDE + CLI /family command & Stop auto-sync hook
-  agy-family update [--server]                  Upgrade agy-family CLI to latest & refresh hooks/skill (--server also upgrades cloud board)
+  agy-family update [--server] [--no-hook]      Upgrade CLI and refresh enabled hooks unless skipped (--server also upgrades cloud board)
   agy-family leave [group|--all]                Disconnect one or all joined family groups and delete local invite token(s)
   agy-family uninstall                          Remove hook, /family skill, and local credentials
 
@@ -359,7 +359,7 @@ Host Your Own Board (Family Manager — supports multiple family groups):
                                                 Interactive first-time wizard or one-command upgrade on Cloudflare Workers + D1 (free tier)
   agy-family host [show|ls|use <group>|link|unlink [group]]
                                                 List, switch, link, or unlink hosted family group boards on this machine
-  agy-family master bind [--group <group>] [--email <gmail>] [--force] [--no-hook]
+  agy-family master bind [--group <group>] [--email <gmail>] [--force] [--no-hook] [--no-probe]
                                                 Bind the master and enable IDE turn / CLI statusLine capture (per hosted board)
   agy-family master sync [--group <group>|--all] [--refresh|--no-probe]
                                                 Refresh active bound board's quota (or explicit --group / --all); --no-probe sends cache only
@@ -371,8 +371,9 @@ Host Your Own Board (Family Manager — supports multiple family groups):
   agy-family backup [--out file.sqlite] [--db path | --url <url> --admin-key <key>]
                                                 Create a consistent WAL-safe SQLite snapshot locally or from a self-hosted server
 
-Privacy guarantee:
-  Only read-only numeric SQLite metadata (hour bucket, model, token counts, est. USD) is scanned.
+Privacy:
+  Account checks may read identity data from local credentials. Quota checks can invoke the official agy CLI.
+  The board receives hourly usage, device and account verification metadata, and available quota readings.
   Prompts, replies, code, file paths, and Google credentials are never uploaded to the board.`);
 }
 
@@ -703,6 +704,8 @@ async function runMasterQuotaSync({
   return res;
 }
 
+const deferredUsageNotice = 'Some usage could not be attributed and was excluded. Check the account on that client before continuing.';
+
 function hostedSkipNotice(stats) {
   const sources = stats.skippedHostedSources;
   const hasOrca = sources.includes('orca');
@@ -809,6 +812,7 @@ async function uploadUsage({
     console.error(
       `\n[dry-run] Scanned ${scan.scannedDbs} updated + ${scan.cachedDbs} cached DBs -> ${payload.buckets.length} hourly buckets (account: ${stats.accountStatus}, nothing sent).`,
     );
+    if (stats.deferredUnknown) console.error(deferredUsageNotice);
     if (stats.skippedHostedDbs > 0) {
       console.error(hostedSkipNotice(stats));
     }
@@ -929,6 +933,7 @@ async function uploadUsage({
     console.log(
       `${logPrefix}✓ Synced ${res.acceptedBuckets}/${stats.totalBuckets} buckets (${payload.syncMode}) as "${m.name || cfg.memberName || 'member'}"${acctNote} · ${quotaSummary}`,
     );
+    if (stats.deferredUnknown) console.log(logPrefix + deferredUsageNotice);
     if (stats.skippedHostedDbs > 0) {
       console.log(logPrefix + hostedSkipNotice(stats));
     }
@@ -1406,7 +1411,7 @@ async function main() {
     !(cmd === 'sync' && args.includes('--dry-run')) &&
     !args.includes('--no-probe') &&
     !(cmd === 'master' && ['unlink', 'clear', 'remove'].includes(String(args[1] || '').toLowerCase())) &&
-    !['join', 'leave', 'uninstall', 'hook', 'update', 'upgrade', 'doctor', 'help', '--help', '-h', '--version', '-v'].includes(cmd) &&
+    !['audit', 'join', 'leave', 'uninstall', 'hook', 'update', 'upgrade', 'doctor', 'help', '--help', '-h', '--version', '-v'].includes(cmd) &&
     cmd !== 'hook-run'
   ) {
     try {
@@ -2515,6 +2520,8 @@ async function main() {
       return;
     }
 
+    // Headless collectors and deliberately disabled clients should stay that way.
+    const refreshHooks = !args.includes('--no-hook') && inspectAntigravityIntegration({ home }).hookEnabled;
     const npmEnv = {
       ...process.env,
       PATH: `${dirname(process.execPath)}${isWin ? ';' : ':'}${process.env.PATH || ''}`,
@@ -2546,7 +2553,8 @@ async function main() {
           ...(installRes.error?.message ? { error: String(installRes.error.message) } : {}),
         });
         if (!fromHook) {
-          console.error('✗ Failed to upgrade agy-family via npm. Try running manually:\n  npm i -g agy-family@latest && agy-family hook on');
+          console.error('✗ Failed to upgrade agy-family via npm. Try running manually:\n  npm i -g agy-family@latest' +
+            (refreshHooks ? ' && agy-family hook on' : ''));
         }
         process.exitCode = installRes.status || 1;
         return;
@@ -2563,15 +2571,17 @@ async function main() {
         }
       } catch {}
 
-      console.log('\nRefreshing Antigravity hooks & /family skill...');
-      const hookRes = spawnSync(process.execPath, [targetCliPath, 'hook', 'on'], {
-        stdio: 'inherit',
-        windowsHide: true,
-        env: npmEnv,
-      });
-      if (hookRes.status !== 0) {
-        installAntigravityIntegration({ executable: process.execPath, cliPath: targetCliPath });
-        installStatusLineTap({ executable: process.execPath, cliPath: targetCliPath });
+      if (refreshHooks) {
+        console.log('\nRefreshing Antigravity hooks & /family skill...');
+        const hookRes = spawnSync(process.execPath, [targetCliPath, 'hook', 'on'], {
+          stdio: 'inherit',
+          windowsHide: true,
+          env: npmEnv,
+        });
+        if (hookRes.status !== 0) {
+          installAntigravityIntegration({ executable: process.execPath, cliPath: targetCliPath });
+          installStatusLineTap({ executable: process.execPath, cliPath: targetCliPath });
+        }
       }
 
       let toVersion = CLI_VERSION;
@@ -2619,7 +2629,7 @@ async function main() {
       } else if (hosted && !fromHook) {
         console.log('\nℹ Tip: To also upgrade your hosted cloud board, run "agy-family deploy" (or "agy-family update --server").');
       }
-      console.log('✓ agy-family CLI & hooks are up to date.');
+      console.log(refreshHooks ? '✓ agy-family CLI & hooks are up to date.' : '✓ agy-family CLI is up to date. Hooks unchanged.');
     } finally {
       try {
         const curLock = readJsonSafe(lockPath);
@@ -3506,7 +3516,9 @@ async function main() {
       console.log('  Local account : ' + [localNow.maskedEmail, localNow.source, match].filter(Boolean).join(' · '));
     }
     const hook = inspectAntigravityIntegration();
-    console.log(`  IDE Stop      : ${hook.hookEnabled ? 'enabled' : 'inactive (run "agy-family hook on")'}`);
+    const headless = Boolean(mCfg && !memberships.length && !hook.hookInstalled && !tapStatus.installed);
+    const stopHint = headless ? 'inactive (standalone master)' : 'inactive (run "agy-family hook on")';
+    console.log(`  IDE Stop      : ${hook.hookEnabled ? 'enabled' : stopHint}`);
     console.log(`  CLI statusLine: ${tapStatus.installed ? (tapStatus.chained ? 'active (chained)' : 'active') : 'inactive'}`);
     if (expectedEmailHash) {
       const local = extractLocalSubscriptionQuota({ expectedEmailHash });

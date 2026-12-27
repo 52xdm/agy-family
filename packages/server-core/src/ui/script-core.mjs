@@ -36,7 +36,7 @@ const I18N = {
     modelTitle: '模型使用占比', modelSub: '三级缓存定价 · 金额仅作参考',
     pricingTierLbl: '模型参考单价与额度倍率（自定义 / models.dev / 内置）',
     syncPricingBtn: '同步最新定价',
-    privacyNote: '隐私承诺：客户端仅只读扫描本地 SQLite 数值元数据，绝不上传 Prompt、代码、文件路径或 Google 凭据。',
+    privacyNote: '客户端在本机识别账号。看板接收用量、额度及设备与账号校验信息，不接收对话、代码、文件路径或 Google 凭据。',
     ok: '份额内', warn: '略超份额', over: '超出份额', online: '在线', idle: '闲置', offline: '离线', never: '尚未同步',
     adminPanel: '家庭组管理', unlockHead: '解锁家庭组管理控制台',
     adminKeyLbl: '输入部署时生成的管理员密钥 (AGY_FAMILY_ADMIN_KEY)', unlock: '解锁控制台',
@@ -102,7 +102,7 @@ const I18N = {
     cycleFloorOptGemini: 'Gemini 周池', cycleFloorOptClaude: 'Claude 周池', cycleFloorOptAll: 'Gemini + Claude 双池',
     saveCycleFloorBtn: '设为本轮起点', setCycleFloorNowBtn: '从现在起算', clearCycleFloorBtn: '恢复默认周期',
     copyInvite: '复制邀请码', copied: '已复制', pausedTag: '已停用',
-    guideTitle: '30 秒加入家庭组（零隐私泄露）',
+    guideTitle: '30 秒加入家庭组',
   },
   en: {
     today: 'Today', week: '7 days', cycle: 'Cycle', days30: '30 days',
@@ -116,7 +116,7 @@ const I18N = {
     modelTitle: 'Model usage share', modelSub: '3-tier pricing · USD as ref',
     pricingTierLbl: 'Model reference pricing & quota multipliers',
     syncPricingBtn: 'Sync live pricing',
-    privacyNote: 'Privacy guarantee: clients read only numeric SQLite stats — zero prompts, code, paths, or Google tokens leave your device.',
+    privacyNote: 'The board receives usage, quota, device and account verification data. Chats, code, file paths and Google credentials stay off the board.',
     ok: 'Balanced', warn: 'Above share', over: 'Over share', online: 'Online', idle: 'Idle', offline: 'Offline', never: 'No sync yet',
     adminPanel: 'Family manager', unlockHead: 'Unlock Family Group Console',
     adminKeyLbl: 'Enter your manager secret (AGY_FAMILY_ADMIN_KEY)', unlock: 'Unlock console',
@@ -875,7 +875,7 @@ function renderGuideBody() {
           '<strong>当前版本与一键升级</strong>' +
           '<span class="ntag ntag-good mono">v' + esc(curVer) + '</span>' +
         '</div>' +
-        '<div style="color:var(--body);margin-top:6px;line-height:1.6">已加入的成员无需重新填邀请码，终端运行一行命令即可升级到最新版并自动刷新 <code>/family</code> 钩子与额度采集：</div>' +
+        '<div style="color:var(--body);margin-top:6px;line-height:1.6">运行以下命令即可升级并刷新已启用的 <code>/family</code> 钩子。已加入的成员无需重新填写邀请码。</div>' +
         '<div style="display:flex;align-items:center;gap:8px;margin-top:8px">' +
           '<div class="code-block mono" style="flex:1;margin:0">' + esc(upgradeCmd) + '</div>' +
           '<button type="button" class="btn" id="copyUpgradeCmdBtn" style="flex-shrink:0">复制</button>' +
@@ -886,8 +886,8 @@ function renderGuideBody() {
       '<div style="color:var(--body);margin-top:6px;line-height:1.6">复制家庭组管理员发来的 1 行命令在终端执行（需 Node.js ≥ 22.13），即可同时托管本机 <strong>Antigravity 桌面版 IDE + agy CLI</strong>，开启对话级自动同步并全局注册 <code>/family</code> 零 Token 指令：</div>' +
       '<div class="code-block mono">npm i -g agy-family &amp;&amp; agy-family join "agyfam://join?d=..."</div>' +
       '<div style="color:var(--muted);font-size:11.5px;margin-top:6px">在桌面 IDE 或 CLI 对话框随时输入 <code>/family</code>、<code>/family 7d</code>、<code>/family open</code>、<code>/family sync</code>、<code>/family audit</code>（0 Token 消耗）。</div></div>' +
-      '<div class="guide-card"><strong>隐私承诺与非家庭组号自动免计</strong>' +
-      '<div style="color:var(--body);margin-top:6px;line-height:1.6">仅只读扫描本机对话的数值统计（按小时汇总 / 模型 / Token 计数），<strong>绝不上传 Prompt、代码、路径或 Google 凭据</strong>；若管理员绑定了家庭组邮箱 <code>SHA-256</code> 指纹，切到个人/工作号期间产生的用量会自动排除免计。</div></div>';
+      '<div class="guide-card"><strong>账号识别与隐私</strong>' +
+      '<div style="color:var(--body);margin-top:6px;line-height:1.6">客户端可能从本机凭据中读取身份信息，查询额度时可能调用官方 <code>agy</code>。绑定家庭邮箱后，会排除已识别的其他账号用量。<strong>对话、代码、文件路径和 Google 凭据不会上传到看板。</strong>用 <code>agy-family sync --dry-run</code> 可预览上报内容。</div></div>';
   } else {
     el.innerHTML =
       '<div class="guide-card">' +
@@ -895,7 +895,7 @@ function renderGuideBody() {
           '<strong>Current Version &amp; One-Command Upgrade</strong>' +
           '<span class="ntag ntag-good mono">v' + esc(curVer) + '</span>' +
         '</div>' +
-        '<div style="color:var(--body);margin-top:6px;line-height:1.6">Existing members keep their credentials and do not need to re-join. Run one command to upgrade and automatically refresh <code>/family</code> hooks &amp; quota sync:</div>' +
+        '<div style="color:var(--body);margin-top:6px;line-height:1.6">Run this command to upgrade and refresh enabled <code>/family</code> hooks. Existing members keep their credentials.</div>' +
         '<div style="display:flex;align-items:center;gap:8px;margin-top:8px">' +
           '<div class="code-block mono" style="flex:1;margin:0">' + esc(upgradeCmd) + '</div>' +
           '<button type="button" class="btn" id="copyUpgradeCmdBtn" style="flex-shrink:0">Copy</button>' +
@@ -906,8 +906,8 @@ function renderGuideBody() {
       '<div style="color:var(--body);margin-top:6px;line-height:1.6">Run the 1-line command from your family manager (requires Node.js ≥ 22.13) to cover both <strong>Antigravity Desktop IDE and agy CLI</strong>, enable per-turn delta sync, and register <code>/family</code> everywhere:</div>' +
       '<div class="code-block mono">npm i -g agy-family &amp;&amp; agy-family join "agyfam://join?d=..."</div>' +
       '<div style="color:var(--muted);font-size:11.5px;margin-top:6px">Type <code>/family</code>, <code>/family 7d</code>, <code>/family open</code>, <code>/family sync</code>, or <code>/family audit</code> anytime in IDE or CLI with 0 tokens.</div></div>' +
-      '<div class="guide-card"><strong>Privacy &amp; Non-Family Account Auto-Skip</strong>' +
-      '<div style="color:var(--body);margin-top:6px;line-height:1.6">Scans only local read-only SQLite numeric stats — never prompts, code, paths, or credentials. When a family email SHA-256 is bound, switching to any other Google account automatically skips non-family usage.</div></div>';
+      '<div class="guide-card"><strong>Account checks and privacy</strong>' +
+      '<div style="color:var(--body);margin-top:6px;line-height:1.6">The client may read identity information from local credentials and run the official <code>agy</code> CLI to check quota. Binding a family email excludes usage identified as belonging to other accounts. <strong>Chats, code, file paths and Google credentials stay off the board.</strong> Preview a sync with <code>agy-family sync --dry-run</code>.</div></div>';
   }
   document.getElementById('copyUpgradeCmdBtn')?.addEventListener('click', async () => {
     try {

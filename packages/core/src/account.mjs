@@ -12,6 +12,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { toHourBucketMs } from './buckets.mjs';
 import { estimateUsageUsd } from './pricing.mjs';
 import { writeJsonAtomic } from './fs-json.mjs';
 import { loadSqliteAsync, loadSqliteSync } from './quiet-sqlite-warning.mjs';
@@ -777,6 +778,7 @@ export async function detectLocalActiveAccountHash({
     emailHash: primaryHash,
     source: primarySource,
     cliSource,
+    cliStatusAt: cliSource === 'statusline' && resolvedCli === cliHash ? cliInfo.observedAt : null,
     bySource: {
       desktop: resolvedDesktop,
       desktopApp: resolvedDesktopApp,
@@ -795,6 +797,17 @@ function makeRawSnap(b) {
     think: Math.max(0, Math.round(Number(b.thinkingTokens) || 0)),
     steps: Math.max(0, Math.round(Number(b.steps) || 0)),
   };
+}
+
+const usageCounters = ['in', 'out', 'cache', 'think', 'steps'];
+const emptySnap = { in: 0, out: 0, cache: 0, think: 0, steps: 0 };
+
+function excludeGrowth(excluded, previous, observed) {
+  const result = {};
+  for (const field of usageCounters) {
+    result[field] = (excluded?.[field] || 0) + Math.max(0, observed[field] - previous[field]);
+  }
+  return result;
 }
 
 function parseFingerprintSnap(fp) {
@@ -875,6 +888,8 @@ export function applyAccountAttributionFilter(
     syncedHashes = null,
     ledger = null,
     multiGroup = false,
+    cliStatusAt = null,
+    entries = [],
     now = Date.now(),
   } = {},
 ) {
@@ -905,7 +920,20 @@ export function applyAccountAttributionFilter(
 
   const nextLastRaw = validPrev ? pruneMapByHour(ledger.lastRaw, minHourMs) : {};
   const nextExcluded = validPrev ? pruneMapByHour(ledger.excluded, minHourMs) : {};
+  const unknown = validPrev ? pruneMapByHour(ledger.unknown, minHourMs) : {};
   const prevSynced = syncedHashes && typeof syncedHashes === 'object' ? syncedHashes : {};
+
+  // A delayed statusLine can identify a recent CLI turn (#43). Check actual
+  // step times because re-scanning an old DB also advances ledger.updatedAt.
+  const recentCliSteps = new Map();
+  if (validPrev && ledger.unknown && cliStatusAt && cliStatusAt >= ledger.updatedAt &&
+      cliStatusAt <= now && now - cliStatusAt <= CLI_SESSION_TTL_MS) {
+    for (const e of entries) {
+      if (e.source !== 'cli' || e.ts > cliStatusAt || cliStatusAt - e.ts > CLI_SESSION_TTL_MS) continue;
+      const key = `${toHourBucketMs(e.ts)}|cli|${e.model}`;
+      recentCliSteps.set(key, (recentCliSteps.get(key) || 0) + 1);
+    }
+  }
 
   // Track whether both Desktop App and 2.x IDE contributed to the same (hourMs, model) so
   // single-surface upgrades inherit legacy `hour|desktop|model` ledger state cleanly while
@@ -946,96 +974,64 @@ export function applyAccountAttributionFilter(
       delete nextExcluded[legacyKey];
     }
 
-    const cur = makeRawSnap(b);
+    // Do not substitute a sibling GUI's account when a specific source is
+    // missing. A lone legacy Desktop install may still rely on its CLI login.
+    const sibling = hasSurface && activeBySource?.[b.surface === 'ide' ? 'desktopApp' : 'ide'];
+    const pending = unknown[key];
+    const requireSourceIdentity = multiGroup || b.surface === 'ide' || !isSingleDesktopSurface || Boolean(sibling || pending);
     let rawSourceActive = primaryActive;
     if (activeBySource && typeof activeBySource === 'object') {
       if (hasSurface) {
         const surfaceHash = normalizeSha256Hex(activeBySource[b.surface]);
         const desktopFallback = normalizeSha256Hex(activeBySource.desktop);
-        rawSourceActive = surfaceHash || desktopFallback || primaryActive;
+        rawSourceActive = requireSourceIdentity ? surfaceHash : surfaceHash || desktopFallback || primaryActive;
       } else if (b.source in activeBySource) {
         rawSourceActive = activeBySource[b.source];
       }
     }
     const sourceActive = normalizeSha256Hex(rawSourceActive);
-
-    if (sourceActive && sourceActive !== expected) {
-      hasMismatchSource = true;
-      const syncedFallback = isSingleDesktopSurface
-        ? parseFingerprintSnap(prevSynced[legacyKey])
-        : { in: 0, out: 0, cache: 0, think: 0, steps: 0 };
-      if (!validPrev) {
-        nextExcluded[key] = {
-          in: Math.max(0, cur.in - syncedFallback.in),
-          out: Math.max(0, cur.out - syncedFallback.out),
-          cache: Math.max(0, cur.cache - syncedFallback.cache),
-          think: Math.max(0, cur.think - syncedFallback.think),
-          steps: Math.max(0, cur.steps - syncedFallback.steps),
-        };
-      } else {
-        const prev = nextLastRaw[key] || syncedFallback;
-        const ex = nextExcluded[key] || { in: 0, out: 0, cache: 0, think: 0, steps: 0 };
-        nextExcluded[key] = {
-          in: ex.in + Math.max(0, cur.in - prev.in),
-          out: ex.out + Math.max(0, cur.out - prev.out),
-          cache: ex.cache + Math.max(0, cur.cache - prev.cache),
-          think: ex.think + Math.max(0, cur.think - prev.think),
-          steps: ex.steps + Math.max(0, cur.steps - prev.steps),
-        };
+    const deferred = !sourceActive && requireSourceIdentity;
+    const mismatch = sourceActive && sourceActive !== expected;
+    const verifiedSibling = !isSingleDesktopSurface && normalizeSha256Hex(sibling) === expected;
+    let cur = makeRawSnap(b);
+    if (deferred || mismatch || pending) {
+      const prev = nextLastRaw[key] || (isSingleDesktopSurface ? parseFingerprintSnap(prevSynced[legacyKey]) : emptySnap);
+      const unchanged = pending && usageCounters.every(k => cur[k] === pending[k]);
+      // A temporarily shortened scan cannot erase the earlier unknown high water.
+      if (pending) {
+        for (const k of usageCounters) cur[k] = Math.max(cur[k], pending[k]);
       }
-      nextLastRaw[key] = cur;
-      continue;
-    }
-
-    // On a multi-group machine (#17), if a surface's active account is temporarily unknown (`!sourceActive`),
-    // never let another group's active Desktop/IDE login claim that surface's unattributed delta (nor poison `excluded`).
-    // Hold `nextLastRaw[key]` at its previous verified watermark until the surface's identity resolves.
-    if (!sourceActive && multiGroup) {
-      const prevRaw = validPrev ? nextLastRaw[key] : null;
-      if (!prevRaw) {
-        if (cur.in + cur.out + cur.cache > 0 || cur.steps > 0) {
+      if (deferred) {
+        // Preserve the last confirmed totals while holding unknown growth locally.
+        if (pending || usageCounters.some(k => cur[k] > prev[k])) {
           hasDeferredUnknown = true;
+          unknown[key] = cur;
         }
-        continue;
+        if (!nextLastRaw[key]) continue;
+        cur = prev;
+      } else {
+        // A later login or a growing counter does not identify old turns.
+        const lateStatus = unchanged && cur.steps > prev.steps &&
+          (recentCliSteps.get(key) || 0) >= cur.steps - prev.steps;
+        if (mismatch || !lateStatus) {
+          const observed = mismatch ? cur : pending;
+          nextExcluded[key] = excludeGrowth(nextExcluded[key], prev, observed);
+        }
+        delete unknown[key];
+        if (mismatch) {
+          hasMismatchSource = true;
+          // Both GUIs share one server bucket. When its sibling is still
+          // verified, retain this surface's already confirmed contribution.
+          if (!verifiedSibling) {
+            nextLastRaw[key] = cur;
+            continue;
+          }
+        }
       }
-      if (
-        cur.in > prevRaw.in ||
-        cur.out > prevRaw.out ||
-        cur.cache > prevRaw.cache ||
-        cur.think > prevRaw.think ||
-        cur.steps > prevRaw.steps
-      ) {
-        hasDeferredUnknown = true;
-      }
-      const ex = nextExcluded[key] || { in: 0, out: 0, cache: 0, think: 0, steps: 0 };
-      const inputTokens = Math.max(0, prevRaw.in - ex.in);
-      const outputTokens = Math.max(0, prevRaw.out - ex.out);
-      const cacheReadTokens = Math.max(0, prevRaw.cache - ex.cache);
-      const thinkingTokens = Math.max(0, prevRaw.think - ex.think);
-      const steps = Math.max(0, prevRaw.steps - ex.steps);
-      if (inputTokens + outputTokens + cacheReadTokens === 0 && steps === 0) continue;
-      verifiedBucketKeys.add(legacyKey);
-      adjusted.push({
-        hourMs: b.hourMs,
-        source: b.source,
-        model: b.model,
-        inputTokens,
-        outputTokens,
-        cacheReadTokens,
-        thinkingTokens,
-        steps: Math.max(1, steps),
-        estUsd: estimateUsageUsd({
-          model: b.model,
-          input: inputTokens,
-          output: outputTokens,
-          cacheRead: cacheReadTokens,
-        }),
-      });
-      continue;
     }
 
     nextLastRaw[key] = cur;
-    const ex = nextExcluded[key] || { in: 0, out: 0, cache: 0, think: 0, steps: 0 };
+    const ex = nextExcluded[key] || emptySnap;
     const inputTokens = Math.max(0, cur.in - ex.in);
     const outputTokens = Math.max(0, cur.out - ex.out);
     const cacheReadTokens = Math.max(0, cur.cache - ex.cache);
@@ -1044,7 +1040,7 @@ export function applyAccountAttributionFilter(
 
     if (inputTokens + outputTokens + cacheReadTokens === 0 && steps === 0) continue;
 
-    if (sourceActive === expected) {
+    if (sourceActive === expected || deferred || verifiedSibling) {
       verifiedBucketKeys.add(legacyKey);
     }
 
@@ -1091,6 +1087,7 @@ export function applyAccountAttributionFilter(
       initialized: true,
       lastRaw: nextLastRaw,
       excluded: nextExcluded,
+      ...(Object.keys(unknown).length ? { unknown } : {}),
       updatedAt: now,
     },
   };

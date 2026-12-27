@@ -1,5 +1,6 @@
 // Admin console REST routes (/api/admin/* — strict same-origin, zero wildcard CORS).
 
+import { quotaCheckpointColumn } from '../quota-boundary.mjs';
 import { deviceVersionReports } from '../version-reports.mjs';
 import { encodeInviteUri } from '../../../core/src/invite.mjs';
 import { sanitizeQuotaMultipliersMap } from '../../../core/src/pricing.mjs';
@@ -353,7 +354,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     const needOlderHistoryBuckets = historyBucketsStartMs < overviewBucketsStartMs;
     if (needOlderHistoryBuckets) {
       overviewBatchStmts.push({
-        sql: 'SELECT member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms < ?',
+        sql: `SELECT member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at, ${quotaCheckpointColumn} FROM usage_buckets WHERE bucket_hour_ms >= ? AND bucket_hour_ms < ?`,
         params: [historyBucketsStartMs, overviewBucketsStartMs],
         optional: true,
       });
@@ -586,21 +587,19 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     const token = randomToken('agf');
     const tokenHash = await sha256Hex(token);
     try {
-      await runBatchedWrites(db, [
-        {
-          sql: 'INSERT INTO member_tokens (token_hash, member_id, label, created_at) VALUES (?, ?, ?, ?)',
-          params: [tokenHash, id, label, now],
-        },
-        {
-          sql: `DELETE FROM member_tokens
-                WHERE member_id = ?
-                  AND token_hash != ?
-                  AND token_hash NOT IN (
-                    SELECT token_hash FROM member_tokens WHERE member_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 16
-                  )`,
-          params: [id, tokenHash, id],
-        },
-      ]);
+      // The count and insert must be one statement on both SQLite and D1.
+      // An additional invite must never silently revoke a working credential.
+      const result = await db.run(
+        `INSERT INTO member_tokens (token_hash, member_id, label, created_at)
+         SELECT ?, id, ?, ? FROM members WHERE id = ? AND active = 1
+           AND (SELECT count(*) FROM member_tokens WHERE member_id = ?) < 16`,
+        [tokenHash, label, now, id, id],
+      );
+      if (!(result?.meta?.changes ?? result?.changes)) {
+        return adminJsonRes({
+          error: 'Member inactive or limit of 16 additional invites reached. Existing invites are unchanged.',
+        }, 409);
+      }
     } catch (err) {
       if (/no such table:\s*member_tokens/i.test(String(err?.message || err || ''))) {
         return adminJsonRes({ error: 'Database migration 0024 required for additional device invites. Redeploy/restart server.' }, 503);

@@ -142,14 +142,12 @@ export async function runFamilyDoctor({
   });
 
   // 4. Local account & memberships / master bindings
-  const acctHint = readLocalActiveEmailHint({ home });
-  let detectedHash = acctHint?.emailHash || '';
-  if (!detectedHash) {
-    try {
-      const det = await detectLocalActiveAccountHash({ home, clientKind: 'cli', now });
-      detectedHash = det?.emailHash || '';
-    } catch {}
-  }
+  const acctHint = readLocalActiveEmailHint({ home, now, readSystemCredential: false });
+  let detected = null;
+  try {
+    detected = await detectLocalActiveAccountHash({ home, clientKind: 'cli', now, persistCache: false });
+  } catch {}
+  const detectedHash = detected?.emailHash || acctHint?.emailHash || '';
 
   const { memberships } = readClientMemberships(home);
   const hostReg = readHostsRegistry({ home });
@@ -174,13 +172,16 @@ export async function runFamilyDoctor({
     const lastRes = readJsonSafe(join(stateDir, 'last-result.json'));
     const lockSnap = readJsonSafe(join(stateDir, 'lock-state.json'));
     const expectedHash = normalizeSha256Hex(m.expectedEmailHash || '');
-    const accountStatus = !expectedHash
-      ? 'unbound'
-      : !detectedHash
-        ? 'unknown'
-        : detectedHash === expectedHash
-          ? 'matched'
-          : 'mismatch';
+    const compare = hash => {
+      if (!expectedHash) return 'unbound';
+      if (!hash) return 'unknown';
+      return hash === expectedHash ? 'matched' : 'mismatch';
+    };
+    // Show the same independent signals as the usage ledger, without exposing hashes.
+    const accountBySource = Object.fromEntries(['desktopApp', 'ide', 'cli'].map(source =>
+      [source, compare(detected?.strictBySource?.[source])]));
+    const states = new Set(Object.values(accountBySource));
+    const accountStatus = states.has('matched') && states.has('mismatch') ? 'mixed' : compare(detectedHash);
 
     let health = null;
     if (!offline && m.url) {
@@ -230,6 +231,7 @@ export async function runFamilyDoctor({
       url: m.url || '',
       memberName: m.memberName || '',
       accountStatus,
+      accountBySource,
       lastSyncedAt: Number(lastRes?.localSavedAt || lastRes?.syncedAt || 0) || null,
       locked: Boolean(lockSnap?.lock?.locked),
       blockedByMinVersion: Boolean(lastRes?.blockedByMinVersion),
@@ -263,6 +265,11 @@ export async function runFamilyDoctor({
   };
 }
 
+function formatSourceAccounts(sources = {}) {
+  const label = status => status === 'matched' ? '匹配' : status === 'mismatch' ? '非绑定号' : '待确认';
+  return `桌面端 ${label(sources.desktopApp)} · IDE ${label(sources.ide)} · CLI ${label(sources.cli)}`;
+}
+
 export function formatDoctorReport(report) {
   const icon = report.status === 'ok' ? '✓' : report.status === 'warn' ? '⚠' : '✗';
   const lines = [`${icon} agy-family doctor (v${report.version}) — 状态: ${report.status.toUpperCase()}`, ''];
@@ -273,19 +280,13 @@ export function formatDoctorReport(report) {
     if (c.id === 'memberships') {
       const acctTxt = c.activeAccount
         ? `${c.activeAccount.maskedEmail} (${c.activeAccount.source})`
-        : '未检测到本地登录账号';
-      lines.push(`  • 当前账号: ${acctTxt} · 已加入 ${c.joinedCount} 组 · 托管 ${c.hostedCount} 组`);
+        : '无邮箱提示';
+      lines.push(`  • 本机登录提示 ${acctTxt} · 已加入 ${c.joinedCount} 组 · 托管 ${c.hostedCount} 组`);
       for (const m of c.memberships || []) {
         const parts = [
           `[${m.index}] ${m.boardTitle || m.url}`,
           m.memberName ? `成员 ${m.memberName}` : '',
-          m.accountStatus === 'matched'
-            ? '✓ 账号匹配'
-            : m.accountStatus === 'mismatch'
-              ? '⏸ 非绑定号(免计)'
-              : m.accountStatus === 'unbound'
-                ? '未绑邮箱'
-                : '账号待确认',
+          m.accountStatus === 'unbound' ? '未绑邮箱' : formatSourceAccounts(m.accountBySource),
           m.boardHealth
             ? m.boardHealth.ok
               ? `看板在线 (v${m.boardHealth.serverVersion || '?'})`

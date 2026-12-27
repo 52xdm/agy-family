@@ -2680,7 +2680,9 @@ test('t3code and acp forked conversation DBs deduplicate inherited steps, genera
   mkdirSync(t3Dir, { recursive: true });
   mkdirSync(acpDir, { recursive: true });
 
-  const now = Date.now() - 60_000;
+  // The assertions expect one hourly bucket per source. Keep all 50 seconds
+  // of fixture steps in the final minute of the previous complete hour.
+  const now = Math.floor(Date.now() / 3_600_000) * 3_600_000 - 60_000;
   let seq = 1;
   const appendSteps = (dbPath, count, startOffsetMs = 0) => {
     const db = new DatabaseSync(dbPath);

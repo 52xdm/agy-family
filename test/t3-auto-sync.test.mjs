@@ -27,6 +27,7 @@ function fixtureEnv(home, origin) {
   writeFileSync(preload, `
     import cp from 'node:child_process';
     import { syncBuiltinESMExports } from 'node:module';
+    import { basename } from 'node:path';
     const spawn = cp.spawn;
     await import(${JSON.stringify(isolated)});
     const blocked = cp.spawn;
@@ -35,6 +36,8 @@ function fixtureEnv(home, origin) {
       const env = opts.env || process.env;
       if (env.NODE_OPTIONS !== process.env.NODE_OPTIONS || env.HOME !== process.env.AGY_TEST_PROFILE) return blocked();
       if (env.GEMINI_HOME || env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE || env.AGY_ACP_FORCE_FILE_STORAGE || env.SSH_CONNECTION) return blocked();
+      // Windows keeps a process's working directory locked until it exits.
+      if (basename(opts.cwd || process.cwd()) === 'agy-family-sync') return blocked();
       return spawn(exe, args, opts);
     };
     syncBuiltinESMExports();
@@ -89,12 +92,20 @@ async function waitForUpload(home) {
 
 async function setupBoard(t) {
   const home = mkdtempSync(join(tmpdir(), 'agf-acp-stop-'));
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 4 }));
-  const server = await startNodeServer({
+  // On Windows a worker may still hold the profile open. A failing cleanup
+  // must never skip closing the listener and keep the test process alive.
+  let server;
+  t.after(async () => {
+    try {
+      await server?.close();
+    } finally {
+      rmSync(home, { recursive: true, force: true, maxRetries: 8 });
+    }
+  });
+  server = await startNodeServer({
     dbPath: ':memory:', host: '127.0.0.1', port: 0, adminKey: 'fixture', publicBaseUrl: '', trustProxy: false,
     envDefaults: { disableUpdateCheck: true },
   });
-  t.after(() => server.close());
   const url = 'http://127.0.0.1:' + server.port;
   const email = 'family@example.test';
   const { member, inviteUri } = await adminApiRequest({

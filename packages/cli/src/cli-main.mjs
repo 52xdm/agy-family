@@ -1022,7 +1022,11 @@ async function runHookCommand(eventArg) {
         home: homedir(),
         executable: process.execPath,
         cliPath: THIS_CLI_PATH,
-        spawnFn: surface === 'hosted' ? (exe, args, opts) => spawn(exe, args, { ...opts, env: hostedWorkerEnv(opts.env || process.env) }) : spawn,
+        // Detached uploads can outlive the plugin. Don't lock its directory
+        // as the worker's cwd on Windows during hook off or profile removal.
+        spawnFn: surface === 'hosted'
+          ? (exe, args, opts) => spawn(exe, args, { ...opts, cwd: homedir(), env: hostedWorkerEnv(opts.env || process.env) })
+          : spawn,
       });
       process.stdout.write(JSON.stringify(response || {}));
       return;

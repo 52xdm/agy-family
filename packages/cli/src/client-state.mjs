@@ -9,6 +9,7 @@ import {
   hasLocalHostedConversationDbs, listMasterConfigs, normalizeSha256Hex, pruneQuotaCacheAccounts, pushSyncPayload, readRecentCliSession, removeQuotaProfile, sameBoardUrl, toHourBucketMs,
 } from '../../core/src/index.mjs';
 
+import { isHostedUsageSource } from '../../core/src/usage-sources.mjs';
 import { captureUnconfirmed, pruneReplayRecords, reconcileReplayTotals } from './replay-totals.mjs';
 import { cancelPendingSync, pendingScope, withClientConfigLock } from './pending-sync.mjs';
 
@@ -86,6 +87,7 @@ function normalizeMembershipEntry(raw, { fallbackDeviceId = '', defaultId = 'pri
   if (raw.syncScope) {
     entry.syncScope = String(raw.syncScope);
   }
+  if (raw.trustVerifiedOrca === true) entry.trustVerifiedOrca = true;
   if (raw.trustHostedSources !== undefined) {
     entry.trustHostedSources = Boolean(raw.trustHostedSources);
   }
@@ -719,6 +721,7 @@ export async function joinFamilyBoard(
         joinedAt: now,
         syncScope: keepState ? pendingScope(target) : randomBytes(16).toString('hex'),
         ...(inheritedTrust !== undefined ? { trustHostedSources: inheritedTrust } : {}),
+        ...(keepState && target.trustVerifiedOrca ? { trustVerifiedOrca: true } : {}),
       };
 
       const nextMemberships = state.memberships
@@ -1027,13 +1030,34 @@ export function expiredUsageNotice(count, membership = null) {
   return count > 0 ? `有 ${count} 个小时桶超出服务端 400 天接收期限，未能补传。已保存在本机 ${rel}。` : '';
 }
 
+// A broad opt-in may have combined verified and unverified stores in one
+// hourly total. After narrowing trust, rebuild those totals from eligible
+// files before merging retries. Old 426 payloads have no verification marker.
+function filterHostedRetries(pending, bases, saved, savedBasis, verifiedHostedOnly, excludeOrca) {
+  if (!verifiedHostedOnly) return false;
+  const discard = (source, journal) => isHostedUsageSource(source) &&
+    ((source === 'orca' && excludeOrca) || journal?.verifiedHostedOnly !== true);
+  for (const [key, bucket] of pending) {
+    if (discard(bucket.source, saved)) pending.delete(key);
+  }
+  let dirty = false;
+  for (const key of Object.keys(bases)) {
+    if (!discard(key.split('|', 2)[1], savedBasis)) continue;
+    delete bases[key];
+    dirty = true;
+  }
+  return dirty;
+}
+
 export async function pushClientSync({ cfg, payload, nextSyncedHashes, attributedHashes = nextSyncedHashes, scan, home, fetchFn, assertCurrent, trustHostedSources }) {
   const dir = resolveMembershipStateDir(home, cfg);
   const path = join(dir, 'synced-hashes.json');
   const pendingPath = join(dir, 'pending-buckets.json');
   const binding = normalizeSha256Hex(cfg.expectedEmailHash);
   const effectiveTrustHosted = trustHostedSources !== undefined ? Boolean(trustHostedSources) : Boolean(cfg?.trustHostedSources);
-  const excludeOrca = Boolean(binding && !effectiveTrustHosted);
+  const verifiedOrca = cfg.trustVerifiedOrca && scan?.verifiedHostedSources?.includes('orca');
+  const verifiedHostedOnly = Boolean(binding && !effectiveTrustHosted);
+  const excludeOrca = verifiedHostedOnly && !verifiedOrca;
   const scope = JSON.stringify([pendingScope(cfg), cfg.memberId || '', payload.deviceId, binding]);
   const saved = readJsonSafe(pendingPath);
   const payloadPath = join(dir, 'last-payload.json');
@@ -1068,24 +1092,15 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, attribute
   const savedBasis = readJsonSafe(basisPath);
   const bases = savedBasis?.scope === scope ? savedBasis.buckets : {};
   const saveBasis = () => {
-    if (Object.keys(bases).length) writeJsonAtomic(basisPath, { scope, buckets: bases }, 0o600);
+    if (Object.keys(bases).length) writeJsonAtomic(basisPath, { scope, verifiedHostedOnly, buckets: bases }, 0o600);
     else rmSync(basisPath, { force: true });
   };
   assertCurrent?.();
-  let pruned = pruneReplayRecords(bases);
-  // When Orca is excluded (bound mode default or after turning trust-hosted off), purge any
-  // old pending/426/replay Orca entries so mixed totals never flush alongside native buckets.
-  if (excludeOrca) {
-    for (const [key, bucket] of pending) if (bucket.source === 'orca') pending.delete(key);
-    for (const key of Object.keys(bases)) {
-      if (key.split('|', 2)[1] !== 'orca') continue;
-      delete bases[key];
-      pruned = true;
-    }
-  }
-  if (reconcileReplayTotals(fresh, pending, bases, scan, attributedHashes, canReplay) || pruned || (savedBasis && savedBasis.scope !== scope)) saveBasis();
+  const pruned = filterHostedRetries(pending, bases, saved, savedBasis, verifiedHostedOnly, excludeOrca);
+  const expiredBases = pruneReplayRecords(bases);
+  if (reconcileReplayTotals(fresh, pending, bases, scan, attributedHashes, canReplay) || pruned || expiredBases || (savedBasis && savedBasis.scope !== scope)) saveBasis();
   const checkpoint = () => {
-    if (pending.size) writeJsonAtomic(pendingPath, { scope, buckets: [...pending.values()] }, 0o600);
+    if (pending.size) writeJsonAtomic(pendingPath, { scope, verifiedHostedOnly, buckets: [...pending.values()] }, 0o600);
     else rmSync(pendingPath, { force: true });
   };
   assertCurrent?.();
@@ -1103,7 +1118,7 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, attribute
   for (const b of fresh) delete confirmed[bucketKey(b)];
   for (const key of expired.keys()) delete confirmed[key];
   const baselinePath = join(dir, 'local-odometer-baseline.json');
-  const baselineScope = JSON.stringify([scope, effectiveTrustHosted]);
+  const baselineScope = JSON.stringify([scope, effectiveTrustHosted || (cfg.trustVerifiedOrca ? 'orca' : false)]);
   const prevBaseline = readJsonSafe(baselinePath);
   const syncEvalNow = Number(payload.syncedAt) || Date.now();
   const tamperEval =
@@ -1251,6 +1266,7 @@ export async function stageLocalTurnSnapshot({
     expectedEmailHash: cfg.expectedEmailHash || '',
     accountLedger: prevLedger,
     trustHostedSources: effectiveTrustHosted,
+    trustVerifiedOrca: cfg.trustVerifiedOrca === true,
     fullSync: false,
     resendNativeForks: prevResult?.resendNativeForks === true,
     lookbackDays,
@@ -1280,7 +1296,9 @@ export async function stageLocalTurnSnapshot({
     return { staged: false, regressionDetected: false, forceImmediate: false };
   }
 
-  const excludeOrca = Boolean(binding && !effectiveTrustHosted);
+  const verifiedOrca = cfg.trustVerifiedOrca && scan?.verifiedHostedSources?.includes('orca');
+  const verifiedHostedOnly = Boolean(binding && !effectiveTrustHosted);
+  const excludeOrca = verifiedHostedOnly && !verifiedOrca;
   const scope = JSON.stringify([pendingScope(cfg), cfg.memberId || '', payload.deviceId, binding]);
   const archive = readJsonSafe(archivePath);
   const expired = new Map((archive?.scope === scope ? archive.buckets : []).map((b) => [bucketKey(b), b]));
@@ -1337,15 +1355,8 @@ export async function stageLocalTurnSnapshot({
   const savedBasis = readJsonSafe(basisPath);
   const hadUnconfirmedBasis = Boolean(savedBasis?.scope === scope && !savedBasis.stagedOnly);
   const bases = savedBasis?.scope === scope && savedBasis.buckets ? { ...savedBasis.buckets } : {};
-  let basisDirty = pruneReplayRecords(bases);
-  if (excludeOrca) {
-    for (const [key, bucket] of pending) if (bucket.source === 'orca') pending.delete(key);
-    for (const key of Object.keys(bases)) {
-      if (key.split('|', 2)[1] !== 'orca') continue;
-      delete bases[key];
-      basisDirty = true;
-    }
-  }
+  let basisDirty = filterHostedRetries(pending, bases, savedPending, savedBasis, verifiedHostedOnly, excludeOrca);
+  if (pruneReplayRecords(bases)) basisDirty = true;
 
   if (reconcileReplayTotals(fresh, pending, bases, scan, attributedHashes, true)) {
     basisDirty = true;
@@ -1359,13 +1370,13 @@ export async function stageLocalTurnSnapshot({
 
   if (basisDirty || (savedBasis && savedBasis.scope !== scope)) {
     if (Object.keys(bases).length > 0) {
-      writeJsonAtomic(basisPath, { scope, stagedOnly, buckets: bases }, 0o600);
+      writeJsonAtomic(basisPath, { scope, verifiedHostedOnly, stagedOnly, buckets: bases }, 0o600);
     } else if (existsSync(basisPath)) {
       rmSync(basisPath, { force: true });
     }
   }
   if (pending.size > 0) {
-    writeJsonAtomic(pendingPath, { scope, stagedOnly, buckets: [...pending.values()] }, 0o600);
+    writeJsonAtomic(pendingPath, { scope, verifiedHostedOnly, stagedOnly, buckets: [...pending.values()] }, 0o600);
   } else if (savedPending) {
     rmSync(pendingPath, { force: true });
   }
@@ -1373,7 +1384,7 @@ export async function stageLocalTurnSnapshot({
   let regressionDetected = false;
   let forceImmediate = false;
   if (scan.complete && payload.odometer) {
-    const baselineScope = JSON.stringify([scope, effectiveTrustHosted]);
+    const baselineScope = JSON.stringify([scope, effectiveTrustHosted || (cfg.trustVerifiedOrca ? 'orca' : false)]);
     const prevBaseline = readJsonSafe(baselinePath);
     const evalNow = now !== undefined ? now : Number(payload.syncedAt) || Date.now();
     const tamper = evaluateLocalTamperBaseline({

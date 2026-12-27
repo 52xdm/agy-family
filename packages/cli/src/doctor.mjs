@@ -25,6 +25,7 @@ import { loadSqliteSync } from '../../core/src/quiet-sqlite-warning.mjs';
 import { readClientMemberships, resolveMembershipStateDir } from './client-state.mjs';
 import { readHostsRegistry } from './host.mjs';
 import { inspectPendingSyncQueue, readLastSyncError } from './pending-sync.mjs';
+import { manageHostedPlugins } from './hosted-plugin.mjs';
 
 export function resolveActiveSyncError(home, stateDir) {
   const err = readLastSyncError({ home, stateDir });
@@ -161,6 +162,20 @@ export async function runFamilyDoctor({
   if (memberships.length > 0 && hookEnabled === false) {
     warnings.push('已加入家庭组但本地 /family 自动同步钩子未启用（运行 agy-family hook on 恢复）。');
   }
+  for (const [kind, label] of [['t3code', 'T3 Code'], ['acp', '自定义 ACP']]) {
+    const status = manageHostedPlugins({ home, kind });
+    if (!status.profiles && !status.skipped) continue;
+    const missing = status.installed < status.profiles || status.skipped > 0;
+    checks.push({
+      id: kind, ok: !missing, ...status,
+      summary: `${label} 自动同步插件已安装 ${status.installed}/${status.profiles} 个实例`,
+    });
+    if (memberships.length && hookEnabled && missing) {
+      warnings.push(status.skipped
+        ? `部分 ${label} 配置不可访问、使用链接或已有自定义插件。请检查配置，或在后端运行 agy-family sync --watch。`
+        : `有 ${label} 实例未安装同步插件。请在后端运行 agy-family sync，然后重启已有的会话。`);
+    }
+  }
 
   // 5. Per-membership queue, last error, version lock, and optional live /health check
   const membershipReports = [];
@@ -214,6 +229,14 @@ export async function runFamilyDoctor({
       warnings.push(
         `家庭组 "${m.boardTitle || m.url}" 最近一次后台同步失败：${activeErr.message}（可运行 agy-family sync 重试）`,
       );
+    }
+    const skipped = Array.isArray(lastRes?.skippedHostedSources) ? lastRes.skippedHostedSources : [];
+    for (const [source, label] of [['t3code', 'T3 Code'], ['acp', 'ACP'], ['orca', 'Orca']]) {
+      if (!skipped.includes(source)) continue;
+      const reason = source === 'orca' && !m.trustVerifiedOrca && !m.trustHostedSources
+        ? '默认不计入 Orca。仅在该设备专用家庭账号时，可用 agy-family trust-hosted orca 允许匹配的登录。'
+        : `跳过了身份未核实的 ${label} 会话库。请核对登录账号，运行 agy-family sync --dry-run --no-probe 检查。`;
+      warnings.push(`家庭组 "${m.boardTitle || m.url}" 上次同步${reason}`);
     }
     if (lastRes?.blockedByMinVersion) {
       warnings.push(

@@ -2,7 +2,7 @@
 
 import '../../core/src/quiet-sqlite-warning.mjs';
 import { execSync, spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, rmSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, rmSync, statSync, writeSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -61,6 +61,8 @@ import {
 import { quotaRefreshHint, requestQuota, runQuotaAuthCommand } from './quota-refresh.mjs';
 import { QUOTA_STALE_MS, QUOTA_WINDOWS } from '../../core/src/quota-windows.mjs';
 import { openUrlInSystemBrowser } from './browser.mjs';
+import { manageHostedPlugins, hostedWorkerEnv } from './hosted-plugin.mjs';
+import { absoluteProfilePath, acpDataDirs, acpProfilesPath, physicalPath, readAcpProfiles } from '../../core/src/acp-profiles.mjs';
 import {
   clearLastSyncError,
   drainPendingSync,
@@ -107,7 +109,9 @@ import {
   handleStop,
   inspectAntigravityIntegration,
   installAntigravityIntegration,
+  installHostedPlugins,
   readActiveUpdateLock,
+  removeHostedPlugins,
   uninstallAntigravityIntegration,
 } from './hook.mjs';
 import {
@@ -343,13 +347,16 @@ Join a Family Group (Member — supports multiple bound family groups on one dev
                                                 Join a Google Family Group board & enable /family in IDE + CLI (distinct bound emails coexist automatically)
   agy-family sync [--group <name|index>] [--dry-run] [--watch] [--full] [--refresh-quota] [--no-probe] [--trust-hosted] [--quiet]
                                                 Sync usage and cached quota. --refresh-quota requests a verified live reading once
-  agy-family trust-hosted [on|off|status] [--group <name|index>]
-                                                Opt in/out of unverified hosted stores (Orca/T3/ACP) under bound-account mode (enable only if Orca uses your family account exclusively)
+  agy-family trust-hosted [orca|on|off|status] [--group <name|index>]
+                                                orca allows matching Orca logins only. on also trusts unverified Orca/T3/ACP stores.
   agy-family status [--period today|7d|cycle|30d] [--group <name|index>] [--url <url>] [--view-key <key>]
                                                 View your quota progress and family leaderboard
   agy-family audit [group]                      Inspect the last saved member sync payload
   agy-family pricing [sync]                     View or sync 3-tier model pricing cache (models.dev / litellm)
-  agy-family hook [on|off|status]               Manage Antigravity IDE + CLI /family command & Stop auto-sync hook
+  agy-family acp add <gemini-dir> [--app-data-dir <dir>] [--no-hook]
+                                                Register an isolated agy acp profile on this computer
+  agy-family acp list | acp remove <gemini-dir>  List or forget local ACP profiles, keeping conversation files
+  agy-family hook [on|off|status]               Manage /family and Stop auto-sync for native, T3 Code and registered ACP profiles
   agy-family update [--server] [--no-hook]      Upgrade CLI and refresh enabled hooks unless skipped (--server also upgrades cloud board)
   agy-family leave [group|--all]                Disconnect one or all joined family groups and delete local invite token(s)
   agy-family uninstall                          Remove hook, /family skill, and local credentials
@@ -712,9 +719,9 @@ function hostedSkipNotice(stats) {
   const hasOther = sources.some((s) => s !== 'orca');
   let advice;
   if (hasOrca && hasOther) {
-    advice = 'Orca lacks per-step account attribution and is skipped by default; if these hosted apps only use your family account on this device, run "agy-family trust-hosted on".';
+    advice = 'Orca lacks per-step account attribution and is skipped by default; use "agy-family trust-hosted orca" for matching family-only Orca logins. Check other hosted logins separately.';
   } else if (hasOrca) {
-    advice = 'Orca lacks per-step account attribution and is skipped by default; if this device uses Orca only with your family account, run "agy-family trust-hosted on".';
+    advice = 'Orca lacks per-step account attribution and is skipped by default; for family-only use, run "agy-family trust-hosted orca" to allow matching logins. "agy-family trust-hosted on" also trusts unverified stores.';
   } else {
     advice = 'If you use your family account there, run "agy-family trust-hosted on".';
   }
@@ -790,6 +797,7 @@ async function uploadUsage({
     expectedEmailHash: cfg.expectedEmailHash || '',
     accountLedger: prevLedger,
     trustHostedSources: effectiveTrustHosted,
+    trustVerifiedOrca: cfg.trustVerifiedOrca === true,
     fullSync: dryRun || fullSync,
     resendNativeForks: !dryRun && readJsonSafe(lastResultPath(home, cfg))?.resendNativeForks === true,
     lookbackDays,
@@ -852,7 +860,7 @@ async function uploadUsage({
   checkSession();
   clearLastSyncError({ home, stateDir });
   const localSavedAt = Date.now();
-  writePrivateJson(lastResultPath(home, cfg), { ...res, localSavedAt });
+  writePrivateJson(lastResultPath(home, cfg), { ...res, localSavedAt, skippedHostedSources: scan.skippedHostedSources });
   writeLockStateFromSyncResult(res, { cfg, home, now: localSavedAt });
   rememberServerSyncInterval({ home, stateDir, intervalSeconds: res?.syncIntervalSeconds });
   if (res.usageSyncComplete) noteAutoSyncCompleted({ home, stateDir });
@@ -982,16 +990,39 @@ async function runHookCommand(eventArg) {
       await runStatusLineHook(new URL('../bin/agy-family.mjs', import.meta.url));
       return;
     }
-    if (eventArg === 'stop') {
-      const hookEmail = extractEmailFromHookPayload(payload);
+    if (eventArg === 'stop' || eventArg === 't3-stop' || eventArg === 'acp-stop') {
+      const t3 = eventArg === 't3-stop';
+      // Ephemeral T3 title/commit helpers delete their DB after returning.
+      if (t3 && /(?:^|[\\/])t3-antigravity-text-[^\\/]+[\\/]?$/.test(payload?.cwd || '')) {
+        process.stdout.write('{}');
+        return;
+      }
+      // An existing session may retain an old Stop command after acp remove.
+      if (eventArg === 'acp-stop') {
+        const profile = process.env.GEMINI_HOME;
+        // An explicit --gemini-dir can override the caller's GEMINI_HOME.
+        // agy uses the plugin directory as the hook's working directory.
+        const active = readAcpProfiles().some(p => !p.noHook && (
+          (profile && physicalPath(p.dir) === physicalPath(profile)) ||
+          physicalPath(join(p.dir, 'config', 'plugins', 'agy-family-sync')) === physicalPath(process.cwd())
+        ));
+        if (!active) {
+          process.stdout.write('{}');
+          return;
+        }
+      }
+      // Hosted identity is verified per conversation root, never via a native slot.
+      const surface = eventArg === 'stop' ? detectHookSurface(payload) : 'hosted';
+      const hookEmail = surface !== 'hosted' && extractEmailFromHookPayload(payload);
       if (hookEmail) {
         const h = hashEmailSha256(hookEmail);
-        if (h) writeActiveAccountCache(h, { home: homedir(), slot: detectHookSurface(payload), source: 'hook' });
+        if (h) writeActiveAccountCache(h, { home: homedir(), slot: surface, source: 'hook' });
       }
       const response = handleStop({
         home: homedir(),
         executable: process.execPath,
         cliPath: THIS_CLI_PATH,
+        spawnFn: surface === 'hosted' ? (exe, args, opts) => spawn(exe, args, { ...opts, env: hostedWorkerEnv(opts.env || process.env) }) : spawn,
       });
       process.stdout.write(JSON.stringify(response || {}));
       return;
@@ -1000,6 +1031,15 @@ async function runHookCommand(eventArg) {
   } catch {
     // Always fail open so hook glitches never block Antigravity IDE or CLI turns.
     if (eventArg !== 'statusline') process.stdout.write('{}');
+  }
+}
+
+function reportHostedPlugins(info, changesOnly = false) {
+  for (const [label, status] of [['T3 Code', info?.t3], ['ACP', info?.acp]]) {
+    if (!status || (!status.profiles && !status.skipped) || (changesOnly && !status.changed && !status.skipped)) continue;
+    console.log(`  ${label}    : Stop plugin installed in ${status.installed}/${status.profiles} profiles`);
+    if (status.changed) console.log(`  Restart existing ${label} sessions to load the plugin.`);
+    if (status.skipped) console.warn(`  Skipped ${status.skipped} inaccessible, linked or modified ${label} locations. Use "agy-family sync --watch" if needed.`);
   }
 }
 
@@ -1040,6 +1080,7 @@ async function performJoin({ rawInvite, noHook = false, force = false }) {
       cliPath: THIS_CLI_PATH,
     });
     console.log(`✓ Installed /family zero-token command & auto-sync hook (${info.hooksFile})`);
+    reportHostedPlugins(info);
     const tap = installStatusLineTap({
       executable: process.execPath,
       cliPath: THIS_CLI_PATH,
@@ -1331,11 +1372,70 @@ const LOCAL_ONLY_COMMANDS = new Set([
   'trust-hosted',
 ]);
 
+function runAcpCommand(args) {
+  const home = homedir();
+  const action = args[0] || 'list';
+  const parsed = validateCommandArgs(args.slice(1), {
+    command: 'acp ' + action,
+    valueFlags: new Set(action === 'add' ? ['--app-data-dir'] : []),
+    boolFlags: new Set(action === 'add' ? ['--no-hook'] : []),
+  });
+  if (action === 'list' && !parsed.positional.length) {
+    const profiles = readAcpProfiles(home);
+    if (!profiles.length) console.log('No custom ACP profiles. Default agy acp (including Paseo) shares the CLI store.');
+    for (const profile of profiles) {
+      console.log(`${profile.dir}${profile.noHook ? ' (scan only)' : ''}`);
+      for (const dir of acpDataDirs(profile)) console.log('  ' + join(dir, 'conversations'));
+    }
+    return;
+  }
+  if (!['add', 'remove'].includes(action) || parsed.positional.length !== 1) {
+    throw new Error('Usage: agy-family acp add <gemini-dir> [--app-data-dir <dir>] [--no-hook] | list | remove <gemini-dir>');
+  }
+  const dir = absoluteProfilePath(parsed.positional[0], home);
+  const data = readSingleParsedFlag(parsed, '--app-data-dir');
+  const dataDir = data ? absoluteProfilePath(data, home, dir) : '';
+  const noHook = parsed.bools.has('--no-hook');
+  withClientConfigLock(home, () => {
+    const profiles = readAcpProfiles(home);
+    const existing = profiles.find(p => p.dir === dir);
+    const next = profiles.filter(p => p !== existing);
+    if (action === 'add') {
+      if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) throw new Error('Create the ACP profile in your client before registering it.');
+      const physical = physicalPath(dir);
+      if (/[/\\]providers[/\\]antigravity[/\\][a-f0-9]{64}$/i.test(physical)) throw new Error('T3 Code profiles are discovered automatically.');
+      if (next.some(p => physicalPath(p.dir) === physical)) throw new Error('This ACP profile is already registered under another path.');
+      if (!dataDir && physical === physicalPath(join(home, '.gemini'))) throw new Error('The default agy acp home is already included.');
+      next.push({ dir, dataDir, noHook });
+    } else if (!existing) {
+      throw new Error('ACP profile not registered. Run "agy-family acp list".');
+    }
+    if (next.length) writePrivateJson(acpProfilesPath(home), { version: 1, profiles: next });
+    else rmSync(acpProfilesPath(home), { force: true });
+    if (existing && !existing.noHook && (action === 'remove' || noHook)) {
+      const removed = manageHostedPlugins({ home, kind: 'acp', action: 'remove', profiles: [existing] });
+      if (removed.skipped) console.warn('Could not remove a modified or inaccessible ACP plugin. Your files were preserved.');
+    }
+    if (action === 'remove') {
+      console.log('Removed the ACP registration. Conversation files are unchanged.');
+      return;
+    }
+    console.log('Registered the ACP profile locally. Run "agy-family sync --dry-run --no-probe" to preview usage.');
+    if (noHook) return;
+    if (!inspectAntigravityIntegration({ home }).hookEnabled) {
+      console.log('Auto-sync is disabled. Enable it with "agy-family hook on" or use "agy-family sync --watch".');
+      return;
+    }
+    reportHostedPlugins(installHostedPlugins({ home, cliPath: THIS_CLI_PATH, discover: true }), true);
+  });
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const cmd = args[0] || 'help';
+  if (cmd === 'acp') return runAcpCommand(args.slice(1));
 
-  const isLocalHookEvent = cmd === 'hook-run' && (args[1] === 'stop' || args[1] === 'statusline');
+  const isLocalHookEvent = cmd === 'hook-run' && ['stop', 't3-stop', 'acp-stop', 'statusline'].includes(args[1]);
   const hasPreloadImport = process.execArgv.some((a) => a === '--import' || a.startsWith('--import='));
   if (
     !LOCAL_ONLY_COMMANDS.has(cmd) &&
@@ -1483,45 +1583,46 @@ async function main() {
   }
 
   if (cmd === 'trust-hosted') {
-    const action = (args[1] && !args[1].startsWith('--') ? args[1] : 'status').toLowerCase();
-    const groupSelector = readFlag(args, '--group') || readFlag(args, '--host');
-    const state = readClientMemberships();
-    if (action === 'on' || action === 'enable' || action === 'true' || action === 'off' || action === 'disable' || action === 'false') {
-      const enabled = action === 'on' || action === 'enable' || action === 'true';
-      withClientConfigLock(homedir(), () => {
-        const curState = readClientMemberships();
-        if (curState.memberships.length === 0) {
-          const cfg = getOrCreateClientConfig();
-          writePrivateJson(clientConfigPath(), { ...cfg, trustHostedSources: enabled });
-        } else if (groupSelector) {
-          const target = findMembershipBySelector(curState.memberships, groupSelector);
-          if (!target) {
-            console.error(`Joined family group not found: "${groupSelector}". Run "agy-family ls" to see joined groups.`);
-            process.exit(1);
-          }
-          updateMembershipRecord(homedir(), target, { trustHostedSources: enabled });
-        } else {
-          const nextMemberships = curState.memberships.map((m) => ({ ...m, trustHostedSources: enabled }));
-          writeClientMemberships(homedir(), { ...curState, trustHostedSources: enabled, memberships: nextMemberships });
-        }
-      });
-      console.log(
-        enabled
-          ? '✓ Enabled trustHostedSources: unverified Orca/T3/ACP stores will be included under bound-account mode.\n  ⚠ Note: Orca does not record per-step account ownership — keep this enabled only if Orca on this device is used exclusively with your family account.'
-          : '✓ Disabled trustHostedSources: Orca is excluded by default (any queued Orca retries are cleared on next sync) and only token-verified T3/ACP stores are included under bound-account mode.',
-      );
-      return;
+    const parsed = validateCommandArgs(args.slice(1), { command: cmd, valueFlags: new Set(['--group', '--host']) });
+    const groupSelector = readSingleParsedFlag(parsed, ['--group', '--host']);
+    const action = (parsed.positional[0] || 'status').toLowerCase();
+    const enabled = ['on', 'enable', 'true'].includes(action);
+    const orca = action === 'orca';
+    if (parsed.positional.length > 1 || (!enabled && !orca && !['off', 'disable', 'false', 'status'].includes(action))) {
+      throw new Error('Usage: agy-family trust-hosted [orca|on|off|status] [--group <name|index>]');
     }
-    if (groupSelector) {
+    const select = state => {
+      if (!groupSelector) return null;
       const target = findMembershipBySelector(state.memberships, groupSelector);
-      if (!target) {
-        console.error(`Joined family group not found: "${groupSelector}". Run "agy-family ls" to see joined groups.`);
-        process.exit(1);
-      }
-      console.log(`trustHostedSources (${target.boardTitle || target.url}): ${target.trustHostedSources ? 'on' : 'off'}`);
+      if (!target) throw new Error(`Joined family group not found: "${groupSelector}".`);
+      return target;
+    };
+    if (action === 'status') {
+      const state = readClientMemberships();
+      const target = select(state);
+      const mode = m => m.trustHostedSources ? 'on' : m.trustVerifiedOrca ? 'orca' : 'off';
+      const modes = new Set(state.memberships.map(mode));
+      if (target) console.log(`trustHostedSources (${target.boardTitle || target.url}): ${mode(target)}`);
+      else console.log(`trustHostedSources: ${modes.size > 1 ? 'mixed' : mode(state.memberships[0] || state)}`);
       return;
     }
-    console.log(`trustHostedSources: ${state.trustHostedSources ? 'on' : 'off'}`);
+    withClientConfigLock(homedir(), () => {
+      const state = readClientMemberships();
+      const target = select(state);
+      const trust = { trustHostedSources: enabled, trustVerifiedOrca: orca };
+      if (!state.memberships.length) {
+        if (orca) throw new Error('Join a family before enabling verified Orca profiles.');
+        writePrivateJson(clientConfigPath(), { ...getOrCreateClientConfig(), ...trust });
+      } else {
+        const memberships = state.memberships.map(m => target && m.id !== target.id ? m : { ...m, ...trust });
+        writeClientMemberships(homedir(), { ...state, trustHostedSources: target ? state.trustHostedSources : enabled, memberships });
+      }
+    });
+    console.log(orca
+      ? '✓ Bound members now include Orca stores with a matching login. Use only with family-only Orca sessions. Unverified stores remain excluded.'
+      : enabled
+        ? '✓ Enabled trustHostedSources for unverified Orca/T3/ACP stores. Use only when all of them belong to your family account.'
+        : '✓ Disabled trustHostedSources. Bound members skip Orca and unverified T3/ACP stores.');
     return;
   }
 
@@ -1664,6 +1765,10 @@ async function main() {
       );
       const hasMemberClient = targets.some((t) => Boolean(t?.url && t?.token));
       const masterAppliesToSync = masterHosts.length > 0;
+      if (isFirst && !dryRun && hasMemberClient) {
+        const plugins = installHostedPlugins({ cliPath: THIS_CLI_PATH, discover: true });
+        if (!quiet) reportHostedPlugins(plugins, true);
+      }
 
       if (!dryRun && masterAppliesToSync) {
         for (const h of masterHosts) {
@@ -1756,6 +1861,7 @@ async function main() {
         executable: process.execPath,
         cliPath: THIS_CLI_PATH,
       });
+      reportHostedPlugins(info);
       console.log(
         `✓ Enabled /family slash command, Stop auto-sync & zero-secret statusLine quota capture:\n  Skill      : ${info.skillFile}\n  Hooks      : ${info.hooksFile}\n  statusLine : active (${tap.chained ? 'chained with existing statusLine' : 'standalone'})`,
       );
@@ -1763,6 +1869,7 @@ async function main() {
     }
     if (action === 'off' || action === 'uninstall' || action === 'remove') {
       const info = uninstallAntigravityIntegration();
+      if (info.t3.skipped || info.acp.skipped) console.warn('Some hosted plugins could not be removed. Modified files are preserved.');
       const sl = listMasterConfigs().length === 0 ? uninstallStatusLineTap() : { restored: false };
       console.log(
         `✓ Removed agy-family hook (${info.removedHook ? 'deleted' : 'not present'}) and /family skill (${info.removedSkill ? 'deleted' : 'not present'})${sl.restored ? '; restored previous statusLine' : ''}.`,
@@ -1772,6 +1879,7 @@ async function main() {
     const status = inspectAntigravityIntegration();
     const tapStatus = inspectStatusLineTap();
     console.log(`Antigravity /family Integration:`);
+    reportHostedPlugins({ t3: manageHostedPlugins(), acp: manageHostedPlugins({ kind: 'acp' }) });
     console.log(`  Hook       : ${status.hookInstalled ? (status.hookEnabled ? 'enabled' : 'disabled') : 'not installed'} (${status.hooksFile})`);
     const skillLabel = status.skillInstalled
       ? `installed (${status.skillFile})`
@@ -2350,6 +2458,7 @@ async function main() {
       process.exit(1);
     }
     if (res.remaining.length === 0) {
+      removeHostedPlugins();
       console.log('✓ Disconnected from family group and removed local invite token.');
     } else {
       const removed = res.removed[0];
@@ -2414,6 +2523,7 @@ async function main() {
 
     // 2. Remove remaining caches, update artifacts, and lock DBs cleanly.
     for (const f of [
+      'acp-profiles.json',
       'synced-hashes.json',
       'pending-buckets.json',
       'replay-totals.json',

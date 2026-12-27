@@ -1162,7 +1162,7 @@ function computePoolUnattributedPct({
     if (remPct < info.remainingPct - 0.5) continue;
     // During `coverage` lag, suppress `acute` snapshots ONLY if they sit inside the uncovered
     // post-watermark band `[remainingPct, coveredPct)` (which `computePoolPendingCoveragePct` handles),
-    // including a synthetic 100% start backed by a trusted prior-cycle rate (#35).
+    // including a synthetic 100% start backed by a prior rate or an explicit reset.
     const covPct = effectiveCoveredPct != null && Number.isFinite(Number(effectiveCoveredPct))
       ? Number(effectiveCoveredPct)
       : info.coveredPct != null && Number.isFinite(Number(info.coveredPct))
@@ -1256,13 +1256,10 @@ function computePoolUnattributedPct({
 // Isolate the unexplainable portion of a pool drop that occurred after the last full-coverage
 // watermark while one or more active members are offline (`reason === 'coverage'`), subtracting any
 // already-isolated `unattributedIntervals` overlapping `[remainingPct, coveredPct]` to avoid double-counting (#30).
-function computePoolPendingCoveragePct({ poolKey, info, denom, planTier, previousRate, unattributedPct, unattributedIntervals = [] }) {
-  if (info.reason !== 'coverage') return 0;
-  // Without a trusted rate, a synthetic start could suppress existing provisional overages.
-  // Token/step-only activity also lacks a USD basis, so keep its original weights.
-  if (info.coveredPct == null && (!previousRate || (!denom.usd && (denom.tokens || denom.steps)))) return 0;
-  const coveredPct = info.coveredPct ?? 100;
-  if (coveredPct <= info.remainingPct) return 0;
+function computePoolPendingCoveragePct({
+  poolKey, info, denom, planTier, previousRate, effectiveCoveredPct: coveredPct, unattributedPct, unattributedIntervals = [],
+}) {
+  if (info.reason !== 'coverage' || coveredPct == null || coveredPct <= info.remainingPct) return 0;
   let overlapWithUncovered = 0;
   for (const [lo, hi] of unattributedIntervals || []) {
     const oLo = Math.max(info.remainingPct, lo);
@@ -1337,18 +1334,20 @@ export function computeSubscriptionQuotaAllocation({
     for (const m of members) {
       if (poolQuotas[poolKey].get(m.id)?.quotaPct !== 0) positiveShareMembers++;
     }
-    const previousRate =
-      !unlimited &&
-      info.reason === 'coverage' &&
-      (masterSubscriptionQuota.windowSource?.[winKey] || masterSubscriptionQuota.source) !== 'manual'
-        ? previousWeeklyRate(changes.find((r) => r.pool === winKey), info, planTier, members)
-        : null;
-    const effectiveCoveredPct =
-      info.coveredPct != null && Number.isFinite(Number(info.coveredPct))
-        ? Number(info.coveredPct)
-        : previousRate && (denom.usd > 0 || (!denom.tokens && !denom.steps))
-          ? 100
-          : null;
+    const canEstimate = !unlimited && info.reason === 'coverage' &&
+      (masterSubscriptionQuota.windowSource?.[winKey] || masterSubscriptionQuota.source) !== 'manual';
+    const previousRate = canEstimate
+      ? previousWeeklyRate(changes.find((r) => r.pool === winKey), info, planTier, members)
+      : null;
+    // The first reading after a mid-cycle reset may already be below 100%.
+    // If a peer is late, apply the same per-pool tier floor as a measured full
+    // start. A sole reporter's own second device should not relax their limit.
+    const resetAwaitingPeer = canEstimate && info.cycleFloorAt > 0 && info.observedAt > info.cycleFloorAt &&
+      positiveShareMembers >= 2 && info.uncoveredMemberIds.some(id => reportingMemberCount !== 1 || !usage.has(id));
+    // Both snapshot isolation and pending coverage must use the same boundary.
+    // Only synthesize one for priced (or absent) activity, never steps alone.
+    const effectiveCoveredPct = info.coveredPct ??
+      ((previousRate || resetAwaitingPeer) && (denom.usd > 0 || !hasUsage) ? 100 : null);
     const unattrRes = unlimited
       ? { pct: 0, intervals: [] }
       : computePoolUnattributedPct({
@@ -1373,6 +1372,7 @@ export function computeSubscriptionQuotaAllocation({
           planTier,
           unattributedPct,
           previousRate,
+          effectiveCoveredPct,
           unattributedIntervals: unattrRes.intervals,
         });
     const attributedConsumedPct = roundPct(Math.max(0, consumed - unattributedPct - pendingCoveragePct));

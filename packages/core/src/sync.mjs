@@ -9,6 +9,7 @@ import { aggregateHourlyBuckets, DEFAULT_LOOKBACK_DAYS, MAX_BUCKET_AGE_MS, MAX_B
 import {
   applyAccountAttributionFilter,
   detectLocalActiveAccountHash,
+  hostedAccountHistory,
   normalizeSha256Hex,
 } from './account.mjs';
 import { normalizeBaseUrl } from './invite.mjs';
@@ -144,6 +145,7 @@ export async function buildSyncPayload({
   sqlJsModule = null,
   accountLedger = null,
   trustHostedSources = false,
+  trustVerifiedOrca = false,
   fullSync = false,
   resendNativeForks = false,
   lookbackDays = DEFAULT_LOOKBACK_DAYS,
@@ -198,7 +200,9 @@ export async function buildSyncPayload({
     }
   }
   const cleanExpected = normalizeSha256Hex(expectedEmailHash);
+  const hostedHistory = hostedAccountHistory(accountLedger, cleanExpected, startNow);
   const scan = await scanLocalUsage({
+    hostedHistory,
     home,
     roots,
     sourceFilter,
@@ -206,6 +210,7 @@ export async function buildSyncPayload({
     fileCache,
     expectedEmailHash: cleanExpected,
     trustHostedSources: Boolean(trustHostedSources),
+    trustVerifiedOrca,
     forceRead: fullSync,
   });
   const sinceMs = startNow - Math.max(1, Number(lookbackDays) || DEFAULT_LOOKBACK_DAYS) * 24 * 60 * 60 * 1000;
@@ -274,6 +279,10 @@ export async function buildSyncPayload({
     now: postScanNow,
   });
 
+  if (attr.nextLedger && hostedHistory && Object.keys(hostedHistory.records).length) {
+    attr.nextLedger.hosted = hostedHistory.records;
+  }
+
   // Apply usageSince cutoff AFTER account attribution so account-ledger.json still tracks full
   // lookback raw totals; if an admin later moves usageSince earlier (or clears it to null),
   // intervening mismatch syncs will not mistakenly zero out newly exposed historical hours.
@@ -298,7 +307,7 @@ export async function buildSyncPayload({
 
   // When bound mode excludes Orca (default, trustHostedSources off), drop prior Orca entries
   // so old mixed totals cannot carry into later mismatch and delta syncs.
-  if (cleanExpected && !trustHostedSources) {
+  if (cleanExpected && !trustHostedSources && !(trustVerifiedOrca && verifiedHosted.includes('orca'))) {
     for (const map of [nextSyncedHashes, attr.nextLedger.lastRaw, attr.nextLedger.excluded, attr.nextLedger.unknown || {}]) {
       for (const key of Object.keys(map)) if (key.split('|', 2)[1] === 'orca') delete map[key];
     }

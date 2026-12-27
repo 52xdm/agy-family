@@ -7,10 +7,11 @@
 
 import { manualRecoveryGuide } from '../../core/src/version-recovery.mjs';
 import { normalizeModelName } from '../../core/src/protobuf.mjs';
+import { acpDataDirs, readAcpProfiles } from '../../core/src/acp-profiles.mjs';
 import { spawn } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   AGY_FAMILY_VERSION,
@@ -41,6 +42,7 @@ import {
   writeWindowsCmdLauncher,
 } from '../../core/src/index.mjs';
 import { openUrlInSystemBrowser } from './browser.mjs';
+import { manageHostedPlugins } from './hosted-plugin.mjs';
 import { readHostsRegistry, resolveHostEntry, resolveHostStateDir, savedBoardCredentials } from './host.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
 import {
@@ -174,7 +176,7 @@ function isManagedSkillDir(dir) {
   }
 }
 
-const ALLOWED_HOOK_EVENTS = new Set(['pre-invocation', 'stop', 'statusline']);
+const ALLOWED_HOOK_EVENTS = new Set(['pre-invocation', 'stop', 't3-stop', 'acp-stop', 'statusline']);
 
 export function buildHookCommand(executable, cliPath, eventArg, platform = process.platform, { home = '', env = process.env } = {}) {
   if (!ALLOWED_HOOK_EVENTS.has(eventArg)) {
@@ -214,6 +216,25 @@ function stopCommand(executable, cliPath, platform, opts) {
   return [{ type: 'command', command: buildHookCommand(executable, cliPath, 'stop', platform, opts), timeout: 5 }];
 }
 
+export function installHostedPlugins({
+  home = homedir(), cliPath, executable = process.execPath, platform = process.platform,
+  env = home === homedir() ? process.env : {}, discover = false,
+} = {}) {
+  if (discover && !inspectAntigravityIntegration({ home }).hookEnabled) return null;
+  const install = (kind, event) => manageHostedPlugins({
+    home, env, kind, action: discover ? 'discover' : 'install',
+    makeCommand: () => buildHookCommand(executable, cliPath, event, platform, { home, env }),
+  });
+  return { t3: install('t3code', 't3-stop'), acp: install('acp', 'acp-stop') };
+}
+
+export function removeHostedPlugins({ home = homedir(), env = home === homedir() ? process.env : {} } = {}) {
+  const t3 = manageHostedPlugins({ home, env, action: 'remove' });
+  const acp = manageHostedPlugins({ home, env, kind: 'acp', action: 'remove' });
+  removeWindowsCmdLaunchers({ home, env, fileNames: ['agy-family-hook-run-t3-stop.cmd', 'agy-family-hook-run-acp-stop.cmd'] });
+  return { t3, acp };
+}
+
 // Binding a manager alone needs a Stop event, without changing slash commands,
 // existing memberships or a hook that the user disabled in Antigravity.
 export function configureMasterStopHook({
@@ -240,7 +261,7 @@ export function installAntigravityIntegration({
   executable = process.execPath,
   cliPath,
   platform = process.platform,
-  env = process.env,
+  env = home === homedir() ? process.env : {},
 } = {}) {
   if (!cliPath) throw new Error('cliPath is required to install Antigravity hook.');
 
@@ -276,10 +297,11 @@ export function installAntigravityIntegration({
   };
   writeJsonAtomic(hooksFile, nextHooks);
 
-  return { hooksFile, skillFile, migratedLegacySkill, installed: true };
+  const plugins = installHostedPlugins({ home, executable, cliPath, platform, env });
+  return { hooksFile, skillFile, migratedLegacySkill, installed: true, ...plugins };
 }
 
-export function uninstallAntigravityIntegration({ home = homedir(), env = process.env } = {}) {
+export function uninstallAntigravityIntegration({ home = homedir(), env = home === homedir() ? process.env : {} } = {}) {
   const hooksFile = agyHooksPath(home);
   const skillDir = agySkillDir(home);
   const legacyDir = legacyAgySkillDir(home);
@@ -309,7 +331,8 @@ export function uninstallAntigravityIntegration({ home = homedir(), env = proces
     removedSkill = true;
   }
 
-  return { hooksFile, skillDir, removedHook, removedSkill };
+  const plugins = removeHostedPlugins({ home, env });
+  return { hooksFile, skillDir, removedHook, removedSkill, ...plugins };
 }
 
 export function inspectAntigravityIntegration({ home = homedir() } = {}) {
@@ -499,8 +522,20 @@ function buildLockBlockedResponse(plainMessage) {
   };
 }
 
-export function detectHookSurface(payload) {
-  const hint = `${String(payload?.transcriptPath || '')} ${String(payload?.artifactDirectoryPath || '')}`.toLowerCase();
+export function detectHookSurface(payload, home = homedir(), env = home === homedir() ? process.env : {}) {
+  const paths = [payload?.transcriptPath, payload?.artifactDirectoryPath].filter(p => typeof p === 'string' && p);
+  const hint = paths.join(' ').toLowerCase();
+  // Orca can share ~/.gemini/config/hooks.json while overriding the data
+  // directory per conversation. Its login must never replace the CLI login.
+  if (/[\\/](?:(?:agy-sessions|\.gemini[\\/]sessions)[\\/][a-f0-9]{32}|antigravity-acp)[\\/]/.test(hint)) return 'hosted';
+  if (paths.length) {
+    const native = join(home, '.gemini');
+    const inStore = dir => paths.some(path => path.startsWith(join(dir, 'brain') + sep));
+    if (inStore(join(native, 'antigravity-cli'))) return 'cli';
+    if (env.ANTIGRAVITY_HOME && isAbsolute(env.ANTIGRAVITY_HOME) && inStore(env.ANTIGRAVITY_HOME)) return 'hosted';
+    if (env.GEMINI_HOME && resolve(env.GEMINI_HOME) !== native && inStore(join(env.GEMINI_HOME, 'antigravity-cli'))) return 'hosted';
+    if (readAcpProfiles(home, () => {}).some(p => acpDataDirs(p).some(inStore))) return 'hosted';
+  }
   if (/[\\/]antigravity-ide[\\/]/.test(hint)) return 'ide';
   if (/[\\/]antigravity-cli[\\/]/.test(hint)) return 'cli';
   if (/[\\/]antigravity[\\/]/.test(hint)) return 'desktop';
@@ -511,7 +546,8 @@ async function isSurfaceOnPersonalAccount({ cfg, payload, hookEmailHash, home, n
   const expected = normalizeSha256Hex(cfg?.expectedEmailHash || '');
   if (!expected) return false;
   if (hookEmailHash) return hookEmailHash !== expected;
-  const surface = detectHookSurface(payload);
+  const surface = detectHookSurface(payload, home);
+  if (surface === 'hosted') return false;
   try {
     const detected = await detectLocalActiveAccountHash({
       home,
@@ -1021,7 +1057,7 @@ async function pickHookMembership({
   let activeHash = hookEmailHash || '';
   let activeBySource = null;
   const strictSurface = !allowFallback && !hookEmailHash;
-  if (!activeHash) {
+  if (!activeHash && surface !== 'hosted') {
     try {
       const detected = await detectLocalActiveAccountHash({
         home,
@@ -1323,10 +1359,10 @@ export async function handlePreInvocation(
 ) {
   if (!payload || typeof payload !== 'object') return {};
 
-  const surface = detectHookSurface(payload);
+  const surface = detectHookSurface(payload, home);
   const hookEmail = extractEmailFromHookPayload(payload);
   const hookEmailHash = hookEmail ? hashEmailSha256(hookEmail) : '';
-  if (hookEmailHash) {
+  if (hookEmailHash && surface !== 'hosted') {
     writeActiveAccountCache(hookEmailHash, { home, slot: surface, source: 'hook', now });
   }
 
@@ -1640,6 +1676,7 @@ export async function handlePreInvocation(
   if (cmd.kind === 'join') {
     try {
       const nextCfg = await joinFamilyBoard(cmd.invite, { home, now, fetchFn, forceReplace: Boolean(cmd.force) });
+      installHostedPlugins({ home, executable, cliPath, platform, discover: true });
       const syncOut = syncRunner
         ? await syncRunner({ cfg: nextCfg, fullSync: true, home })
         : await runHeadlessSync({ cfg: nextCfg, fullSync: true, home, fetchFn });
@@ -1677,6 +1714,7 @@ export async function handlePreInvocation(
       );
     }
     if (res.remaining.length === 0) {
+      removeHostedPlugins({ home });
       return buildZeroTokenResponse('✅ 已退出家庭组并清除本地邀请 Token（~/.config/agy-family/client.json）。');
     }
     const leftName = sanitizePlainInline(res.removed[0]?.boardTitle || res.removed[0]?.url || '', 60);
@@ -1798,6 +1836,7 @@ export async function handlePreInvocation(
         '尚未加入家庭组。请粘贴家庭组管理员发来的邀请码执行：\n\n/family join agyfam://join?d=...',
       );
     }
+    installHostedPlugins({ home, executable, cliPath, platform, discover: true });
     if (syncable.length === 1) {
       const cfg = syncable[0];
       try {
@@ -1944,6 +1983,7 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
     expectedEmailHash: cfg.expectedEmailHash || '',
     accountLedger: prevLedger,
     trustHostedSources: Boolean(cfg.trustHostedSources),
+    trustVerifiedOrca: cfg.trustVerifiedOrca === true,
     fullSync,
     resendNativeForks: !fullSync && prevResult?.resendNativeForks === true,
     lookbackDays,
@@ -1977,7 +2017,7 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
   assertCurrentClient(cfg, home);
   clearLastSyncError({ home, stateDir });
   const localSavedAt = Date.now();
-  writeJsonAtomic(lastResPath, { ...res, localSavedAt }, 0o600);
+  writeJsonAtomic(lastResPath, { ...res, localSavedAt, skippedHostedSources: scan.skippedHostedSources }, 0o600);
   writeLockStateFromSyncResult(res, { cfg, home, now: localSavedAt });
   rememberServerSyncInterval({ home, stateDir, intervalSeconds: res?.syncIntervalSeconds });
   if (res.usageSyncComplete) noteAutoSyncCompleted({ home, stateDir });

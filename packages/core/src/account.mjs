@@ -9,7 +9,7 @@
 //    so even switching accounts mid-hour never pollutes family group usage or share percentages.
 
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { toHourBucketMs } from './buckets.mjs';
@@ -401,26 +401,42 @@ export function readEmailFromCliTokenFile(home) {
 export function inspectHostedRootAuth(conversationsDir) {
   if (!conversationsDir) return { kind: 'unverified', authType: '', emailHash: null };
   const appDataDir = dirname(conversationsDir);
-  let authType = '';
-  const settingsPath = join(appDataDir, 'settings.json');
-  if (existsSync(settingsPath)) {
+  function localFile(path) {
     try {
-      const parsed = JSON.parse(readFileSync(settingsPath, 'utf8'));
-      const rawType = String(parsed?.auth?.type || '').trim().toLowerCase();
-      if (rawType) {
-        authType = rawType;
-        if (NON_OAUTH_HOSTED_AUTH_TYPES.has(rawType)) {
-          return { kind: 'non-oauth', authType: rawType, emailHash: null };
-        }
-      }
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      return stat?.isFile() && stat.size <= 1024 * 1024;
     } catch {
-      // Ignore malformed settings.json and continue checking token files.
+      return false;
     }
   }
+  function readConfig(filename, folder = '') {
+    try {
+      const dir = join(appDataDir, folder);
+      if (folder && !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return null;
+      const path = join(dir, filename);
+      return localFile(path) ? JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')) : null;
+    } catch {
+      // Invalid JSON errors can contain secrets. Check the other independent signals.
+      return null;
+    }
+  }
+  const normalize = value => typeof value === 'string' ? value.trim().toLowerCase() : '';
+  // ACP authenticate can persist a billing override without clearing the OAuth
+  // token. Only recognize documented selectors, never infer billing from a key's presence.
+  const method = normalize(readConfig('acp-auth-state.json', 'cache')?.methodId);
+  const settings = readConfig('settings.json');
+  const type = normalize(settings?.auth?.type);
+  const provider = normalize(settings?.modelProvider);
+  const excluded = [method, type, provider === 'gemini' ? 'gemini-api-key' : provider]
+    .find(value => NON_OAUTH_HOSTED_AUTH_TYPES.has(value));
+  if (excluded) return { kind: 'non-oauth', authType: excluded, emailHash: null };
+  const authType = [method, type].find(value => value === 'oauth-personal' || value === 'oauth-business') || '';
 
   let best = { email: '', mtimeMs: 0 };
   for (const filename of ['antigravity-oauth-token', 'antigravity-oauth-token-unified', 'acp_token.json']) {
-    const res = readEmailFromOAuthTokenFile(join(appDataDir, filename));
+    const tokenPath = join(appDataDir, filename);
+    if (!localFile(tokenPath)) continue;
+    const res = readEmailFromOAuthTokenFile(tokenPath);
     if (res.email && res.mtimeMs >= best.mtimeMs) {
       best = res;
     }
@@ -432,6 +448,37 @@ export function inspectHostedRootAuth(conversationsDir) {
     }
   }
   return { kind: 'unverified', authType, emailHash: null };
+}
+
+// A personal/API profile is never scanned. Remember the time range between
+// the last matching observation and the last conflicting one, so switching
+// back cannot retroactively charge those steps to the family. These keys
+// and timestamps are per membership and stay in the local account ledger.
+export function hostedAccountHistory(ledger, expected, now) {
+  if (!expected) return null;
+  const previous = ledger?.expectedEmailHash === expected ? ledger.hosted || {} : {};
+  const records = {};
+  for (const [id, row] of Object.entries(previous)) {
+    // Keep exclusions even beyond the default lookback: full rescans and
+    // all-time odometers must never reclaim past personal usage.
+    if (isSha256Hex(id) && (row?.ranges?.length || row?.at >= now - LEDGER_RETENTION_MS)) records[id] = row;
+  }
+  function observe(dir, auth) {
+    const id = createHash('sha256').update(dir).digest('hex');
+    const last = records[id];
+    const ranges = Array.isArray(last?.ranges) ? [...last.ranges] : [];
+    if (auth.kind === 'unverified') return ranges;
+    const at = Math.max(last?.at || 0, now);
+    const conflict = auth.kind === 'non-oauth' || auth.emailHash !== expected;
+    if (conflict) {
+      const start = last?.at || 0;
+      if (ranges.at(-1)?.[1] === start) ranges[ranges.length - 1] = [ranges.at(-1)[0], at];
+      else ranges.push([start, at]);
+    }
+    records[id] = ranges.length ? { at, ranges } : { at };
+    return ranges;
+  }
+  return { observe, records };
 }
 
 function decodeSqliteItemValue(raw) {

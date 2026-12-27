@@ -2,6 +2,15 @@
 
 All notable changes to **agy-family** are documented in this file.
 
+## [0.7.28] - 2026-12-27
+
+- T3 Code and registered Antigravity ACP profiles can queue usage uploads after each turn using a local Stop plugin. Existing profile hooks stay intact. Use `agy-family acp add <gemini-dir>` for isolated clients and `agy-family doctor --offline` to check registration and skipped stores. Default `agy acp` clients such as Paseo share the CLI store.
+- Discover Orca desktop and remote/WSL stores, including `~/.orca/agy-sessions`. For devices using Orca exclusively with a family account, `agy-family trust-hosted orca` opts bound members into matching verified Orca logins without trusting other unverified stores. Bound members still skip Orca by default.
+- Preserve native login state across hosted hooks, exclude observed personal or API billing intervals on later scans, and prevent duplicate reporting across storage aliases. Narrowing trust rebuilds unverified hosted retries from eligible local files. Sync pending usage before upgrading and keep the original databases.
+- After a marked mid-cycle reset, the board holds unexplained weekly consumption pending when another member is behind and priced usage can be estimated. Backfill recalculates the split separately for Gemini and Claude.
+
+Upgrade the board and member clients. No additional migration is needed from 0.7.27. Restart active ACP sessions after installing hooks. The Stop plugin does not intercept prompts. Account changes entirely between scans cannot be reconstructed.
+
 ## [0.7.18] - 2026-12-17
 
 - Fixed [#39](https://github.com/xy-tuoren/agy-family/issues/39) via PR [#40](https://github.com/xy-tuoren/agy-family/pull/40) (plus Round-2 hardening): isolated `master.json` v2 bindings per normalized board URL so one admin can manage multiple independent family boards with distinct master accounts without silent overwrites, cross-board quota misrouting, or dual-device pending-refresh claim races.

@@ -54,13 +54,13 @@ Beyond transparent tracking and Webhook alerts, `agy-family` can **automatically
 
 - **How to enable**: Open **Admin Console → Quotas &amp; Rules → Over-Quota Action** and choose one of three tiers:
   1. **Notify only (default)**: Highlights over-quota status on the board and sends optional Webhook alerts without blocking chat.
-  2. **Manual lock**: Admins can lock or unlock individual members anytime from the Members tab.
+  2. **Manual lock** — In Members, click Lock, select all pools, Gemini only or Claude only, enter an optional reason and save. A single-pool pause can end at its weekly reset or when a manager releases it.
   3. **Auto-lock (`auto-lock`)**: Automatically intercepts subsequent model requests locally before they run once a member exceeds their limit.
 - **Example interception notice shown to the member**:
   > 🔒 agy-family blocked this request: Your family Gemini shared quota is over the agreed limit (172.5% of personal limit, 34.5% of shared pool / 20% share). Gemini models are paused per group policy and expected to reset in 6d3h. The Claude pool still has quota available — switch explicitly to a Claude model or a personal non-family Google account to continue (`/family` for details).
 - **Key safeguards**:
   - **Per-pool enforcement**: In dual-pool mode, hitting your Gemini limit only pauses Gemini while allowing explicit Claude models (and vice versa).
-  - **Instant unlock &amp; automatic reset**: Automatically clears when the weekly pool resets; raising a member's quota or clicking Unlock in Admin Console takes effect on their very next request.
+  - **Timed pauses** — The board saves the chosen pool’s reset time. If the time is unknown or has changed, refresh and confirm it. Releasing the pause or reaching its deadline restores the automatic policy. Independent limits still apply. Raising the share leaves manual pauses in place. Each device enforces the policy after receiving it. Choose an allowed model explicitly because automatic selection could use a paused pool.
   - **Pending usage after a weekly reset**: While devices are behind, Gemini and Claude are estimated separately. Before the family has verified five percentage points of usage this week, the server can use the previous cycle's trusted rate for the same family, plan and pool. Unexplained drops stay pending until usage is recalculated after sync. Without a current checkpoint or a usable sample, the board usually splits the full drop across reported usage. After a marked mid-cycle reset, if another member is behind and usage has a reference price, the board uses the plan and pool to estimate how much of the drop those reports can explain. The remainder stays pending. Manual balances do not trigger this estimate. Each pool keeps one internal sample with the reset time, plan, active member IDs and reference cost per percentage point. Upgrades leave it empty. Each pool checks its own timestamps so late or same-time replays of plan changes and balance increases cannot clear a newer sample.
   - **Auto-lock while devices are offline**: By default, substantial reported usage can trigger a provisional lock, which clears if later syncs bring usage under the limit. To avoid these locks, enable **Quotas & rules → Auto-lock → Wait for usage sync before auto-locking** (`autoLockRequireFullSync`, off by default). For subscriptions, provisional overages then trigger alerts and show who still needs to sync. Gemini and Claude are verified separately. Offline devices can delay a pool lock, but manual locks and individual spending caps still apply.
   - **Exemptions and usage reports during a lock** — Managers are exempt by default, personal accounts remain usable and `/family` always works. When only Claude is locked, `lock.bypassed` alerts include only Claude increases. Hourly totals cannot identify when a request started. A report may include backfill or work already in progress.
@@ -68,6 +68,10 @@ Beyond transparent tracking and Webhook alerts, `agy-family` can **automatically
 ---
 
 ## Quick Start (Node.js ≥ 22.13)
+
+**Upgrading from v0.7.28** — One manager upgrades each board. Back up the database first. Docker and Node.js migrate the existing volume or SQLite file on startup. On Cloudflare, update the original project with the new `agy-family deploy` or apply [0026](./packages/worker/migrations/0026_device_activity.sql) and [0027](./packages/worker/migrations/0027_member_lock_pool.sql) to the existing D1 database before deploying the Worker. Existing manual locks still cover all pools.
+
+Members can keep their enrollment without deploying a board. Clients on v0.7.28 already understand single-pool pauses. For the new trigger and hook timestamps, policy receipts and separate offline expiration of concurrent manual and automatic limits, run `agy-family update` and then `agy-family sync` on each client host.
 
 ### 1. Family Manager: Deploy Your Board (Pick One)
 
@@ -152,6 +156,16 @@ agy-family sync --dry-run --no-probe
 - Use `agy-family hook status` to see plugin counts and `agy-family doctor --offline` to check for missing plugins and skipped databases. For conflicts, read-only profiles or clients without hook support, keep `agy-family sync --watch --no-probe` running on the host. `agy-family hook off` removes unmodified managed plugins.
 - Bound accounts exclude hosted stores with a known different login or API billing. The client keeps observed account-switch intervals locally to avoid charging personal usage after a switch back. Changes that start and end between scans cannot be reconstructed reliably. Use separate profiles per account.
 
+#### Identify a device that is behind
+
+Expand **Device activity** under a member to compare usage coverage, the last complete scan, its successful upload, the trigger and the device’s last verified quota observation. The next successful sync reports the previous pre-invocation check and policy receipt. Missing signals show as unknown. The new fields carry only timestamps and a predefined trigger.
+
+Online status indicates recent contact. The sync interval controls upload frequency. `Stop` needs a turn to finish, and `sync --watch` needs a running process. Run `agy-family doctor --offline` on the device to inspect local activity. Only clients running `PreInvocation` can block before sending. A Stop-only plugin handles uploads.
+
+#### Clearing local conversations
+
+The server keeps reported usage. When a complete scan confirms removal of previously synced history, the board records an informational event without increasing risk counts or sending alerts. Live rollbacks, abnormal reductions within a session and incomplete uploads still undergo integrity checks. Turns removed before the first scan cannot be recovered.
+
 #### Usage jumped after forking a conversation
 
 Desktop, standalone IDE and CLI each count shared history once and keep the turns added in every branch. Step fingerprints stay on the device.
@@ -170,7 +184,13 @@ The subscription board's **Cycle** filter counts Gemini and Claude from their re
 
 The board detects some rebounds automatically. Managers can also mark the reset time. When a reset splits an hour, the weekly calculation subtracts the last observed counters per device, source and model at the reset. For example, if 100 steps were reported before the reset and the hourly total reaches 105, the new cycle counts 5 steps. Historical reports still show 105.
 
-The server periodically removes temporary readings and receipt time offsets older than 15 days. Splits are approximate if readings are missing from before an upgrade, the first upload spans a reset, or rapid updates were combined. Node.js migrates automatically. Apply D1 migrations through [0025](./packages/worker/migrations/0025_quota_checkpoints.sql) on Cloudflare.
+The server periodically removes temporary readings and receipt time offsets older than 15 days. Splits are approximate if readings are missing from before an upgrade, the first upload spans a reset, or rapid updates were combined. Mid-hour splits use the readings introduced in [0025](./packages/worker/migrations/0025_quota_checkpoints.sql).
+
+#### Estimate when a weekly pool will run out
+
+Expand **Weekly outlook** for the average daily consumption of Gemini and Claude, the time to early exhaustion or projected usage at reset. Pace uses the whole pool’s consumption since the current weekly start, independent of chart dates. It requires a valid reading, six hours of observations and at least five percentage points consumed.
+
+Capacity estimates scale attributed usage by 100 divided by attributed percentage points at the observed model mix. Reference costs, weighted costs and tokens appear separately. Estimates require at least five attributed percentage points and 80% coverage of consumption. The board explains missing uploads and mismatched readings. Member details show a daily weighted budget based on the remaining share and time, or the remaining budget when less than a day is left. Estimates have no effect on shares, enforcement or alerts.
 
 #### Sync both quota pools when you only use the IDE
 

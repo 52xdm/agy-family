@@ -2,6 +2,15 @@
 
 All notable changes to **agy-family** are documented in this file.
 
+## [0.7.29] - 2026-12-28
+
+- [#70](https://github.com/xy-tuoren/agy-family/issues/70) Keep verified cleanup of previously synced conversations informational, including exact retries of the same historical reduction. Retain server totals and keep integrity checks for live or unconfirmed changes.
+- [#68](https://github.com/xy-tuoren/agy-family/issues/68) Show per-device scan, successful upload, sync trigger, verified quota observation, pre-invocation check and policy receipt. Missing signals stay unknown. Use `agy-family doctor --offline` for local checks.
+- [#67](https://github.com/xy-tuoren/agy-family/issues/67) Pause all models or just Gemini or Claude for a member. Single-pool pauses can end at the selected weekly reset. Returning to automatic policy preserves independent limits.
+- [#63](https://github.com/xy-tuoren/agy-family/issues/63) Estimate each weekly pool’s pace, projected exhaustion, equivalent reference cost, weighted cost and tokens. Member budgets and estimates are for planning only.
+
+Managers should back up and upgrade the existing board once. Node.js and Docker migrate SQLite on startup. Apply D1 migrations `0026_device_activity.sql` and `0027_member_lock_pool.sql` before deploying the Worker. Existing manual locks keep their full scope. Members keep their enrollment. Update member clients for the new diagnostic signals and independent offline expiry of overlapping restrictions. Stop-only integrations support uploads only.
+
 ## [0.7.28] - 2026-12-27
 
 - T3 Code and registered Antigravity ACP profiles can queue usage uploads after each turn using a local Stop plugin. Existing profile hooks stay intact. Use `agy-family acp add <gemini-dir>` for isolated clients and `agy-family doctor --offline` to check registration and skipped stores. Default `agy acp` clients such as Paseo share the CLI store.

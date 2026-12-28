@@ -1303,6 +1303,14 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
     display: none;
   }
   .member-edit-form.open { display: block; }
+  .manual-lock-fields[hidden] { display: none; }
+  .manual-scope-note {
+    margin: 5px 0 9px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--body);
+    overflow-wrap: anywhere;
+  }
   .quota-budget-box {
     background: var(--canvas-soft);
     border: 1px solid var(--hairline);

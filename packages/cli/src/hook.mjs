@@ -597,7 +597,7 @@ function isEffectiveLockActive(lock, now, lockSnap = null) {
   return true;
 }
 
-export function doesLockApplyToModel(lock, modelName, now = Date.now(), lockSnap = null) {
+function appliesToModel(lock, modelName, now, lockSnap) {
   if (!isEffectiveLockActive(lock, now, lockSnap)) return false;
   const scopedPools = Array.isArray(lock.lockedPools)
     ? lock.lockedPools.filter((p) => p === 'gemini' || p === 'thirdParty')
@@ -610,16 +610,29 @@ export function doesLockApplyToModel(lock, modelName, now = Date.now(), lockSnap
   return scopedPools.includes(modelPool);
 }
 
+export function doesLockApplyToModel(lock, modelName, now = Date.now(), lockSnap = null) {
+  if (lock?.manualPool && lock.automaticLock) {
+    return appliesToModel({ ...lock, lockedPools: [lock.manualPool] }, modelName, now, lockSnap) ||
+      appliesToModel(lock.automaticLock, modelName, now, lockSnap);
+  }
+  return appliesToModel(lock, modelName, now, lockSnap);
+}
+
 function formatLockBlockedMessage({ lock, statusSnapshot, cfg, now }) {
+  if (lock?.manualPool && lock.automaticLock) {
+    if (!isEffectiveLockActive(lock, now, statusSnapshot)) lock = lock.automaticLock;
+    else if (!isEffectiveLockActive(lock.automaticLock, now, statusSnapshot)) lock = { ...lock, lockedPools: [lock.manualPool] };
+  }
   const parts = [];
   const src = String(lock?.source || 'manual');
   const reason = sanitizePlainInline(lock?.reason || '', 160);
   const scopedPools = Array.isArray(lock?.lockedPools)
     ? lock.lockedPools.filter((p) => p === 'gemini' || p === 'thirdParty')
     : [];
-  const singleLockedPool = src === 'auto-quota' && scopedPools.length === 1 ? scopedPools[0] : '';
+  const singleLockedPool = scopedPools.length === 1 ? scopedPools[0] : '';
   if (src === 'manual') {
-    parts.push(`家庭组管理员已手动锁定当前成员${reason ? `（原因：${reason}）` : ''}。`);
+    const scope = singleLockedPool === 'thirdParty' ? 'Claude 池' : singleLockedPool === 'gemini' ? 'Gemini 池' : '当前成员';
+    parts.push(`家庭组管理员已手动锁定${scope}${reason ? `（原因：${reason}）` : ''}。`);
   } else if (src === 'auto-quota') {
     const lockedPoolSnap =
       singleLockedPool && lock?.poolQuota?.poolKey === singleLockedPool
@@ -656,9 +669,9 @@ function formatLockBlockedMessage({ lock, statusSnapshot, cfg, now }) {
   } else {
     parts.push('当前成员已被家庭组管理员暂停使用。');
   }
-  const until = Number(lock?.until || statusSnapshot?.resetAt || 0);
+  const until = Number(lock?.until || (src !== 'manual' && statusSnapshot?.resetAt) || 0);
   if (until > now) {
-    parts.push(`预计 ${fmtResetCdShort(until - now)} 后自动恢复。`);
+    parts.push(src === 'manual' ? `约 ${fmtResetCdShort(until - now)} 后自动恢复原策略。` : `预计 ${fmtResetCdShort(until - now)} 后自动恢复。`);
   }
   if (src === 'auto-quota' && lock?.provisional) {
     const pending = Array.isArray(lock.pendingMembers)
@@ -1110,7 +1123,7 @@ function formatSingleSyncOutcome({ res, cfg, fullSync, now }) {
   const lockSuffix = isEffectiveLockActive(m.lock, now)
     ? `\n\n🔒 客户端锁定生效中：${
         m.lock.source === 'manual'
-          ? '管理员已手动锁定'
+          ? '管理员已手动锁定' + (scopedPool === 'gemini' ? ' Gemini 池' : scopedPool === 'thirdParty' ? ' Claude 池' : '')
           : scopedPool === 'thirdParty'
             ? 'Claude 池已触发超额自动锁定（切回 Gemini 模型仍可继续使用）'
             : scopedPool === 'gemini'

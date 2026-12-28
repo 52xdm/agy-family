@@ -454,8 +454,9 @@ async function loadMemberDetail(memberId, opts) {
           ? detailLock.deferredPools.includes(poolKey)
           : detailLock?.deferred),
       );
+      const manualHere = detailLock?.source === 'manual' && (!detailLock.manualPool || poolKey === detailLock.manualPool);
       const poolLockBadge = poolLockedHere
-        ? '<span class="ntag ntag-over" title="' + esc(detailLock.source === 'manual' ? (lang === 'zh' ? '管理员已手动锁定' : 'Manually locked') : (lang === 'zh' ? '该模型池已触发超额自动锁定' : 'Auto-locked for this pool')) + '">' + esc(detailLock.source === 'manual' ? (lang === 'zh' ? '手动锁' : 'Manual') : (lang === 'zh' ? '已锁' : 'Locked')) + '</span>'
+        ? '<span class="ntag ntag-over" title="' + esc(manualHere ? manualLockSummary(detailLock) : (lang === 'zh' ? '该模型池已触发超额自动锁定' : 'Auto-locked for this pool')) + '">' + esc(manualHere ? (lang === 'zh' ? '手动锁' : 'Manual') : (lang === 'zh' ? '已锁' : 'Locked')) + '</span>'
         : poolDeferredHere
           ? '<span class="ntag ntag-warn" title="' + esc(poolPendingFull ? (lang === 'zh' ? '暂缓自动锁 · 待 ' + poolPendingFull + ' 同步' : 'Auto-lock held · awaiting ' + poolPendingFull) : (lang === 'zh' ? '暂缓自动锁' : 'Auto-lock held')) + '">' + esc(lang === 'zh' ? '暂缓锁' : 'Held') + '</span>'
           : '';
@@ -1434,7 +1435,7 @@ function buildQuotaTipHtml(memberId) {
       ? (m.lock.lockedPools[0] === 'thirdParty' ? 'Claude' : 'Gemini')
       : '';
     const lockLine = m.lock.source === 'manual'
-      ? (lang === 'zh' ? '当前为管理员手动锁定' + (m.lock.reason ? '（' + m.lock.reason + '）' : '') : 'Manually locked by admin')
+      ? manualLockSummary(m.lock)
       : (lang === 'zh'
           ? '已触发自动锁定' + (scoped ? '（仅限 ' + scoped + ' 池）' : '') + (cd ? ' · 预计 ' + cd + ' 后恢复' : '')
           : 'Auto-locked' + (scoped ? ' (' + scoped + ' pool)' : '') + (cd ? ' · resets in ' + cd : ''));
@@ -1596,11 +1597,12 @@ function renderBoard(d, opts) {
         const scoped = Array.isArray(meLock.lockedPools) && meLock.lockedPools.length === 1 ? meLock.lockedPools[0] : '';
         bCls = 'callout show warn-box';
         if (meLock.source === 'manual') {
-          const reasonTxt = meLock.reason ? (lang === 'zh' ? '（' + meLock.reason + '）' : ' (' + meLock.reason + ')') : '';
+          const other = scoped === 'thirdParty' ? 'Gemini' : 'Claude';
+          const hint = scoped
+            ? (lang === 'zh' ? '。可明确选择 ' + other + ' 模型继续使用。' : '. Select a ' + other + ' model to continue.')
+            : (lang === 'zh' ? '。如需调整，请联系管理员。' : '. Contact the manager for changes.');
           bHtml = lockIco + '<span class="my-banner-text"><span class="callout-strong">' + esc(me.name) + '</span> ' +
-            esc(lang === 'zh'
-              ? '当前已被管理员手动锁定' + reasonTxt + resetNote + '。切换非家庭组个人 Google 账号可正常使用，或联系管理员解锁。'
-              : 'is manually locked by the family manager' + reasonTxt + resetNote + '. Switch to a personal Google account to continue or ask the manager to unlock.') + '</span>';
+            esc(manualLockSummary(meLock) + hint) + '</span>';
         } else if (scoped === 'gemini' || scoped === 'thirdParty') {
           const lockedFam = scoped === 'thirdParty' ? 'Claude' : 'Gemini';
           const altFam = scoped === 'thirdParty' ? 'Gemini' : 'Claude';

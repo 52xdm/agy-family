@@ -90,9 +90,14 @@ async function usageReceivedDuringLock({ db, member, settings, now, envDefaults,
   if (mode === 'unlocked') return null;
   if (mode === 'locked') {
     const lockedAt = Number(member.locked_at) || null;
-    if (lockedAt && now < lockedAt + grace) return null;
-    const usage = significantUsage(deltas.filter(d => !lockedAt || d.hourEnd > lockedAt));
-    return usage && { ...usage, lockedAt, label: '管理员手动锁定' };
+    const pool = ['gemini', 'thirdParty'].includes(member.lock_pool) ? member.lock_pool : null;
+    const prefix = pool === 'thirdParty' ? 'Claude ' : pool === 'gemini' ? 'Gemini ' : '';
+    if (!lockedAt || now >= lockedAt + grace) {
+      const usage = significantUsage(deltas.filter(d => !lockedAt || d.hourEnd > lockedAt), pool ? [pool] : null);
+      if (usage) return { ...usage, lockedAt, pool, label: prefix + '管理员手动锁定' };
+    }
+    if (!pool) return null;
+    deltas = deltas.filter(d => d.pool !== pool);
   }
   // Retain the existing notification throttle. last_seen_at is not a lock timestamp.
   const lastSeen = Number(member.last_seen_at);
@@ -101,7 +106,8 @@ async function usageReceivedDuringLock({ db, member, settings, now, envDefaults,
   const recent = deltas.filter(d => d.hourEnd > now - 2 * 3_600_000);
   if (!significantUsage(recent)) return null;
   const board = await buildBoardPayload(db, { period: 'today', envDefaults, now, preloadedSettings: settings });
-  const lock = board.members.find(m => m.id === member.id)?.lock;
+  const effective = board.members.find(m => m.id === member.id)?.lock;
+  const lock = mode === 'locked' ? effective?.automaticLock : effective;
   if (!lock?.locked) return null;
   const usage = significantUsage(recent, lock.lockedPools);
   if (!usage) return null;

@@ -26,7 +26,8 @@ export const MAX_FAMILY_MEMBERS = 6;
 // 2026-12-25.1 = quota_pool_changes.cycle_floor_at (#60) and member_tokens additional device invites (#57).
 // 2026-12-26.1 = earlier hourly observations for mid-hour quota resets (#60).
 // 2026-12-28.1 = independent device activity timestamps (#68).
-export const SCHEMA_VERSION = '2026-12-28.1';
+// 2026-12-28.2 = optional manual lock scope (#67).
+export const SCHEMA_VERSION = '2026-12-28.2';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
 export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
 export const DEVICES_BACKFILLED_KEY = 'devices_backfilled_v1';
@@ -67,6 +68,7 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     last_email_hash TEXT,
     last_account_status TEXT,
     lock_mode TEXT NOT NULL DEFAULT 'auto',
+    lock_pool TEXT,
     lock_reason TEXT,
     lock_until INTEGER,
     locked_at INTEGER,
@@ -342,6 +344,7 @@ const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
       ['last_email_hash', 'ALTER TABLE members ADD COLUMN last_email_hash TEXT'],
       ['last_account_status', 'ALTER TABLE members ADD COLUMN last_account_status TEXT'],
       ['lock_mode', "ALTER TABLE members ADD COLUMN lock_mode TEXT NOT NULL DEFAULT 'auto'"],
+      ['lock_pool', 'ALTER TABLE members ADD COLUMN lock_pool TEXT'],
       ['lock_reason', 'ALTER TABLE members ADD COLUMN lock_reason TEXT'],
       ['lock_until', 'ALTER TABLE members ADD COLUMN lock_until INTEGER'],
       ['locked_at', 'ALTER TABLE members ADD COLUMN locked_at INTEGER'],

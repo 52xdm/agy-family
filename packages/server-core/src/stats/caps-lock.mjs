@@ -313,7 +313,7 @@ function collectUniquePendingNames(...lists) {
 
 /**
  * Evaluate effective client lock state for a member.
- * - Manual `locked` always blocks the bound family account until unlocked or `lock_until` expires.
+ * - A manual lock adds a restriction. It never lifts an automatic lock on the other pool.
  * - Manual `unlocked` explicitly exempts the member from `auto-lock` until cleared or `lock_until` expires.
  * - Under global `overQuotaAction === 'auto-lock'`, non-manager members reaching confirmed `over` quota,
  *   or an explicit USD cap are automatically locked. By default substantial provisional usage also locks
@@ -321,7 +321,18 @@ function collectUniquePendingNames(...lists) {
  * - `autoLockRequireFullSync` defers all provisional subscription overages, not just low-usage ones.
  *   Each pool is evaluated independently so a pending pool cannot delay a confirmed lock in another.
  */
-export function evaluateMemberLockState({
+export function evaluateMemberLockState(options = {}) {
+  const lock = evaluateLock(options);
+  if (!lock.manualPool || lock.policy !== 'auto-lock') return lock;
+  const automatic = evaluateLock({ ...options, member: { ...options.member, lock_mode: 'auto' } });
+  if (!automatic.locked) return lock;
+  const both = !automatic.lockedPools || automatic.lockedPools.some(pool => pool !== lock.manualPool);
+  // Older clients can enforce the combined scope. Newer clients can also
+  // expire the two restrictions separately before the next status refresh.
+  return { ...lock, lockedPools: both ? [...QUOTA_POOL_KEYS] : lock.lockedPools, automaticLock: automatic };
+}
+
+function evaluateLock({
   member = {},
   settings = {},
   quotaMode = 'relative',
@@ -348,9 +359,11 @@ export function evaluateMemberLockState({
   const lockedAt = Number.isFinite(parsedLockedAt) && parsedLockedAt > 0 ? Math.round(parsedLockedAt) : null;
 
   if (mode === 'locked') {
+    const pool = member?.lock_pool ?? member?.lockPool;
     return {
       locked: true,
       source: 'manual',
+      ...(pool === 'gemini' || pool === 'thirdParty' ? { manualPool: pool, lockedPools: [pool] } : {}),
       mode: 'locked',
       rawMode,
       reason,

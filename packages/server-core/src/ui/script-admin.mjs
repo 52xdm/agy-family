@@ -347,8 +347,8 @@ async function loadAdmin() {
       const lockInfo = m.lock || { locked: false, source: 'none', mode: 'auto', rawMode: 'auto', reason: '' };
       const isLockedNow = Boolean(lockInfo.locked);
       const lockAdminTag = renderMemberLockTag(lockInfo, { showExempt: true });
-      const curLockMode = lockInfo.rawMode || m.lock_mode || 'auto';
-      const curLockReason = m.lock_reason || '';
+      const curLockMode = lockInfo.mode || 'auto';
+      const curLockReason = curLockMode === 'auto' ? '' : m.lock_reason || '';
       const isManualLockedNow = isLockedNow && lockInfo.source === 'manual';
       const manualLockHintHtml = isManualLockedNow
         ? '<label class="quota-unlock-check" data-manual-lock-note="' + esc(m.id) + '">' +
@@ -408,6 +408,7 @@ async function loadAdmin() {
             '<button class="btn btn-sm btn-danger" data-act="delete" data-id="' + esc(m.id) + '">' + esc(t('del')) + '</button>' +
           '</div>' +
         '</div>' +
+        (isManualLockedNow ? '<div class="manual-scope-note">' + esc(manualLockSummary(lockInfo)) + '</div>' : '') +
         renderVersionReports((m.versionReports || []).filter((r) => r.status === 'blocked' || r.status === 'update')) + devListHtml +
         '<div class="member-edit-form" id="edit-form-' + esc(m.id) + '">' +
           '<div class="row-2">' +
@@ -435,6 +436,7 @@ async function loadAdmin() {
             '<div class="field"><label>' + esc(t('lockModeLbl')) + '</label><select data-f="lockMode"><option value="auto"' + (curLockMode === 'auto' ? ' selected' : '') + '>' + esc(lang === 'zh' ? '跟随全局策略（默认）' : 'Follow group policy') + '</option><option value="locked"' + (curLockMode === 'locked' ? ' selected' : '') + '>' + esc(lang === 'zh' ? '手动锁定（客户端拦截）' : 'Manual lock (block client)') + '</option><option value="unlocked"' + (curLockMode === 'unlocked' ? ' selected' : '') + '>' + esc(lang === 'zh' ? '豁免自动锁（允许继续用）' : 'Exempt from auto-lock') + '</option></select></div>' +
             '<div class="field"><label>' + esc(t('lockReasonLbl')) + '</label><input data-f="lockReason" maxlength="160" placeholder="' + esc(lang === 'zh' ? '如：本周已超额，周日重置后恢复' : 'e.g. Over weekly share until Sunday reset') + '" value="' + esc(curLockReason) + '" /></div>' +
           '</div>' +
+          manualLockFields(m, data.masterSubscriptionQuota) +
           '<div class="field">' +
             '<label>' + esc(t('usageSinceLbl')) + ' <span class="mono" style="opacity:.7">(' + esc(tzTagStr) + ')</span></label>' +
             '<input data-f="usageSince" data-orig-val="' + esc(usageSinceInputVal) + '" data-tz-min="' + esc(String(tzMin)) + '" class="mono" type="datetime-local" value="' + esc(usageSinceInputVal) + '" />' +
@@ -2283,6 +2285,49 @@ document.getElementById('newQuotaMaxBtn')?.addEventListener('click', () => {
   inp.focus();
 });
 
+function manualLockFields(member, quota) {
+  const zh = lang === 'zh';
+  const lock = member.lock?.source === 'manual' ? member.lock : null;
+  const pool = lock?.manualPool || 'all';
+  const option = (value, label) => '<option value="' + value + '" data-reset="' +
+    (Number(quota?.[value]?.weeklyResetAt) || 0) + '"' + (value === pool ? ' selected' : '') + '>' + esc(label) + '</option>';
+  return '<div class="manual-lock-fields" data-lock-fields hidden><div class="row-2">' +
+    '<div class="field"><label>' + (zh ? '暂停范围' : 'Pause scope') + '</label>' +
+    '<select data-f="lockPool" aria-label="' + (zh ? '暂停范围' : 'Pause scope') + '" data-original="' + esc(pool) + '">' +
+    option('all', zh ? '全部模型池' : 'All pools') + option('gemini', zh ? '仅 Gemini' : 'Gemini only') +
+    option('thirdParty', zh ? '仅 Claude' : 'Claude only') + '</select></div>' +
+    '<div class="field"><label>' + (zh ? '解除时间' : 'Release') + '</label>' +
+    '<select data-f="lockExpiry" aria-label="' + (zh ? '解除时间' : 'Release') + '">' +
+    (lock?.until ? '<option value="keep" data-until="' + Number(lock.until) + '">' +
+      esc((zh ? '保留至 ' : 'Keep until ') + fmtBoardTime(lock.until)) + '</option>' : '') +
+    '<option value="manual">' + (zh ? '手动解除' : 'Until manually released') + '</option>' +
+    '<option value="reset">' + (zh ? '该池本周重置时' : 'At weekly pool reset') + '</option></select></div>' +
+    '</div><div class="manual-scope-note" data-lock-hint aria-live="polite"></div></div>';
+}
+
+function syncManualLockFields(form) {
+  const fields = form?.querySelector('[data-lock-fields]');
+  if (!fields) return;
+  fields.hidden = form.querySelector('[data-f="lockMode"]').value !== 'locked';
+  if (fields.hidden) return;
+  const zh = lang === 'zh';
+  const scope = fields.querySelector('[data-f="lockPool"]');
+  const expiry = fields.querySelector('[data-f="lockExpiry"]');
+  const reset = Number(scope.selectedOptions[0]?.dataset.reset);
+  const canReset = scope.value !== 'all' && reset > Date.now();
+  const keep = expiry.querySelector('[value="keep"]');
+  if (keep) keep.disabled = scope.value !== scope.dataset.original;
+  expiry.querySelector('[value="reset"]').disabled = !canReset;
+  if (expiry.selectedOptions[0]?.disabled) expiry.value = 'manual';
+  const msg = scope.value === 'all'
+    ? (zh ? '手动锁定全部模型池。' : 'All model pools will be paused.')
+    : canReset
+      ? (zh ? '该池本轮重置时间为 ' : 'This pool resets at ') + fmtBoardTime(reset) +
+        (zh ? '。到期后恢复原自动策略。' : '. Timed pauses revert to the original policy.')
+      : (zh ? '重置时间未知，请先刷新额度或选择手动解除。' : 'Reset unknown. Refresh quota or release manually.');
+  fields.querySelector('[data-lock-hint]').textContent = msg;
+}
+
 document.getElementById('adminMemberList').addEventListener('change', (e) => {
   const chk = e.target.closest('input[data-clear-lock-mid]');
   if (chk) {
@@ -2290,6 +2335,7 @@ document.getElementById('adminMemberList').addEventListener('change', (e) => {
     const form = document.getElementById('edit-form-' + mid);
     const sel = form?.querySelector('select[data-f="lockMode"]');
     if (sel) sel.value = chk.checked ? 'auto' : 'locked';
+    syncManualLockFields(form);
     return;
   }
   const sel = e.target.closest('select[data-f="lockMode"]');
@@ -2297,6 +2343,9 @@ document.getElementById('adminMemberList').addEventListener('change', (e) => {
     const form = sel.closest('.member-edit-form');
     const chk2 = form?.querySelector('input[data-f="clearManualLock"]');
     if (chk2) chk2.checked = sel.value === 'auto';
+  }
+  if (sel || e.target.matches('[data-f="lockPool"], [data-f="lockExpiry"]')) {
+    syncManualLockFields(e.target.closest('.member-edit-form'));
   }
 });
 
@@ -2347,8 +2396,12 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
       setVal('quotaPct', savedM.quota_pct ?? '');
       setVal('quotaPctGemini', savedM.quota_pct_gemini ?? '');
       setVal('quotaPct3p', savedM.quota_pct_3p ?? '');
-      setVal('lockMode', (savedM.lock && savedM.lock.rawMode) || savedM.lock_mode || 'auto');
-      setVal('lockReason', savedM.lock_reason || '');
+      const savedLock = savedM.lock;
+      setVal('lockMode', savedLock?.mode || 'auto');
+      setVal('lockReason', savedLock?.mode === 'auto' ? '' : savedM.lock_reason || '');
+      setVal('lockPool', savedLock?.manualPool || 'all');
+      setVal('lockExpiry', savedLock?.source === 'manual' && savedLock.until ? 'keep' : 'manual');
+      syncManualLockFields(form);
       setVal('email', '');
     }
     const sinceInp = form.querySelector('input[data-f="usageSince"]');
@@ -2364,6 +2417,15 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
     if (errSpan) errSpan.textContent = '';
   };
 
+  if (act === 'lock') {
+    const form = document.getElementById('edit-form-' + id);
+    if (!form.classList.contains('open')) resetMemberEditForm(form, id);
+    form.classList.add('open');
+    form.querySelector('[data-f="lockMode"]').value = 'locked';
+    syncManualLockFields(form);
+    form.querySelector('[data-f="lockPool"]').focus();
+    return;
+  }
   if (act === 'edit') {
     const form = document.getElementById('edit-form-' + id);
     const isNowOpen = form?.classList.toggle('open');
@@ -2424,6 +2486,21 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
       lockReason: clearingManualLock ? '' : val('lockReason').trim(),
       ...(clearingManualLock ? { lockUntil: null } : {}),
     };
+    if (effectiveLockMode === 'locked') {
+      patchBody.lockPool = val('lockPool');
+      const expiry = val('lockExpiry');
+      if (expiry === 'reset') {
+        const reset = Number(form.querySelector('[data-f="lockPool"]').selectedOptions[0]?.dataset.reset);
+        if (!(reset > Date.now())) {
+          if (errSpan) errSpan.textContent = lang === 'zh' ? '重置时间未知或已过期，请刷新额度。' : 'Reset time unavailable. Refresh quota.';
+          return;
+        }
+        patchBody.lockUntilReset = true;
+        patchBody.expectedResetAt = reset;
+      } else {
+        patchBody.lockUntil = expiry === 'keep' ? Number(form.querySelector('[value="keep"]').dataset.until) : null;
+      }
+    }
     const usageSinceEl = form.querySelector('input[data-f="usageSince"]');
     if (usageSinceEl) {
       const origSinceVal = usageSinceEl.getAttribute('data-orig-val') || '';
@@ -2492,12 +2569,10 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
     });
     return;
   }
-  if (act === 'lock' || act === 'unlock') {
+  if (act === 'unlock') {
     const lockSrc = btn.getAttribute('data-lock-src') || 'manual';
     const rawLockUntil = Number(btn.getAttribute('data-lock-until') || 0);
-    const nextLockMode = act === 'lock'
-      ? 'locked'
-      : (lockSrc === 'auto-quota' || lockSrc === 'auto-cap' ? 'unlocked' : 'auto');
+    const nextLockMode = lockSrc === 'auto-quota' || lockSrc === 'auto-cap' ? 'unlocked' : 'auto';
     const cycleExemptUntil = nextLockMode === 'unlocked' && rawLockUntil > Date.now() ? rawLockUntil : null;
     await withBtnLoading(btn, async () => {
       await adminReq('/api/admin/members/' + encodeURIComponent(id), {
@@ -2509,13 +2584,11 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
         }),
       });
       showToast(
-        act === 'lock'
-          ? (lang === 'zh' ? '已锁定该成员（客户端将在约 1 分钟内生效拦截）' : 'Member locked (client blocks within ~1 min)')
-          : nextLockMode === 'unlocked'
+        nextLockMode === 'unlocked'
             ? (lang === 'zh'
                 ? (cycleExemptUntil ? '已解锁并豁免本轮自动锁（重置后自动恢复）' : '已解锁并豁免自动锁')
                 : (cycleExemptUntil ? 'Unlocked for this cycle (auto-restores on reset)' : 'Unlocked and exempted from auto-lock'))
-            : (lang === 'zh' ? '已解除锁定' : 'Member unlocked'),
+            : (lang === 'zh' ? '已解除手动锁定，恢复自动策略' : 'Manual pause cleared. Automatic policy restored.'),
       );
       await loadAdmin();
       await fetchBoard({ silent: true });

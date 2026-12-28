@@ -1,0 +1,125 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { doesLockApplyToModel } from '../packages/cli/src/hook.mjs';
+import { evaluateMemberLockState } from '../packages/server-core/src/stats.mjs';
+import { hour, issueBoard } from './fixtures/issue-board.mjs';
+
+async function setup(t, { balances = true } = {}) {
+  const app = issueBoard(t);
+  const { api, add, now } = app;
+  const alice = await add('Alice', { quotaPct: 50 });
+  await add('Bob', { quotaPct: 50 });
+  const patch = (body, status = 200) => api('admin/members/' + alice.member.id, { method: 'PATCH', body, status });
+  const status = () => api('member/status', { token: alice.token });
+  const gemini = now() + hour;
+  const thirdParty = now() + 3 * hour;
+  if (balances) await api('admin/master-quota', { method: 'POST', body: {
+    observedAt: now(), geminiWeeklyPct: 85, geminiWeeklyResetAt: gemini,
+    thirdPartyWeeklyPct: 53, thirdPartyWeeklyResetAt: thirdParty,
+  } });
+  return { ...app, alice, patch, status, gemini, thirdParty };
+}
+
+test('#67: both devices receive only the selected pool until its own weekly reset, then resume automatic policy', async t => {
+  const { patch, status, now, advance, api, sync, alice, thirdParty } = await setup(t);
+  const saved = await patch({ lockMode: 'locked', lockPool: 'thirdParty', lockUntilReset: true, lockReason: '本轮暂停' });
+  assert.equal(saved.lockUntil, thirdParty);
+  for (const deviceId of ['first-device', 'second-device']) {
+    const { member } = await sync(alice, { deviceId });
+    assert.equal(member.lock.source, 'manual');
+    assert.deepEqual(member.lock.lockedPools, ['thirdParty']);
+    assert.equal(member.lock.until, thirdParty);
+    assert.equal(member.lock.reason, '本轮暂停');
+    assert.equal(doesLockApplyToModel(member.lock, 'Gemini 4 Neon', now()), false);
+    assert.equal(doesLockApplyToModel(member.lock, 'Claude Opus 5.5', now()), true);
+    assert.equal(doesLockApplyToModel(member.lock, 'auto', now()), true);
+    assert.equal(doesLockApplyToModel(member.lock, 'Claude Opus 5.5', thirdParty), false);
+  }
+  advance(2 * hour);
+  assert.deepEqual((await status()).lock.lockedPools, ['thirdParty']);
+  const detail = await api('board/member/' + alice.member.id);
+  assert.deepEqual(detail.lock.lockedPools, ['thirdParty']);
+  assert.equal((await api('board')).members.find(m => m.id === alice.member.id).lock.until, thirdParty);
+  const admin = (await api('admin/overview')).members.find(m => m.id === alice.member.id);
+  assert.equal(admin.lock_pool, 'thirdParty');
+  assert.equal(admin.quota_pct, 50);
+  advance(hour);
+  assert.equal((await status()).lock.mode, 'auto');
+  assert.equal((await status()).lock.locked, false);
+});
+
+test('#67: unavailable or changed reset times never become a permanent lock; expired pauses stay expired on edit', async t => {
+  const { patch, status, advance, gemini, now } = await setup(t);
+  const pause = { lockMode: 'locked', lockPool: 'gemini', lockUntilReset: true };
+  await patch({ ...pause, lockPool: 'anything' }, 400);
+  await patch({ ...pause, lockUntil: gemini }, 400);
+  await patch({ ...pause, lockPool: 'all' }, 400);
+  await patch({ ...pause, expectedResetAt: gemini + 1000 }, 409);
+  assert.equal((await status()).lock.locked, false);
+  await patch({ ...pause, expectedResetAt: gemini });
+  assert.equal((await patch({ name: 'New name' })).lockUntil, gemini);
+  advance(gemini - now());
+  await patch({ name: 'Renamed again' });
+  assert.equal((await status()).lock.mode, 'auto');
+  const noReset = await setup(t, { balances: false });
+  await noReset.patch(pause, 400);
+  assert.equal((await noReset.status()).lock.locked, false);
+  await noReset.patch({ ...pause, lockUntilReset: false });
+  assert.deepEqual((await noReset.status()).lock.lockedPools, ['gemini']);
+  assert.equal((await noReset.status()).lock.until, null);
+  await noReset.patch({ lockMode: 'auto' });
+  assert.equal((await noReset.status()).lock.locked, false);
+  await noReset.patch({ lockMode: 'locked' });
+  assert.equal((await noReset.status()).lock.lockedPools, undefined);
+});
+
+test('#67: a manual pool pause cannot exempt a member from an independent automatic restriction', () => {
+  const now = Date.UTC(2026, 11, 28, 12);
+  const input = {
+    now, quotaMode: 'subscription', quotaPct: 50,
+    settings: { overQuotaAction: 'auto-lock' },
+    member: { role: 'member', lock_mode: 'locked', lock_pool: 'thirdParty', lock_until: now + hour },
+    subscriptionUsage: {
+      gemini: { status: 'over', quotaPct: 50, available: true, resetAt: now + 2 * hour },
+      thirdParty: { status: 'ok', quotaPct: 50, available: true, resetAt: now + hour },
+    },
+  };
+  const both = evaluateMemberLockState(input);
+  assert.equal(doesLockApplyToModel(both, 'Gemini 4 Neon', now), true);
+  assert.equal(doesLockApplyToModel(both, 'Claude Opus 5.5', now), true);
+  assert.equal(doesLockApplyToModel(both, 'Gemini 4 Neon', now + hour), true);
+  assert.equal(doesLockApplyToModel(both, 'Claude Opus 5.5', now + hour), false);
+  const after = evaluateMemberLockState({ ...input, now: now + hour });
+  assert.equal(after.source, 'auto-quota');
+  assert.deepEqual(after.lockedPools, ['gemini']);
+});
+
+test('#67: a Claude-only manual pause excludes allowed Gemini from both alert thresholds and totals', async t => {
+  const { api, patch, sync, alice, now, advance } = await setup(t);
+  await patch({ lockMode: 'locked', lockPool: 'thirdParty', lockReason: '休息一下' });
+  advance(4 * 60_000);
+  const bucket = (model, steps) => ({ hourMs: Math.floor(now() / hour) * hour, source: 'cli', model, steps, inputTokens: steps * 10000 });
+  const alerts = async () => (await api('admin/overview')).integrityEvents.filter(e => e.kind === 'lock.bypassed');
+  await sync(alice, { buckets: [bucket('Gemini 4 Neon', 50)] });
+  assert.equal((await alerts()).length, 0);
+  advance(4 * 60_000);
+  await sync(alice, { buckets: [bucket('Gemini 4 Neon', 100), bucket('Claude Opus 5.5', 6)] });
+  const [alert] = await alerts();
+  assert.match(alert.summary, /Claude.*\+6 轮/);
+});
+
+test('#67: pause summary shows scope, reason and the selected reset in board time', async () => {
+  const { renderDashboardJs } = await import('../packages/server-core/src/ui.mjs');
+  const { runInNewContext } = await import('node:vm');
+  const js = renderDashboardJs();
+  const src = ['fmtBoardTime', 'manualLockSummary'].map(name =>
+    js.match(new RegExp('^function ' + name + '\\([\\s\\S]*?^\\}', 'm'))?.[0]).join('\n');
+  for (const lang of ['zh', 'en']) {
+    const summary = runInNewContext(src + '\nmanualLockSummary', { lang, boardTzOffsetMin: 480 });
+    const text = summary({ manualPool: 'thirdParty', reason: 'test-pause', until: Date.UTC(2026, 11, 28, 2, 30) });
+    assert.match(text, /Claude/);
+    assert.match(text, /test-pause/);
+    assert.match(text, /12\/28 10:30/);
+    assert.match(summary({}), lang === 'zh' ? /全部.*手动解除/ : /All.*released/);
+  }
+});

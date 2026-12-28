@@ -277,6 +277,15 @@ function formatPendingMembersShort(names, maxNames) {
     ? shown.join(sep) + ' 等 ' + arr.length + ' 人'
     : shown.join(sep) + ' +' + (arr.length - limit);
 }
+function manualLockSummary(lock) {
+  const zh = lang === 'zh';
+  const pool = lock.manualPool === 'thirdParty' ? 'Claude' : lock.manualPool === 'gemini' ? 'Gemini' : '';
+  const scope = pool || (zh ? '全部模型池' : 'All pools');
+  const expiry = lock.until ? (zh ? '至 ' : 'Until ') + fmtBoardTime(lock.until) : (zh ? '等待手动解除' : 'Until manually released');
+  const combined = lock.automaticLock?.locked && (lock.lockedPools?.length || 0) > 1;
+  return [(zh ? '手动暂停 ' : 'Manual pause · ') + scope, lock.reason, expiry,
+    combined ? (zh ? '另一池受自动策略限制' : 'Other pool restricted by policy') : ''].filter(Boolean).join(' · ');
+}
 function renderMemberLockTag(lockInfo, opts) {
   if (!lockInfo) return '';
   const lockSvg = '<span class="ntag-lock-ico" aria-hidden="true"><svg width="10" height="10" viewBox="0 0 16 16" fill="none"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.6"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span>';
@@ -290,14 +299,14 @@ function renderMemberLockTag(lockInfo, opts) {
     const scopedPool = Array.isArray(lockInfo.lockedPools) && lockInfo.lockedPools.length === 1 ? lockInfo.lockedPools[0] : null;
     const isManual = lockInfo.source === 'manual';
     const label = isManual
-      ? t('lockedTag')
+      ? t('lockedTag') + (lockInfo.manualPool ? ' · ' + (lockInfo.manualPool === 'gemini' ? 'Gemini' : 'Claude') : '')
       : scopedPool === 'thirdParty'
         ? (lang === 'zh' ? '已自动锁（仅限 Claude 池）' : 'Auto-locked (Claude only)')
         : scopedPool === 'gemini'
           ? (lang === 'zh' ? '已自动锁（仅限 Gemini 池）' : 'Auto-locked (Gemini only)')
           : t('autoLockedTag');
     let tip = isManual
-      ? (lang === 'zh' ? '管理员手动锁定' : 'Manually locked by manager')
+      ? manualLockSummary(lockInfo)
       : scopedPool === 'thirdParty'
         ? (lang === 'zh' ? 'Claude 池超额自动锁定（Gemini 池仍可正常使用，重置后自动恢复）' : 'Claude auto-locked (Gemini pool remains usable until reset)')
         : scopedPool === 'gemini'
@@ -308,7 +317,7 @@ function renderMemberLockTag(lockInfo, opts) {
         ? '；基于当前大量已上报消耗触发，待 ' + (pendingFull || '其他成员') + ' 同步后若核实未超额将自动解除'
         : '; triggered by substantial reported usage, and auto-releases if ' + (pendingFull || 'unsynced peers') + ' sync and bring share under 100%';
     }
-    if (lockInfo.reason) tip += ' · ' + lockInfo.reason;
+    if (!isManual && lockInfo.reason) tip += ' · ' + lockInfo.reason;
     return '<span class="ntag ntag-over" title="' + esc(tip) + '">' + lockSvg + '<span>' + esc(label) + '</span></span>';
   }
   if (lockInfo.deferred) {

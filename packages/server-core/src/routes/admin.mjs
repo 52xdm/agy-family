@@ -936,9 +936,19 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         return adminJsonRes({ error: 'lockUntilReset must be a boolean.' }, 400);
       }
       const requestedPool = body.lockPool === 'all' ? null : body.lockPool;
+      if (requestedPool && nextLockMode !== 'locked') {
+        return adminJsonRes({ error: 'A pool pause requires a manual lock.' }, 400);
+      }
+      if (body.expectedResetAt !== undefined && !body.lockUntilReset) {
+        return adminJsonRes({ error: 'expectedResetAt requires lockUntilReset.' }, 400);
+      }
       const nextLockPool = nextLockMode !== 'locked' ? null :
         requestedPool !== undefined ? requestedPool : wasLocked ? existing.lock_pool : null;
       const changedLock = nextLockMode === 'locked' && (!wasLocked || nextLockPool !== existing.lock_pool);
+      if (changedLock && wasLocked && existing.lock_until && body.lockUntilReset === undefined &&
+          body.lockDurationHours === undefined && body.lockUntil === undefined) {
+        return adminJsonRes({ error: 'Choose an expiry when changing the scope of a timed pause.' }, 400);
+      }
       let nextLockReason = expired ? null : existing.lock_reason || null;
       if (body.lockReason !== undefined) {
         const cleanedReason = sanitizeLockReason(body.lockReason);

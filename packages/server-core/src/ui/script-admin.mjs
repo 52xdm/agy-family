@@ -2297,28 +2297,36 @@ function manualLockFields(member, quota) {
     option('all', zh ? '全部模型池' : 'All pools') + option('gemini', zh ? '仅 Gemini' : 'Gemini only') +
     option('thirdParty', zh ? '仅 Claude' : 'Claude only') + '</select></div>' +
     '<div class="field"><label>' + (zh ? '解除时间' : 'Release') + '</label>' +
-    '<select data-f="lockExpiry" aria-label="' + (zh ? '解除时间' : 'Release') + '">' +
-    (lock?.until ? '<option value="keep" data-until="' + Number(lock.until) + '">' +
-      esc((zh ? '保留至 ' : 'Keep until ') + fmtBoardTime(lock.until)) + '</option>' : '') +
-    '<option value="manual">' + (zh ? '手动解除' : 'Until manually released') + '</option>' +
-    '<option value="reset">' + (zh ? '该池本周重置时' : 'At weekly pool reset') + '</option></select></div>' +
+    '<select data-f="lockExpiry" data-until="' + (Number(lock?.until) || 0) + '" aria-label="' +
+    (zh ? '解除时间' : 'Release') + '"></select></div>' +
     '</div><div class="manual-scope-note" data-lock-hint aria-live="polite"></div></div>';
 }
 
-function syncManualLockFields(form) {
+function manualExpiryChoices(value, canReset, keepUntil) {
+  const zh = lang === 'zh';
+  const choices = [['manual', zh ? '手动解除' : 'Until manually released']];
+  if (keepUntil) choices.unshift(['keep', (zh ? '保留至 ' : 'Keep until ') + fmtBoardTime(keepUntil)]);
+  if (canReset) choices.push(['reset', zh ? '该池本周重置时' : 'At weekly pool reset']);
+  if (!choices.some(([key]) => key === value)) choices.unshift(['', zh ? '请选择解除时间' : 'Choose when to release']);
+  return choices;
+}
+
+function syncManualLockFields(form, restoreExpiry) {
   const fields = form?.querySelector('[data-lock-fields]');
   if (!fields) return;
   fields.hidden = form.querySelector('[data-f="lockMode"]').value !== 'locked';
-  if (fields.hidden) return;
   const zh = lang === 'zh';
   const scope = fields.querySelector('[data-f="lockPool"]');
   const expiry = fields.querySelector('[data-f="lockExpiry"]');
   const reset = Number(scope.selectedOptions[0]?.dataset.reset);
   const canReset = scope.value !== 'all' && reset > Date.now();
-  const keep = expiry.querySelector('[value="keep"]');
-  if (keep) keep.disabled = scope.value !== scope.dataset.original;
-  expiry.querySelector('[value="reset"]').disabled = !canReset;
-  if (expiry.selectedOptions[0]?.disabled) expiry.value = 'manual';
+  const until = Number(expiry.dataset.until);
+  const keepUntil = scope.value === scope.dataset.original && until > Date.now() ? until : 0;
+  const selected = restoreExpiry ?? expiry.value;
+  const choices = manualExpiryChoices(selected, canReset, keepUntil);
+  expiry.replaceChildren(...choices.map(([key, label]) => new Option(label, key, false, key === selected)));
+  syncCustomSelects(form);
+  if (fields.hidden) return;
   const msg = scope.value === 'all'
     ? (zh ? '手动锁定全部模型池。' : 'All model pools will be paused.')
     : canReset
@@ -2400,8 +2408,7 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
       setVal('lockMode', savedLock?.mode || 'auto');
       setVal('lockReason', savedLock?.mode === 'auto' ? '' : savedM.lock_reason || '');
       setVal('lockPool', savedLock?.manualPool || 'all');
-      setVal('lockExpiry', savedLock?.source === 'manual' && savedLock.until ? 'keep' : 'manual');
-      syncManualLockFields(form);
+      syncManualLockFields(form, savedLock?.source === 'manual' && savedLock.until ? 'keep' : 'manual');
       setVal('email', '');
     }
     const sinceInp = form.querySelector('input[data-f="usageSince"]');
@@ -2423,7 +2430,8 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
     form.classList.add('open');
     form.querySelector('[data-f="lockMode"]').value = 'locked';
     syncManualLockFields(form);
-    form.querySelector('[data-f="lockPool"]').focus();
+    const scope = form.querySelector('[data-f="lockPool"]');
+    (scope._cselectBtn || scope).focus();
     return;
   }
   if (act === 'edit') {
@@ -2489,6 +2497,10 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
     if (effectiveLockMode === 'locked') {
       patchBody.lockPool = val('lockPool');
       const expiry = val('lockExpiry');
+      if (!expiry) {
+        if (errSpan) errSpan.textContent = lang === 'zh' ? '请重新选择解除时间。' : 'Choose when to release the pause.';
+        return;
+      }
       if (expiry === 'reset') {
         const reset = Number(form.querySelector('[data-f="lockPool"]').selectedOptions[0]?.dataset.reset);
         if (!(reset > Date.now())) {
@@ -2498,7 +2510,7 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
         patchBody.lockUntilReset = true;
         patchBody.expectedResetAt = reset;
       } else {
-        patchBody.lockUntil = expiry === 'keep' ? Number(form.querySelector('[value="keep"]').dataset.until) : null;
+        patchBody.lockUntil = expiry === 'keep' ? Number(form.querySelector('[data-f="lockExpiry"]').dataset.until) : null;
       }
     }
     const usageSinceEl = form.querySelector('input[data-f="usageSince"]');

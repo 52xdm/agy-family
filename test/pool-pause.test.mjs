@@ -51,12 +51,16 @@ test('#67: both devices receive only the selected pool until its own weekly rese
 test('#67: unavailable or changed reset times never become a permanent lock; expired pauses stay expired on edit', async t => {
   const { patch, status, advance, gemini, now } = await setup(t);
   const pause = { lockMode: 'locked', lockPool: 'gemini', lockUntilReset: true };
+  await patch({ lockPool: 'gemini' }, 400);
+  await patch({ lockMode: 'locked', lockPool: 'gemini', expectedResetAt: gemini }, 400);
   await patch({ ...pause, lockPool: 'anything' }, 400);
   await patch({ ...pause, lockUntil: gemini }, 400);
   await patch({ ...pause, lockPool: 'all' }, 400);
   await patch({ ...pause, expectedResetAt: gemini + 1000 }, 409);
   assert.equal((await status()).lock.locked, false);
   await patch({ ...pause, expectedResetAt: gemini });
+  await patch({ lockPool: 'thirdParty' }, 400);
+  assert.deepEqual((await status()).lock.lockedPools, ['gemini']);
   assert.equal((await patch({ name: 'New name' })).lockUntil, gemini);
   advance(gemini - now());
   await patch({ name: 'Renamed again' });
@@ -71,6 +75,21 @@ test('#67: unavailable or changed reset times never become a permanent lock; exp
   assert.equal((await noReset.status()).lock.locked, false);
   await noReset.patch({ lockMode: 'locked' });
   assert.equal((await noReset.status()).lock.lockedPools, undefined);
+});
+
+test('#67: a scope change must not silently turn a timed pause into a permanent one', async () => {
+  const { renderDashboardJs } = await import('../packages/server-core/src/ui.mjs');
+  const { runInNewContext } = await import('node:vm');
+  const js = renderDashboardJs();
+  const src = js.match(/^function manualExpiryChoices\([\s\S]*?^\}/m)?.[0];
+  assert.ok(src);
+  const choices = runInNewContext(src + '\nmanualExpiryChoices', { lang: 'zh', fmtBoardTime: String });
+  const keys = (...args) => Array.from(choices(...args), item => item[0]);
+  assert.deepEqual(keys('manual', false, 0), ['manual']);
+  assert.deepEqual(keys('manual', true, 0), ['manual', 'reset']);
+  assert.deepEqual(keys('reset', false, 0), ['', 'manual']);
+  assert.deepEqual(keys('keep', true, 0), ['', 'manual', 'reset']);
+  assert.deepEqual(keys('keep', true, 125), ['keep', 'manual', 'reset']);
 });
 
 test('#67: a manual pool pause cannot exempt a member from an independent automatic restriction', () => {

@@ -482,7 +482,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     if (needOdoRead || nativeChunk) {
       preReadSpecs.push({
         key: 'prevOdo',
-        sql: 'SELECT max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, session_watermarks_json, native_forks_fixed FROM device_odometers WHERE member_id = ? AND device_id = ?',
+        sql: 'SELECT max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, last_nonzero_at, session_watermarks_json, native_forks_fixed FROM device_odometers WHERE member_id = ? AND device_id = ?',
         params: [member.id, deviceId],
         optional: true,
       });
@@ -586,6 +586,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     }
 
     const prevOdo = preReadByKey.prevOdo?.[0] || null;
+    const prevDeviceThroughAt = Number(preReadByKey.prevCov?.[0]?.through_at) || 0;
     const isPre078Upgrade = Boolean(
       observation?.client_version &&
         clientVersion &&
@@ -763,6 +764,10 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     let sessionWipeSummary = null;
     let sessionWipeSeverity = 'warn';
     let hasOdometerDbDrop = false;
+    let coveredCleanup = false;
+    const accepted = normalizedBuckets.length + skippedBeforeUsageSinceIndexes.length;
+    const scanThrough = unverifiedHostedTotals || nativeUpgrade?.resend
+      ? null : acceptedCoverage(body, { accountStatus, count: accepted, blocked: 0, now });
     // Keep the old odometer while waiting for the client to send missing fork
     // hours. Without those rows a lower total alone cannot prove a correction.
     if (needOdoRead && !nativeUpgrade?.resend) {
@@ -803,7 +808,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         if (hasOdometerDbDrop || hasOdometerStepWipe) {
           const recentOdoShrink = !hasOdometerDbDrop
             ? await db.get(
-                `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'odometer.shrink' AND detected_at >= ? LIMIT 1`,
+                `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'odometer.shrink' AND severity != 'info' AND detected_at >= ? LIMIT 1`,
                 [member.id, deviceId, now - 6 * 60 * 60_000],
               )
             : null;
@@ -820,27 +825,43 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         incomingSessions: body.sessionWatermarks,
         now,
       });
+      // Only a previously acknowledged scan can establish coverage. The
+      // deletion report itself cannot vouch for a missing hour (#70).
+      const removedSteps = prevLastSteps - allTimeSteps;
+      coveredCleanup = Boolean(
+        prevOdo?.last_nonzero_at && prevDeviceThroughAt > 0 && scanThrough > prevDeviceThroughAt &&
+        !body.incompleteSync && !isClientVersionDowngrade && !shouldRebaselineOdometer &&
+        (dbFiles < prevLastDb || (dbFiles === prevLastDb && sessEval.vanishedSteps >= removedSteps)) &&
+        removedSteps > 0 && !sessEval.shrunkenCount &&
+        (sessEval.latestVanishedAt || 0) <= prevDeviceThroughAt &&
+        rollbackFindings.every(f => f.hourMs + 3_600_000 <= prevDeviceThroughAt) &&
+        // Older conversations can age out of the anonymous session list.
+        // Require enough previously retained steps from completed hours.
+        (sessEval.vanishedSteps >= removedSteps || Number((await db.get(
+          'SELECT SUM(steps) AS n FROM usage_buckets WHERE member_id = ? AND device_id = ? AND bucket_hour_ms <= ?',
+          [member.id, deviceId, prevDeviceThroughAt - 3_600_000],
+        ))?.n) >= removedSteps) &&
+        !(await hasPriorDowngrade())
+      );
       if (!shouldRebaselineOdometer && !odometerShrinkSummary && (sessEval.vanishedCount > 0 || sessEval.shrunkenCount > 0)) {
+        const hasDummyPadding = Boolean(prevOdo && dbFiles > prevLastDb && allTimeSteps > prevLastSteps);
+        const highRisk = !coveredCleanup && (
+          sessEval.shrunkenCount > 0 || sessEval.vanishedCount >= 2 ||
+          sessEval.vanishedSteps >= 120 || (hasDummyPadding && sessEval.vanishedSteps >= 20)
+        );
+        sessionWipeSeverity = highRisk ? 'high' : 'info';
         const recentSess = await db.get(
-          `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'session.wipe' AND detected_at >= ? LIMIT 1`,
-          [member.id, deviceId, now - 6 * 3_600_000],
+          `SELECT id FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'session.wipe' AND severity = ? AND detected_at >= ? LIMIT 1`,
+          [member.id, deviceId, sessionWipeSeverity, now - 6 * 3_600_000],
         );
         if (!recentSess) {
           const parts = [];
           if (sessEval.vanishedCount > 0) parts.push(`${sessEval.vanishedCount} 个近期活跃会话消失（共 ${sessEval.vanishedSteps} 轮）`);
           if (sessEval.shrunkenCount > 0) parts.push(`${sessEval.shrunkenCount} 个会话步数异常减少（共减少 ${sessEval.shrunkenSteps} 轮）`);
-          const hasDummyPadding = Boolean(prevOdo && dbFiles > prevLastDb && allTimeSteps > prevLastSteps);
-          const isHighRiskSessionWipe =
-            sessEval.shrunkenCount > 0 ||
-            sessEval.vanishedCount >= 2 ||
-            sessEval.vanishedSteps >= 120 ||
-            (hasDummyPadding && sessEval.vanishedSteps >= 20);
-          if (isHighRiskSessionWipe) {
-            sessionWipeSeverity = 'high';
+          if (highRisk) {
             sessionWipeSummary = `${member.name} 的设备 #${deviceId.slice(-4)} 检测到单会话记录异常：${parts.join('，')}。即使总步数看似不变或增加，单条历史对话删除也会被匿名会话里程表捕获；已上报到服务端的统计不受影响。`;
           } else {
-            sessionWipeSeverity = 'info';
-            sessionWipeSummary = `${member.name} 的设备 #${deviceId.slice(-4)} 移除了 1 个近期对话（共 ${sessEval.vanishedSteps} 轮），通常为侧边栏正常清理；已上报到服务端的统计不受影响。`;
+            sessionWipeSummary = `${member.name} 的设备 #${deviceId.slice(-4)} 移除了 ${sessEval.vanishedCount} 个近期对话（共 ${sessEval.vanishedSteps} 轮），通常为侧边栏正常清理。已上报到服务端的统计不受影响。`;
           }
         }
       }
@@ -911,7 +932,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         (sample.usdDrop >= 3.0 && sample.dropRatio >= 0.5) ||
         (scored.length >= 2 && totalUsdDrop >= 5.0);
 
-      if (isMaterialRollback) {
+      if (isMaterialRollback && !coveredCleanup) {
         const hourLabel = fmtBoardHourZh(sample.hourMs, settings.timezoneOffsetMin);
         const moreNote = scored.length > 1 ? `，共涉及 ${scored.length} 个时段` : '';
         const causeNote = hasOdometerDbDrop
@@ -952,7 +973,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
           member.name,
           deviceId,
           'odometer.shrink',
-          hasOdometerDbDrop || rollbackAlertSummary ? 'high' : 'warn',
+          coveredCleanup ? 'info' : hasOdometerDbDrop || rollbackAlertSummary ? 'high' : 'warn',
           odometerShrinkSummary.slice(0, 400),
           now,
         ],
@@ -1061,10 +1082,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     const blockingRollbackCount =
       rollbackFindings.length > 0 && isMaterialRollback && !allRollbacksPastHour ? rollbackFindings.length : 0;
 
-    const accepted = normalizedBuckets.length + skippedBeforeUsageSinceIndexes.length;
-    const usageThroughAt = unverifiedHostedTotals || nativeUpgrade?.resend
-      ? null
-      : acceptedCoverage(body, { accountStatus, count: accepted, blocked: blockingRollbackCount, now });
+    const usageThroughAt = blockingRollbackCount ? null : scanThrough;
     if (usageThroughAt !== null) {
       writeStmts.push({
         sql: `INSERT INTO device_sync_coverage (member_id, device_id, through_at) VALUES (?, ?, ?)
@@ -1219,7 +1237,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         fetchFn,
       });
     }
-    if (odometerShrinkSummary) {
+    if (odometerShrinkSummary && !coveredCleanup) {
       await sendDedupedAlert({
         db,
         alertKey: `integrity:odometer:${member.id}:${syncDayKey}`,
@@ -1304,7 +1322,6 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         await recordCoveredWatermarks(db, todayBoard, { skipPools: flaggedQuotaPools, changes: todayRaw.poolChanges }),
       );
     }
-    const prevDeviceThroughAt = Number(preReadByKey.prevCov?.[0]?.through_at) || 0;
     const crossedUnattributedCoverage =
       isSubQuotaMode &&
       usageThroughAt !== null &&

@@ -255,8 +255,8 @@ function describeIntegrityEvent(ev) {
           tagEn: 'Chat removed',
           titleZh: '近期对话已移除',
           titleEn: 'Chat removed',
-          fallbackZh: '检测到 1 条近期对话从本地移除，通常为侧边栏正常清理。已上报到服务端的统计不受影响。',
-          fallbackEn: 'One recent conversation was removed locally (typical sidebar cleanup). Server totals remain intact.',
+          fallbackZh: '近期对话已从本地移除，通常为侧边栏正常清理。已上报到服务端的统计不受影响。',
+          fallbackEn: 'Recent conversations were removed locally. Previously reported totals are preserved.',
         }
       : {
           tagZh: '单会话删改',

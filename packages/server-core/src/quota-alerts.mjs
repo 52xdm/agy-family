@@ -86,6 +86,7 @@ export function evaluateSessionWatermarks({ prevJson, incomingSessions, now }) {
 
   let vanishedCount = 0;
   let vanishedSteps = 0;
+  let latestVanishedAt = 0;
   let shrunkenCount = 0;
   let shrunkenSteps = 0;
 
@@ -116,6 +117,7 @@ export function evaluateSessionWatermarks({ prevJson, incomingSessions, now }) {
       if (!alreadyFlagged && withinSafeWindow && prevS >= 8) {
         vanishedCount += 1;
         vanishedSteps += prevS;
+        latestVanishedAt = Math.max(latestVanishedAt, prevTs);
         nextMap[id] = { s: prevS, t: prevT, ts: prevTs, f: 1 };
       } else if (prevTs >= now - 35 * DAY_MS) {
         nextMap[id] = { s: prevS, t: prevT, ts: prevTs, ...(alreadyFlagged ? { f: 1 } : {}) };
@@ -138,6 +140,7 @@ export function evaluateSessionWatermarks({ prevJson, incomingSessions, now }) {
     nextJson: JSON.stringify(pruned),
     vanishedCount,
     vanishedSteps,
+    latestVanishedAt,
     shrunkenCount,
     shrunkenSteps,
   };

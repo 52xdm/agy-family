@@ -6,6 +6,7 @@ import { QUOTA_JITTER_PCT, QUOTA_STALE_MS, QUOTA_WINDOWS, normalizeQuotaSource }
 import { usageAfterFloor, weeklyUsageFloor } from '../quota-boundary.mjs';
 import { runBatchRead } from '../http-utils.mjs';
 import { assessQuotaWindows, previousWeeklyRate } from '../usage-coverage.mjs';
+import { memberWeeklyBudget, weeklyForecast } from './weekly-forecast.mjs';
 import { normalizeUnlimitedQuotaPools } from './caps-lock.mjs';
 import { createBucketPricer, DAY_MS, HOUR_MS, roundPct, roundQuotaDisplayPct, roundUsd } from './pricing-format.mjs';
 
@@ -1320,6 +1321,7 @@ export function computeSubscriptionQuotaAllocation({
 
   // Precompute per-weekly-pool unattributed consumption & sanity flags once across all members (#29).
   const poolUnattributedMeta = {};
+  const forecasts = {};
   for (const [winKey, poolKey] of Object.entries(poolKeyByWindow)) {
     const w = windows[winKey];
     if (!w) continue;
@@ -1419,6 +1421,9 @@ export function computeSubscriptionQuotaAllocation({
       attributedConsumedPct,
       unattributedSuspected,
     };
+    forecasts[poolKey] = weeklyForecast({
+      info, totals: denom, meta: poolUnattributedMeta[poolKey], quota: masterSubscriptionQuota, now,
+    });
   }
 
   const quotaWindows = Object.values(windows).map((w) => {
@@ -1443,6 +1448,7 @@ export function computeSubscriptionQuotaAllocation({
     return {
       ...info,
       available: true,
+      forecast: forecasts[poolKey],
       consumedPct: roundPct(100 - info.remainingPct),
       attributedConsumedPct: uMeta ? uMeta.attributedConsumedPct : roundPct(100 - info.remainingPct),
       unattributedPct: uMeta ? uMeta.unattributedPct : 0,
@@ -1522,6 +1528,8 @@ export function computeSubscriptionQuotaAllocation({
         unattributedSuspected: uMeta.unattributedSuspected,
         quotaStale, quotaVerified, pendingReason, cycleStartMs: info.cycleStartMs, cycleFloorAt: info.cycleFloorAt || null, resetAt: info.resetAt, resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null,
         memberPoolPct, quotaUsedPct: unlimited ? null : quotaUsedPct, status, provisional: unlimited ? false : provisional, basis,
+        budget: unlimited || provisional ? null :
+          memberWeeklyBudget(forecasts[poolKey], quota, rawMemberPoolPct, (info.resetAt - now) / DAY_MS),
         memberUsd: roundUsd(memberUsage.usd), memberDisplayUsd: roundUsd(memberUsage.displayUsd ?? memberUsage.usd), memberTokens: memberUsage.tokens, memberSteps: memberUsage.steps,
         pendingMembers };
     };

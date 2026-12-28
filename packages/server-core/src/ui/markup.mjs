@@ -149,6 +149,11 @@ export function renderBodyMarkup({ safeTitle, faviconSvg, serverVersion = SERVER
     </div>
   </section>
 
+  <details class="weekly-forecast" id="weeklyForecast" hidden>
+    <summary id="weeklyForecastSummary"></summary>
+    <div id="weeklyForecastBody"></div>
+  </details>
+
   <!-- Row 2: Left Member Ledger + Right Telemetry Stack -->
   <section class="workspace-grid">
     <div class="panel-card">

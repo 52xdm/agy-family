@@ -1781,6 +1781,47 @@ export const STYLES_BASE = `  :root {
   }
   .ntag-me { background: rgba(245, 78, 0, 0.12); color: var(--primary); }
 
+  .weekly-forecast {
+    flex: none;
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-lg);
+    background: var(--surface-card);
+    color: var(--body);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .weekly-forecast summary {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    padding: 8px 16px;
+    gap: 5px 24px;
+    list-style: none;
+    cursor: pointer;
+  }
+  .weekly-forecast summary::-webkit-details-marker { display: none; }
+  .weekly-forecast summary::after { content: ''; margin: 0 2px 3px auto; width: 6px; height: 6px;
+    border-right: 1.5px solid; border-bottom: 1.5px solid; transform: rotate(45deg); }
+  .weekly-forecast[open] summary::after { transform: rotate(225deg); margin: 3px 2px 0 auto; }
+  .weekly-forecast strong, .week-pace b { font-weight: 600; color: var(--ink); }
+  .week-pace b { margin-right: 4px; }
+  .week-pace.is-early { color: var(--danger); }
+  .week-data { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 400px),1fr)); gap: 12px; padding: 2px 12px; }
+  .week-data article { background: var(--canvas-soft); border-radius: var(--r-md); padding: 10px 12px; min-width: 0; }
+  .week-data dl { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 115px),1fr)); gap: 6px; margin: 9px 0; }
+  .week-data dd { margin: 0; color: var(--ink); font: 600 13px/1.5 var(--font-mono); overflow-wrap: anywhere; }
+  .week-data dt, .forecast-times, .forecast-note, .pool-budget { font-size: 11px; color: var(--muted); }
+  .forecast-wait { margin: 10px 0; }
+  .forecast-note { margin: 6px 16px 10px; }
+  .pool-budget { margin-top: 5px; overflow-wrap: anywhere; }
+  .shell:has(.weekly-forecast[open]:not([hidden])) { overflow-y: auto; }
+  .weekly-forecast[open]:not([hidden]) + .workspace-grid { min-height: 380px; }
+  @media (max-width: 620px) {
+    .weekly-forecast summary { display: grid; grid-template-columns: 1fr auto; gap: 2px; }
+    .weekly-forecast summary::after { grid-row: 1; grid-column: 2; }
+    .weekly-forecast summary span { grid-column: 1 / -1; }
+  }
+
   /* Row 2: Two-Pane Workspace Grid (Left Member Ledger + Right Telemetry Stack) */
   .workspace-grid {
     flex: 1;

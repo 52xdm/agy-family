@@ -70,6 +70,8 @@
 
 ## 快速上手（需 Node.js ≥ 22.13）
 
+**从 v0.7.29 升级**　在出现重复拦截提示的设备上运行 `agy-family update` 即可。此次修复作用于客户端，无需重新加入家庭组、重新部署看板或迁移数据库。
+
 **从 v0.7.28 升级**　每个看板由管理员更新一次。先备份数据库，Docker / Node.js 沿用原数据卷或 SQLite 文件，启动后自动迁移。Cloudflare 用新版 `agy-family deploy` 更新原项目，或在发布 Worker 前将原 D1 的迁移依次应用到 [0026](./packages/worker/migrations/0026_device_activity.sql) 和 [0027](./packages/worker/migrations/0027_member_lock_pool.sql)。既有手动锁仍覆盖全部模型池。
 
 普通成员无需部署看板或重新加入。v0.7.28 客户端已能识别单池限制。要看到新增的触发方式、Hook 检查与策略接收时间，或在离线时分别判断同时生效的手动和自动限制，请在运行客户端的设备上执行 `agy-family update`，再执行 `agy-family sync`。

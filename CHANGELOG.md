@@ -2,6 +2,13 @@
 
 All notable changes to **agy-family** are documented in this file.
 
+## [0.7.30] - 2026-12-28
+
+- [#71](https://github.com/xy-tuoren/agy-family/issues/71) Show one lock notice per minute when the desktop app or IDE redelivers the same message under the same policy. Each retry still checks the lock. CLI retries keep a brief error for scripts.
+- New messages, other conversations, scope changes and a new lock after an observed unlock get a fresh notice. The local cache stores a digest and timestamp. If the cache is unavailable, the hook still blocks the request and shows the full notice.
+
+Run `agy-family update` on each affected device. Boards on v0.7.29 need no deployment or database migration for this fix.
+
 ## [0.7.29] - 2026-12-28
 
 - [#70](https://github.com/xy-tuoren/agy-family/issues/70) Keep verified cleanup of previously synced conversations informational, including exact retries of the same historical reduction. Retain server totals and keep integrity checks for live or unconfirmed changes.

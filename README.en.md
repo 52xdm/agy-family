@@ -70,6 +70,8 @@ Beyond transparent tracking and Webhook alerts, `agy-family` can **automatically
 
 ## Quick Start (Node.js ≥ 22.13)
 
+**Upgrading from v0.7.29** — Run `agy-family update` on each device showing repeated lock notices. This client fix requires no re-enrollment, board deployment or database migration.
+
 **Upgrading from v0.7.28** — One manager upgrades each board. Back up the database first. Docker and Node.js migrate the existing volume or SQLite file on startup. On Cloudflare, update the original project with the new `agy-family deploy` or apply [0026](./packages/worker/migrations/0026_device_activity.sql) and [0027](./packages/worker/migrations/0027_member_lock_pool.sql) to the existing D1 database before deploying the Worker. Existing manual locks still cover all pools.
 
 Members can keep their enrollment without deploying a board. Clients on v0.7.28 already understand single-pool pauses. For the new trigger and hook timestamps, policy receipts and separate offline expiration of concurrent manual and automatic limits, run `agy-family update` and then `agy-family sync` on each client host.

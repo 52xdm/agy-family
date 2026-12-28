@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 import { fetchBoardSummary, fetchMemberLockStatus, pushSyncPayload, requestWebLoginTicket, fetchMemberIdentity, pushMasterQuotaToServer,
   hashEmailSha256, diffSyncBuckets, encodeInviteUri, HOUR_MS } from '../packages/core/src/index.mjs';
 import { adminApiRequest, savedBoardCredentials, upsertHostEntry } from '../packages/cli/src/host.mjs';
-import { clientConfigDir, joinFamilyBoard, pushClientSync } from '../packages/cli/src/client-state.mjs';
+import { clientConfigDir, joinFamilyBoard, pushClientSync, writeLockStateFromSyncResult } from '../packages/cli/src/client-state.mjs';
 import { startNodeServer } from '../packages/server-node/src/server.mjs';
 import { makeStepMetadata } from './fixtures/usage.mjs';
 
@@ -43,6 +43,37 @@ function runCli(home, origin, args, input = '') {
   run.child.stdin.end(input);
   return run;
 }
+
+test('#71: concurrent hook-run processes suppress only repeated desktop messages and keep prompts private', async (t) => {
+  const home = profile(t);
+  const dir = clientConfigDir(home);
+  const cfg = { url: 'https://board.test', memberId: 'A', token: 'fixture' };
+  writeFileSync(join(dir, 'client.json'), JSON.stringify(cfg));
+  const lock = { locked: true, source: 'auto-quota', lockedPools: ['gemini'] };
+  writeLockStateFromSyncResult({ syncedAt: Date.now(), member: { id: cfg.memberId, lock } }, { home, cfg });
+  const payload = {
+    invocationNum: 0, modelName: 'Gemini 4 Neon', lastUserInput: 'private queued text',
+    conversationId: 'private-thread-71', transcriptPath: join(home, '.gemini', 'antigravity', 'brain', 'private-thread-71', 'transcript.jsonl'),
+  };
+  const fire = async changes => {
+    const { stdout } = await runCli(home, '', ['hook-run', 'pre-invocation'], JSON.stringify({ ...payload, ...changes }));
+    return JSON.parse(stdout);
+  };
+  const burst = await Promise.all(Array.from({ length: 4 }, (_, i) => fire({ initialNumSteps: i })));
+  assert.ok(burst.every(r => r.terminationBehavior === 'terminate'));
+  assert.equal(burst.filter(r => r.injectSteps?.length).length, 1);
+  assert.match((await fire({ conversationId: 'other-thread' })).injectSteps[0].errorMessage.userMessage, /Gemini/);
+  assert.match((await fire({ lastUserInput: 'another request' })).injectSteps[0].errorMessage.userMessage, /Gemini/);
+  assert.deepEqual(await fire({ modelName: 'Claude Opus' }), {});
+  assert.deepEqual(await fire({}), { terminationBehavior: 'terminate' });
+  for (const file of readdirSync(dir, { withFileTypes: true })) {
+    if (!file.isFile()) continue;
+    const data = readFileSync(join(dir, file.name));
+    for (const secret of [payload.lastUserInput, payload.conversationId, payload.transcriptPath]) {
+      assert.equal(data.includes(secret), false, 'no raw hook input in ' + file.name);
+    }
+  }
+});
 
 test('login help is shared by members and managers and never starts sign-in', async (t) => {
   const home = profile(t);

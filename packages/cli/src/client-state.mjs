@@ -12,7 +12,7 @@ import {
 import { isHostedUsageSource } from '../../core/src/usage-sources.mjs';
 import { signalTime, syncTrigger } from '../../core/src/device-activity.mjs';
 import { captureUnconfirmed, pruneReplayRecords, reconcileReplayTotals } from './replay-totals.mjs';
-import { cancelPendingSync, pendingScope, withClientConfigLock } from './pending-sync.mjs';
+import { cancelPendingSync, openLocalDb, pendingScope, withClientConfigLock } from './pending-sync.mjs';
 
 const MEMBERSHIP_STATE_REL_RE = /^memberships\/[a-zA-Z0-9_-]{1,64}$/;
 
@@ -29,6 +29,7 @@ const MEMBERSHIP_RESET_FILES = [
   'last-reminder.json',
   'last-version-reminder.json',
   'lock-state.json',
+  'lock-notices.db',
   'hook-check.json',
   'last-sync-error.json',
   'last-member-quota-push.json',
@@ -576,6 +577,30 @@ export function noteHookCheck(stateDir, now) {
   try { writeJsonAtomic(join(stateDir, 'hook-check.json'), { at: now }, 0o600); } catch {}
 }
 
+const LOCK_NOTICE_COOLDOWN_MS = 60_000;
+
+// Each hook runs in a fresh process. Keep the notice claim independent of the
+// lock snapshot, which can be replaced by a concurrent sync or status check.
+export function claimLockNotice(home, cfg, key, now) {
+  let db;
+  try {
+    db = openLocalDb(home, 'lock-notices.db', resolveMembershipStateDir(home, cfg));
+    db.exec(`PRAGMA busy_timeout=150;
+      CREATE TABLE IF NOT EXISTS notices (key TEXT PRIMARY KEY, shown_at INTEGER NOT NULL)`);
+    const first = db.prepare(`INSERT INTO notices VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET shown_at = excluded.shown_at
+      WHERE abs(excluded.shown_at - shown_at) >= ?`).run(key, now, LOCK_NOTICE_COOLDOWN_MS);
+    if (!first.changes) return false;
+    db.prepare('DELETE FROM notices WHERE abs(? - shown_at) >= ?').run(now, LOCK_NOTICE_COOLDOWN_MS);
+    return true;
+  } catch {
+    // A broken/read-only cache may repeat a warning, never allow a blocked turn.
+    return true;
+  } finally {
+    try { db?.close(); } catch {}
+  }
+}
+
 export function syncDiagnostics(stateDir, cfg, trigger, now) {
   const policy = readJsonSafe(join(stateDir, 'lock-state.json'));
   const matches = policy?.lock && policy.url === cfg.url && (!cfg.memberId || policy.memberId === cfg.memberId);
@@ -608,6 +633,7 @@ export function writeLockStateFromSyncResult(res, { cfg, home = homedir(), now =
       syncedAt: now,
       serverSyncedAt,
       lock: res.member.lock,
+      lastUnlockedCheckAt: res.member.lock.locked ? (prevSame ? prev.lastUnlockedCheckAt : undefined) : now,
       serverVersion: typeof res.serverVersion === 'string' ? res.serverVersion : (prevSame ? prev.serverVersion || '' : ''),
       minClientVersion: typeof res.minClientVersion === 'string' ? res.minClientVersion : (prevSame ? prev.minClientVersion || '' : ''),
       quotaMode: res.member.quotaMode,

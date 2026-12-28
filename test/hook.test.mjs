@@ -606,6 +606,93 @@ test('PreInvocation client lock enforcement across IDE, Antigravity 2.0 App, and
   }
 });
 
+async function lockRetryFixture(t, app = 'antigravity') {
+  const { writeLockStateFromSyncResult } = await import('../packages/cli/src/client-state.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'agf-lock-retry-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = clientConfigDir(home);
+  mkdirSync(dir, { recursive: true });
+  const cfg = { url: 'https://board.test', token: 'fixture', memberId: 'member' };
+  writeFileSync(join(dir, 'client.json'), JSON.stringify(cfg));
+  const start = Date.UTC(2026, 11, 28, 3);
+  const lock = {
+    locked: true, source: 'auto-quota', lockedPools: ['gemini'], provisional: true, pendingMembers: ['Alice'],
+    poolQuota: { poolKey: 'gemini', quotaPct: 25, poolUsedPct: 25.6, quotaUsedPct: 102.4 },
+    until: start + 3_600_000,
+  };
+  const payload = {
+    invocationNum: 0, conversationId: 'thread-a', modelName: 'Gemini 4 Neon', lastUserInput: 'a queued message',
+    transcriptPath: join(home, '.gemini', app, 'brain', 'thread-a', 'transcript.jsonl'),
+  };
+  const sync = (elapsed, locked = true) => {
+    const now = start + elapsed;
+    const result = { syncedAt: now, member: { id: cfg.memberId, lock: { ...lock, locked } } };
+    assert.equal(writeLockStateFromSyncResult(result, { home, cfg, now }), true);
+  };
+  const fire = (elapsed, changes) => handlePreInvocation({ ...payload, ...changes }, {
+    home, now: start + elapsed, fetchFn: async () => Response.json({ ok: true, memberId: cfg.memberId, lock }),
+  });
+  return { dir, lock, sync, fire };
+}
+
+test('#71: desktop redelivery terminates every locked request but shows one notice per minute', async (t) => {
+  const { lock, sync, fire } = await lockRetryFixture(t);
+  sync(0);
+  const notices = [];
+  for (let i = 0; i < 98; i++) {
+    if (i === 30) {
+      lock.poolQuota.quotaUsedPct = 103.2;
+      sync(i * 400);
+    }
+    const result = await fire(i * 400, { initialNumSteps: 10 + i });
+    assert.equal(result.terminationBehavior, 'terminate');
+    if (result.injectSteps?.length) notices.push(result.injectSteps[0].errorMessage.userMessage);
+  }
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /Gemini.*102\.4%.*Alice.*Claude/);
+  assert.deepEqual(await fire(59_999), { terminationBehavior: 'terminate' });
+  assert.match((await fire(60_000)).injectSteps[0].errorMessage.userMessage, /103\.2%/);
+});
+
+test('#71: CLI retries retain an errorMessage for non-interactive failure reporting', async (t) => {
+  const { fire } = await lockRetryFixture(t, 'antigravity-cli');
+  assert.match((await fire(0)).injectSteps[0].errorMessage.userMessage, /102\.4%.*Claude/);
+  const retry = await fire(500);
+  assert.equal(retry.terminationBehavior, 'terminate');
+  const message = retry.injectSteps[0].errorMessage.userMessage;
+  assert.match(message, /已拦截.*\/family/);
+  assert.ok(message.length < 50);
+});
+
+test('#71: concurrent cold status checks share one desktop lock notice', async (t) => {
+  const { fire } = await lockRetryFixture(t);
+  const results = await Promise.all(Array.from({ length: 4 }, () => fire(0)));
+  assert.ok(results.every(result => result.terminationBehavior === 'terminate'));
+  assert.equal(results.filter(result => result.injectSteps?.length).length, 1);
+});
+
+test('#71: observing an unlock ends the notice cooldown even if the same policy returns', async (t) => {
+  const { fire, sync, lock } = await lockRetryFixture(t, 'antigravity-ide');
+  sync(0);
+  assert.match((await fire(0)).injectSteps[0].errorMessage.userMessage, /已拦截/);
+  assert.deepEqual(await fire(1_000), { terminationBehavior: 'terminate' });
+  sync(2_000, false);
+  sync(3_000);
+  assert.match((await fire(4_000)).injectSteps[0].errorMessage.userMessage, /已拦截/);
+  lock.locked = false;
+  assert.deepEqual(await fire(20_000), {});
+  sync(21_000);
+  assert.match((await fire(22_000)).injectSteps[0].errorMessage.userMessage, /已拦截/);
+});
+
+test('#71: a damaged notice cache cannot turn a lock into a pass-through', async (t) => {
+  const { dir, fire } = await lockRetryFixture(t);
+  writeFileSync(join(dir, 'lock-notices.db'), 'not a database');
+  const result = await fire(0);
+  assert.equal(result.terminationBehavior, 'terminate');
+  assert.match(result.injectSteps[0].errorMessage.userMessage, /Gemini/);
+});
+
 test('per-pool model-aware auto-lock: Claude over-quota blocks Claude/auto, allows Gemini without lock.bypassed, and full-locks 0% or dual-pool over', async (t) => {
   const { createApp } = await import('../packages/server-core/src/index.mjs');
   const { createSqliteAdapter } = await import('../packages/server-node/src/db-sqlite.mjs');
@@ -1176,12 +1263,13 @@ test('multi-group hooks (#17): PreInvocation routes locks per active Google acco
   // 4b. PreInvocation when active account is undetectable (no hook email & no local token file)
   // MUST fail closed across memberships rather than bypassing Alpha's active lock!
   rmSync(join(cfgDir, 'active-account.json'), { force: true });
-  const failClosedAmbiguous = await handlePreInvocation(
-    { invocationNum: 0, lastUserInput: 'write code', modelName: 'gemini-4-hydrogen' },
-    { home, now, fetchFn: async () => { throw new Error('no network expected'); } },
-  );
+  const ambiguousPayload = { invocationNum: 0, lastUserInput: 'write code', modelName: 'gemini-4-hydrogen',
+    transcriptPath: join(home, '.gemini', 'antigravity', 'brain', 'ambiguous', 'transcript.jsonl') };
+  const ambiguousOpts = { home, now, fetchFn: async () => { throw new Error('no network expected'); } };
+  const failClosedAmbiguous = await handlePreInvocation(ambiguousPayload, ambiguousOpts);
   assert.equal(failClosedAmbiguous.terminationBehavior, 'terminate', 'unknown active account in multi-group mode must fail closed on active lock');
   assert.match(failClosedAmbiguous.injectSteps[0].errorMessage.userMessage, /Alpha paused/);
+  assert.deepEqual(await handlePreInvocation(ambiguousPayload, ambiguousOpts), { terminationBehavior: 'terminate' });
 
   // 5. `/family ls` lists both groups and highlights active match
   const lsRes = await handlePreInvocation(

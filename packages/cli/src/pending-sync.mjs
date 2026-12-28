@@ -81,7 +81,7 @@ export function readLastSyncError({ home = homedir(), stateDir = '' } = {}) {
   };
 }
 
-function openLocalDb(home, name, stateDir = '', { readOnly = false } = {}) {
+export function openLocalDb(home, name, stateDir = '', { readOnly = false } = {}) {
   const { DatabaseSync } = loadSqliteSync();
   const dir = resolveStateDir(home, stateDir);
   if (!readOnly) {

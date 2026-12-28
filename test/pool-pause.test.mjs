@@ -169,10 +169,18 @@ test('#67: a cached manual pause and a second automatic lock show separate scope
     lockedPools: ['gemini', 'thirdParty'], until: now + hour,
     automaticLock: { locked: true, source: 'auto-quota', lockedPools: ['gemini'], until: now + 2 * hour } };
   writeLockStateFromSyncResult({ syncedAt: now, member: { id: 'A', lock } }, { home, cfg, now });
-  const blocked = await handlePreInvocation({ invocationNum: 0, modelName: 'Gemini 4 Neon', lastUserInput: 'test' },
-    { home, now: now + 1, fetchFn: async () => { throw Error('unexpected request'); } });
+  const payload = { invocationNum: 0, modelName: 'Gemini 4 Neon', lastUserInput: 'test',
+    transcriptPath: join(home, '.gemini', 'antigravity', 'brain', 'paused', 'transcript.jsonl') };
+  const fire = at => handlePreInvocation(payload, { home, now: at, fetchFn: async () => { throw Error('offline'); } });
+  const blocked = await fire(now + 1);
   const text = blocked.injectSteps[0].errorMessage.userMessage;
   assert.match(text, /手动锁定 Claude 池.*本轮暂停/);
   assert.match(text, /Gemini.*自动/);
   assert.doesNotMatch(text, /仍有可用额度/);
+  // A retry crossing the manual expiry must show the remaining policy immediately (#71).
+  assert.match((await fire(now + hour - 5000)).injectSteps[0].errorMessage.userMessage, /手动锁定/);
+  const changed = await fire(now + hour);
+  assert.equal(changed.terminationBehavior, 'terminate');
+  assert.match(changed.injectSteps?.[0]?.errorMessage?.userMessage || '', /Claude 池仍有可用额度/);
+  assert.deepEqual(await fire(now + hour + 1), { terminationBehavior: 'terminate' });
 });

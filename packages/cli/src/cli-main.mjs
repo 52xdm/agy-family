@@ -2543,6 +2543,7 @@ async function main() {
       'last-payload.json',
       'last-reminder.json',
       'lock-state.json',
+      'lock-notices.db',
       'hook-check.json',
       'last-version-reminder.json',
       'version-reminder.json',

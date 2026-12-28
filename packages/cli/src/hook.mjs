@@ -9,6 +9,7 @@ import { manualRecoveryGuide } from '../../core/src/version-recovery.mjs';
 import { normalizeModelName } from '../../core/src/protobuf.mjs';
 import { acpDataDirs, readAcpProfiles } from '../../core/src/acp-profiles.mjs';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
@@ -47,6 +48,7 @@ import { readHostsRegistry, resolveHostEntry, resolveHostStateDir, savedBoardCre
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
 import {
   clearLastSyncError,
+  pendingScope,
   recordLastSyncError,
   wakePendingSync,
   withClientSyncLock,
@@ -56,6 +58,7 @@ import { formatDoctorReport, resolveActiveSyncError, runFamilyDoctor } from './d
 import {
   assertCurrentClient,
   cancelAllPendingSyncs,
+  claimLockNotice,
   clientConfigDir,
   expiredUsageNotice,
   findMembershipBySelector,
@@ -524,6 +527,33 @@ function buildLockBlockedResponse(plainMessage) {
   };
 }
 
+function blockLockedTurn({ home, cfg, snapshot, payload, surface, now }) {
+  let lock = snapshot.lock;
+  if (lock.manualPool && lock.automaticLock) {
+    if (!isEffectiveLockActive(lock, now, snapshot)) lock = lock.automaticLock;
+    else if (!isEffectiveLockActive(lock.automaticLock, now, snapshot)) lock = { ...lock, lockedPools: [lock.manualPool], automaticLock: null };
+  }
+  const conversation = payload.conversationId || payload.transcriptPath || payload.artifactDirectoryPath;
+  if (conversation) {
+    // No stable delivery ID is provided. Steps, percentages and countdowns can
+    // all change between deliveries of the same queued prompt (#71).
+    const policy = rule => rule && [
+      rule.source, rule.manualPool, rule.lockedPools, rule.lockedAt, rule.reason, rule.until, Boolean(rule.provisional),
+    ];
+    const key = createHash('sha256').update(JSON.stringify([
+      pendingScope(cfg), cfg.memberId, snapshot.lastUnlockedCheckAt, surface, conversation, payload.lastUserInput,
+      classifyHookModelPool(payload.modelName), policy(lock), policy(lock.automaticLock),
+    ])).digest('hex');
+    if (!claimLockNotice(home, cfg, key, now)) {
+      // CLI -p and wrappers rely on errorMessage for a non-zero exit code.
+      return surface === 'desktop' || surface === 'ide'
+        ? { terminationBehavior: 'terminate' }
+        : buildLockBlockedResponse('🔒 agy-family 已拦截重复请求，输入 /family 查看详情。');
+    }
+  }
+  return buildLockBlockedResponse(formatLockBlockedMessage({ lock, statusSnapshot: snapshot, cfg, now }));
+}
+
 export function detectHookSurface(payload, home = homedir(), env = home === homedir() ? process.env : {}) {
   const paths = [payload?.transcriptPath, payload?.artifactDirectoryPath].filter(p => typeof p === 'string' && p);
   const hint = paths.join(' ').toLowerCase();
@@ -619,10 +649,6 @@ export function doesLockApplyToModel(lock, modelName, now = Date.now(), lockSnap
 }
 
 function formatLockBlockedMessage({ lock, statusSnapshot, cfg, now }) {
-  if (lock?.manualPool && lock.automaticLock) {
-    if (!isEffectiveLockActive(lock, now, statusSnapshot)) lock = lock.automaticLock;
-    else if (!isEffectiveLockActive(lock.automaticLock, now, statusSnapshot)) lock = { ...lock, lockedPools: [lock.manualPool] };
-  }
   const parts = [];
   const src = String(lock?.source || 'manual');
   const reason = sanitizePlainInline(lock?.reason || '', 160);
@@ -850,6 +876,7 @@ async function resolveCurrentLockSnapshot({ cfg, lastRes, lockStatePath, fetchFn
         syncedAt: now,
         serverSyncedAt: Number(res.data.checkedAt) || 0,
         lock: res.data.lock,
+        lastUnlockedCheckAt: res.data.lock.locked ? activeSnap?.lastUnlockedCheckAt : now,
         serverVersion: typeof res.data.serverVersion === 'string' ? res.data.serverVersion : '',
         minClientVersion: typeof res.data.minClientVersion === 'string' ? res.data.minClientVersion : '',
         quotaMode: res.data.quotaMode,
@@ -1453,9 +1480,7 @@ export async function handlePreInvocation(
       for (const item of snaps) {
         if (!item) continue;
         if (doesLockApplyToModel(item.mLockSnap?.lock, payload.modelName, now, item.mLockSnap)) {
-          return buildLockBlockedResponse(
-            formatLockBlockedMessage({ lock: item.mLockSnap.lock, statusSnapshot: item.mLockSnap, cfg: item.mCfg, now }),
-          );
+          return blockLockedTurn({ home, cfg: item.mCfg, snapshot: item.mLockSnap, payload, surface, now });
         }
       }
       for (const item of snaps) {
@@ -1485,7 +1510,7 @@ export async function handlePreInvocation(
     if (doesLockApplyToModel(lockSnap?.lock, payload.modelName, now, lockSnap)) {
       const personal = await isSurfaceOnPersonalAccount({ cfg, payload, hookEmailHash, home, now });
       if (!personal) {
-        return buildLockBlockedResponse(formatLockBlockedMessage({ lock: lockSnap.lock, statusSnapshot: lockSnap, cfg, now }));
+        return blockLockedTurn({ home, cfg, snapshot: lockSnap, payload, surface, now });
       }
       return {};
     }

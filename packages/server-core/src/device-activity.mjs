@@ -18,6 +18,12 @@ export function deviceDiagnostics(row) {
 export function coverageWrite({ memberId, deviceId, through, now, body, accountStatus, quota }) {
   const recorded = accountStatus !== 'mismatch' && !body.incompleteSync;
   const diag = recorded ? body.diagnostics : null;
+  // Normalization may fall back to the server clock. Only display an actual
+  // timestamp the device supplied for a verified, non-manual observation.
+  const reading = body.subscriptionQuota;
+  const observedAt = reading?.observedAt ?? reading?.updatedAt;
+  const quotaAt = recorded && quota?.verified && reading?.source !== 'manual' && observedAt === quota.observedAt
+    ? signalTime(observedAt, now) : null;
   return {
     sql: `INSERT INTO device_sync_coverage
         (member_id, device_id, through_at, scan_at, uploaded_at, sync_trigger, pre_invocation_at, policy_received_at, quota_at)
@@ -34,7 +40,7 @@ export function coverageWrite({ memberId, deviceId, through, now, body, accountS
       memberId, deviceId, through, recorded ? through : null, recorded ? now : null,
       syncTrigger(diag?.trigger),
       signalTime(diag?.preInvocationAt, through), signalTime(diag?.policyReceivedAt, through),
-      recorded && quota?.verified ? signalTime(quota.observedAt, now) : null,
+      quotaAt,
     ],
   };
 }

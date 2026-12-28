@@ -64,3 +64,17 @@ test('#68: the dashboard labels historical checks, never infers policy receipt f
     assert.match(known, /12\/28 10:30/);
   }
 });
+
+test('#68: manual values and missing timestamps do not create new verified reading times', async t => {
+  const { sync, add, api, now, advance } = issueBoard(t);
+  const owner = await add('Owner', { role: 'manager' });
+  const read = async () => (await api('admin/overview')).members[0].devices[0].diagnostics.quotaAt;
+  for (const fields of [{}, { observedAt: -1 }, { observedAt: now(), source: 'manual' }]) {
+    advance(60_000);
+    await sync(owner, { subscriptionQuota: { geminiWeeklyPct: 85, ...fields } });
+    assert.equal(await read(), null);
+  }
+  const observedAt = now() - 10_000;
+  await sync(owner, { subscriptionQuota: { source: 'agy-usage', observedAt, geminiWeeklyPct: 82 } });
+  assert.equal(await read(), observedAt);
+});

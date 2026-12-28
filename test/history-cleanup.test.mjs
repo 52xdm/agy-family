@@ -48,6 +48,20 @@ test('#70: two complete historical sessions can disappear while other files repl
   assert.equal(notifications.length, 0);
 });
 
+test('#70: replaying the exact cleaned hour stays informational, but further shrinkage still alerts', async t => {
+  const { clean, api, notifications, advance, payload } = await history(t, [150]);
+  await clean();
+  advance(2 * hour);
+  await clean();
+  const events = async () => (await api('admin/overview')).integrityEvents;
+  assert.deepEqual((await events()).map(e => e.severity), ['info']);
+  assert.equal(notifications.length, 0);
+  advance(60_000);
+  await clean(payload([3]));
+  assert.ok((await events()).some(e => e.kind === 'bucket.rollback' && e.severity === 'high'));
+  assert.ok(notifications.length > 0);
+});
+
 test('#70: a cleanup note does not mute a subsequent in-place shrink or partial upload', async t => {
   const { clean, api, payload, notifications, advance } = await history(t, [60, 8]);
   const next = payload([5, 4, 18]);
@@ -81,10 +95,11 @@ test('#70: a live hour, absent prior coverage or incomplete scan keeps the alert
 });
 
 test('#70: expired session lists still respect previously retained hours and do not excuse a missing history', async t => {
-  for (const stored of [true, false]) {
+  for (const steps of [75, 70, 5]) {
+    const stored = steps === 75;
     const { api, clean, notifications } = await history(t, [70], {
       first: { sessionWatermarks: [], ...(stored ? {} : { buckets: [
-        { source: 'cli', model: 'Gemini 4 Neon', steps: 5, inputTokens: 50000, hourMs: Date.UTC(2026, 11, 27, 12) },
+        { source: 'cli', model: 'Gemini 4 Neon', steps, inputTokens: steps * 10000, hourMs: Date.UTC(2026, 11, 27, 12) },
       ] }) },
     });
     await clean({ buckets: [], sessionWatermarks: [] });

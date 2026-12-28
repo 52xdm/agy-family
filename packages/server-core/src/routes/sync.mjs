@@ -732,6 +732,9 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
               nextSteps: nb.steps,
               prevUsd,
               nextUsd: nb.estUsd,
+              // Match only an exact retry of this high-water / local counter pair.
+              counters: [ex.input_tokens, ex.output_tokens, ex.cache_read_tokens, ex.thinking_tokens,
+                nb.inputTokens, nb.outputTokens, nb.cacheReadTokens, nb.thinkingTokens],
             });
           }
         }
@@ -772,6 +775,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     let sessionWipeSeverity = 'warn';
     let hasOdometerDbDrop = false;
     let coveredCleanup = false;
+    let possibleCleanupRetry = false;
     const accepted = normalizedBuckets.length + skippedBeforeUsageSinceIndexes.length;
     const scanThrough = unverifiedHostedTotals || nativeUpgrade?.resend
       ? null : acceptedCoverage(body, { accountStatus, count: accepted, blocked: 0, now });
@@ -835,19 +839,21 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       // Only a previously acknowledged scan can establish coverage. The
       // deletion report itself cannot vouch for a missing hour (#70).
       const removedSteps = prevLastSteps - allTimeSteps;
-      coveredCleanup = Boolean(
-        prevOdo?.last_nonzero_at && prevDeviceThroughAt > 0 && scanThrough > prevDeviceThroughAt &&
-        !body.incompleteSync && !isClientVersionDowngrade && !shouldRebaselineOdometer &&
-        (dbFiles < prevLastDb || (dbFiles === prevLastDb && sessEval.vanishedSteps >= removedSteps)) &&
-        removedSteps > 0 && !sessEval.shrunkenCount &&
+      const coveredHistory = prevOdo?.last_nonzero_at && prevDeviceThroughAt > 0 && scanThrough >= prevDeviceThroughAt &&
+        !body.incompleteSync && !isClientVersionDowngrade && !shouldRebaselineOdometer && !sessEval.shrunkenCount &&
         (sessEval.latestVanishedAt || 0) <= prevDeviceThroughAt &&
-        rollbackFindings.every(f => f.hourMs + 3_600_000 <= prevDeviceThroughAt) &&
+        rollbackFindings.every(f => f.hourMs + 3_600_000 <= prevDeviceThroughAt);
+      possibleCleanupRetry = coveredHistory && dbFiles >= prevLastDb && allTimeSteps >= prevLastSteps &&
+        allTimeTokens >= prevOdo.last_all_time_tokens && !sessEval.vanishedCount;
+      coveredCleanup = Boolean(
+        coveredHistory && scanThrough > prevDeviceThroughAt && removedSteps > 0 &&
+        (dbFiles < prevLastDb || (dbFiles === prevLastDb && sessEval.vanishedSteps >= removedSteps)) &&
         // Older conversations can age out of the anonymous session list.
-        // Require enough previously retained steps from completed hours.
+        // In that case require the full previous count in completed hours.
         (sessEval.vanishedSteps >= removedSteps || Number((await db.get(
           'SELECT SUM(steps) AS n FROM usage_buckets WHERE member_id = ? AND device_id = ? AND bucket_hour_ms <= ?',
           [member.id, deviceId, prevDeviceThroughAt - 3_600_000],
-        ))?.n) >= removedSteps) &&
+        ))?.n) >= prevLastSteps) &&
         !(await hasPriorDowngrade())
       );
       if (!shouldRebaselineOdometer && !odometerShrinkSummary && (sessEval.vanishedCount > 0 || sessEval.shrunkenCount > 0)) {
@@ -924,6 +930,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     const integrityBlockedCount = rollbackFindings.length;
     let isMaterialRollback = false;
     let rollbackAlertSummary = '';
+    let cleanupEventId = null;
     if (rollbackFindings.length > 0) {
       const scored = rollbackFindings.map((f) => {
         const usdDrop = Math.max(0, (Number(f.prevUsd) || 0) - (Number(f.nextUsd) || 0));
@@ -934,12 +941,28 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       scored.sort((a, b) => b.usdDrop - a.usdDrop || b.stepDrop - a.stepDrop);
       const sample = scored[0];
       const totalUsdDrop = scored.reduce((acc, f) => acc + f.usdDrop, 0);
-      isMaterialRollback =
-        hasOdometerDbDrop ||
+      const materialByCost =
         (sample.usdDrop >= 3.0 && sample.dropRatio >= 0.5) ||
         (scored.length >= 2 && totalUsdDrop >= 5.0);
+      isMaterialRollback = hasOdometerDbDrop || materialByCost;
 
-      if (isMaterialRollback && !coveredCleanup) {
+      // A full re-scan after a lost ACK sees the retained MAX again, without
+      // the file-count drop. Key the one informational event by the exact
+      // affected hours and counters. Different reductions must alert normally.
+      let cleanupRetry = false;
+      if (materialByCost && (coveredCleanup || possibleCleanupRetry)) {
+        const rows = scored.map(f => JSON.stringify([f.hourMs, f.source, f.model, f.prevSteps, f.nextSteps, f.counters])).sort();
+        const key = 'int_' + await sha256Hex(JSON.stringify([member.id, deviceId, rows]));
+        if (coveredCleanup) cleanupEventId = key;
+        else if (!(await hasPriorDowngrade())) {
+          cleanupRetry = Boolean(await db.get(
+            "SELECT 1 FROM integrity_events WHERE id = ? AND member_id = ? AND device_id = ? AND severity = 'info'",
+            [key, member.id, deviceId],
+          ));
+        }
+      }
+
+      if (isMaterialRollback && !coveredCleanup && !cleanupRetry) {
         const hourLabel = fmtBoardHourZh(sample.hourMs, settings.timezoneOffsetMin);
         const moreNote = scored.length > 1 ? `，共涉及 ${scored.length} 个时段` : '';
         const causeNote = hasOdometerDbDrop
@@ -948,7 +971,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         const candidateSummary = `${member.name} 在 ${hourLabel} 时段的 ${sample.model} 用量记录变小了（从 $${sample.prevUsd.toFixed(2)} / ${sample.prevSteps} 轮 变为 $${sample.nextUsd.toFixed(2)} / ${sample.nextSteps} 轮${moreNote}）。${causeNote}系统已自动保留原数值，不会少算已用额度。`;
         const recentRollbacks =
           (await db.all(
-            `SELECT id, summary, detected_at FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'bucket.rollback' AND detected_at >= ? ORDER BY detected_at DESC LIMIT 20`,
+            `SELECT id, summary, detected_at FROM integrity_events WHERE member_id = ? AND device_id = ? AND kind = 'bucket.rollback' AND severity != 'info' AND detected_at >= ? ORDER BY detected_at DESC LIMIT 20`,
             [member.id, deviceId, now - 24 * 60 * 60_000],
           )) || [];
         const sameHourLogged = recentRollbacks.some((r) => String(r.summary || '').includes(hourLabel));
@@ -971,34 +994,15 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         }
       }
     }
-    if (odometerShrinkSummary) {
+    if (odometerShrinkSummary || sessionWipeSummary || cleanupEventId) {
+      const kind = odometerShrinkSummary ? 'odometer.shrink' : sessionWipeSummary ? 'session.wipe' : 'bucket.rollback';
+      const severity = coveredCleanup ? 'info' : odometerShrinkSummary
+        ? (hasOdometerDbDrop || rollbackAlertSummary ? 'high' : 'warn')
+        : sessionWipeSeverity;
+      const summary = odometerShrinkSummary || sessionWipeSummary || '本地已清理旧对话，服务端已保留先前上报的用量。';
       writeStmts.push({
-        sql: 'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        params: [
-          randomId('int'),
-          member.id,
-          member.name,
-          deviceId,
-          'odometer.shrink',
-          coveredCleanup ? 'info' : hasOdometerDbDrop || rollbackAlertSummary ? 'high' : 'warn',
-          odometerShrinkSummary.slice(0, 400),
-          now,
-        ],
-      });
-    }
-    if (sessionWipeSummary) {
-      writeStmts.push({
-        sql: 'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        params: [
-          randomId('int'),
-          member.id,
-          member.name,
-          deviceId,
-          'session.wipe',
-          sessionWipeSeverity,
-          sessionWipeSummary.slice(0, 400),
-          now,
-        ],
+        sql: 'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING',
+        params: [cleanupEventId || randomId('int'), member.id, member.name, deviceId, kind, severity, summary.slice(0, 400), now],
       });
     }
 

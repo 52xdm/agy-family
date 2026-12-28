@@ -5,7 +5,8 @@ import test from 'node:test';
 import { lookupRates } from '../packages/core/src/pricing.mjs';
 import { sha256Hex } from '../packages/server-core/src/crypto.mjs';
 import { pruneStaleRecords, SERVER_VERSION } from '../packages/server-core/src/index.mjs';
-import { ensureSchema } from '../packages/server-core/src/schema.mjs';
+import { ensureSchema, ensureSchemaVersioned } from '../packages/server-core/src/schema.mjs';
+import { createSqliteAdapter } from '../packages/server-node/src/db-sqlite.mjs';
 import workerEntry, { createD1Adapter } from '../packages/worker/src/index.mjs';
 
 // Realistic Cloudflare D1 binding shim backed by node:sqlite (including d1.batch() + query counters)
@@ -324,6 +325,38 @@ test('#35: D1 adds an empty weekly baseline without replacing existing coverage'
   const row = await db.get('SELECT * FROM quota_pool_changes');
   assert.equal(row.covered_usd, 240);
   assert.equal(row.baseline_json, null);
+});
+
+test('upgrading v0.7.28 via SQLite startup or D1 migrations keeps locks, shares, checkpoints and sync coverage', async t => {
+  const migrations = new URL('../packages/worker/migrations/', import.meta.url);
+  const files = readdirSync(migrations).filter(f => f.endsWith('.sql')).sort();
+  for (const mode of ['sqlite', 'd1', 'd1-runtime']) {
+    const d1 = mode === 'sqlite' ? null : createMockD1Binding();
+    const db = d1 ? createD1Adapter(d1) : createSqliteAdapter(':memory:');
+    const raw = d1 || db.raw;
+    t.after(() => (d1 || db).close());
+    const apply = f => raw.exec(readFileSync(new URL(f, migrations), 'utf8'));
+    files.filter(f => f < '0026').forEach(apply);
+    raw.exec(`
+      INSERT INTO settings(key, value, updated_at) VALUES ('schema_version', '2026-12-26.1', 1);
+      INSERT INTO members(id, name, token_hash, created_at, lock_mode, lock_reason, lock_until, quota_pct, usage_since)
+        VALUES ('m', 'Member', 'fixture-hash', 1, 'locked', 'test', 1900000000000, 40, 1800000000000);
+      INSERT INTO device_sync_coverage(member_id, device_id, through_at) VALUES ('m', 'pc', 1810000000000);
+      INSERT INTO usage_buckets(member_id, device_id, source, bucket_hour_ms, model, steps, input_tokens, quota_checkpoints, updated_at)
+        VALUES ('m', 'pc', 'cli', 1800000000000, 'Gemini 4 Neon', 9, 9000, '[10,3000,0,0,0,3]', 1800000020000);
+    `);
+    if (mode === 'd1') files.filter(f => f >= '0026').forEach(apply);
+    assert.equal(await ensureSchemaVersioned(db), true, mode);
+    assert.equal(await ensureSchemaVersioned(db), false, mode);
+    const lock = await db.get('SELECT lock_mode, lock_reason, lock_until, lock_pool, quota_pct, usage_since FROM members');
+    assert.deepEqual({ ...lock }, { lock_mode: 'locked', lock_reason: 'test', lock_until: 1900000000000,
+      lock_pool: null, quota_pct: 40, usage_since: 1800000000000 }, mode);
+    const activity = await db.get('SELECT through_at, scan_at, uploaded_at, sync_trigger, pre_invocation_at, policy_received_at, quota_at FROM device_sync_coverage');
+    assert.deepEqual({ ...activity }, { through_at: 1810000000000, scan_at: null, uploaded_at: null,
+      sync_trigger: null, pre_invocation_at: null, policy_received_at: null, quota_at: null }, mode);
+    const history = await db.get('SELECT steps, input_tokens, quota_checkpoints FROM usage_buckets');
+    assert.deepEqual({ ...history }, { steps: 9, input_tokens: 9000, quota_checkpoints: '[10,3000,0,0,0,3]' }, mode);
+  }
 });
 
 test('D1 SQL migrations 0001..latest match ensureSchema() tables, columns, and indexes', async (t) => {

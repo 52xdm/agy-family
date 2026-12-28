@@ -2897,18 +2897,24 @@ test('security audit v0.6.40: webhook SSRF bypass matrix (IPv6-mapped, trailing 
   }
   assert.equal(validateWebhookUrl('https://open.feishu.cn/open-apis/bot/v2/hook/abc').ok, true);
 
-  let seenRedirect = '';
-  const redirectRes = await dispatchWebhook({
-    url: 'https://open.feishu.cn/open-apis/bot/v2/hook/abc',
-    title: 't',
-    message: 'm',
-    fetchFn: async (_u, init) => {
-      seenRedirect = init.redirect;
-      return new Response('', { status: 302, headers: { Location: 'http://127.0.0.1/' } });
-    },
-  });
-  assert.equal(seenRedirect, 'error');
-  assert.equal(redirectRes.sent, false);
+  // The deployed Workers compatibility date accepts only follow and manual.
+  // Surface the first response to the dispatcher without following Location.
+  for (const status of [200, 301, 302, 303, 307, 308]) {
+    const calls = [];
+    const url = 'https://open.feishu.cn/open-apis/bot/v2/hook/abc';
+    const result = await dispatchWebhook({
+      url, title: 't', message: 'm',
+      fetchFn: async (target, init) => {
+        if (init.redirect === 'error') throw new TypeError('Invalid redirect value');
+        calls.push([target, init.method, init.redirect]);
+        return Response.json({ code: 0 }, { status, headers: status === 200 ? {} : { Location: 'https://other.example.com/' } });
+      },
+    });
+    assert.equal(result.sent, status === 200);
+    assert.equal(result.status, status);
+    assert.deepEqual(calls, [[url, 'POST', 'manual']]);
+    if (status !== 200) assert.match(result.error, /redirects are not allowed/i);
+  }
 
   // Huge webhook response is truncated safely to <= 8KB without hanging/OOM
   const bigRes = await dispatchWebhook({

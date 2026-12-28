@@ -631,7 +631,8 @@ function formatLockBlockedMessage({ lock, statusSnapshot, cfg, now }) {
     : [];
   const singleLockedPool = scopedPools.length === 1 ? scopedPools[0] : '';
   if (src === 'manual') {
-    const scope = singleLockedPool === 'thirdParty' ? 'Claude 池' : singleLockedPool === 'gemini' ? 'Gemini 池' : '当前成员';
+    const manualPool = lock.manualPool || singleLockedPool;
+    const scope = manualPool === 'thirdParty' ? ' Claude 池' : manualPool === 'gemini' ? ' Gemini 池' : '当前成员';
     parts.push(`家庭组管理员已手动锁定${scope}${reason ? `（原因：${reason}）` : ''}。`);
   } else if (src === 'auto-quota') {
     const lockedPoolSnap =
@@ -672,6 +673,15 @@ function formatLockBlockedMessage({ lock, statusSnapshot, cfg, now }) {
   const until = Number(lock?.until || (src !== 'manual' && statusSnapshot?.resetAt) || 0);
   if (until > now) {
     parts.push(src === 'manual' ? `约 ${fmtResetCdShort(until - now)} 后自动恢复原策略。` : `预计 ${fmtResetCdShort(until - now)} 后自动恢复。`);
+  } else if (src === 'manual') {
+    parts.push('暂停持续至管理员手动解除。');
+  }
+  if (src === 'manual' && lock.manualPool && isEffectiveLockActive(lock.automaticLock, now, statusSnapshot)) {
+    const autoPools = lock.automaticLock.lockedPools || [];
+    const scope = autoPools.length === 1 ? (autoPools[0] === 'thirdParty' ? 'Claude 池' : 'Gemini 池') : '全部模型池';
+    const autoUntil = Number(lock.automaticLock.until);
+    const expiry = autoUntil > now ? `，预计约 ${fmtResetCdShort(autoUntil - now)} 后解除` : '';
+    parts.push(`${scope}另受自动策略限制${expiry}。`);
   }
   if (src === 'auto-quota' && lock?.provisional) {
     const pending = Array.isArray(lock.pendingMembers)

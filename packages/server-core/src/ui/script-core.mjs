@@ -1122,7 +1122,8 @@ function computeMemberDetailFp(d, memberId) {
     m.usedUsd || 0,
     m.integrityFlags7d || 0,
     m.updateDeviceCount || 0,
-    m.lock?.locked ? 1 : 0,
+    JSON.stringify(m.lock || null),
+    JSON.stringify([m.subscriptionUsage?.gemini?.budget, m.subscriptionUsage?.thirdParty?.budget]),
     m.quotaUsedPct || 0,
   ].join('|');
 }

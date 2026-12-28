@@ -775,6 +775,8 @@ async function loadMemberDetail(memberId, opts) {
       '<div class="detail-grid' + (silent ? '' : ' agf-reveal') + '">' +
         '<div class="detail-col">' +
           '<div class="detail-col-head"><h4>' + (isSubMode ? (lang === 'zh' ? '本轮限额与历史用量' : 'Quota limits & history') : (lang === 'zh' ? '多窗口占比与费用' : 'Window shares & cost')) + '</h4>' + card1Meta + '</div>' +
+          (d.lock?.locked && d.lock.source === 'manual'
+            ? '<div class="manual-scope-note">' + esc(manualLockSummary(d.lock)) + '</div>' : '') +
           '<div class="detail-win-list">' +
             detailWinHtml +
           '</div>' +

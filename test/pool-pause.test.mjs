@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { doesLockApplyToModel } from '../packages/cli/src/hook.mjs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { doesLockApplyToModel, handlePreInvocation } from '../packages/cli/src/hook.mjs';
+import { writeLockStateFromSyncResult } from '../packages/cli/src/client-state.mjs';
 import { evaluateMemberLockState } from '../packages/server-core/src/stats.mjs';
 import { hour, issueBoard } from './fixtures/issue-board.mjs';
 
@@ -141,4 +145,34 @@ test('#67: pause summary shows scope, reason and the selected reset in board tim
     assert.match(text, /12\/28 10:30/);
     assert.match(summary({}), lang === 'zh' ? /全部.*手动解除/ : /All.*released/);
   }
+});
+
+test('#67: an open detail panel refreshes after a scope change even when usage and lock status are unchanged', async () => {
+  const { renderDashboardJs } = await import('../packages/server-core/src/ui.mjs');
+  const { runInNewContext } = await import('node:vm');
+  const src = renderDashboardJs().match(/^function computeMemberDetailFp\([\s\S]*?^\}/m)[0];
+  const fingerprint = runInNewContext(src + '\ncomputeMemberDetailFp');
+  const get = (pool, reason) => fingerprint({ members: [{ id: 'A', lock: { locked: true, manualPool: pool, reason } }] }, 'A');
+  assert.notEqual(get('gemini', 'x'), get('thirdParty', 'x'));
+  assert.notEqual(get('gemini', 'x'), get('gemini', 'y'));
+});
+
+test('#67: a cached manual pause and a second automatic lock show separate scopes to the client', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-both-pools-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = join(home, '.config', 'agy-family');
+  mkdirSync(dir, { recursive: true });
+  const cfg = { url: 'https://board.test', token: 'test', memberId: 'A' };
+  writeFileSync(join(dir, 'client.json'), JSON.stringify(cfg));
+  const now = Date.UTC(2026, 11, 28, 12);
+  const lock = { locked: true, source: 'manual', reason: '本轮暂停', manualPool: 'thirdParty',
+    lockedPools: ['gemini', 'thirdParty'], until: now + hour,
+    automaticLock: { locked: true, source: 'auto-quota', lockedPools: ['gemini'], until: now + 2 * hour } };
+  writeLockStateFromSyncResult({ syncedAt: now, member: { id: 'A', lock } }, { home, cfg, now });
+  const blocked = await handlePreInvocation({ invocationNum: 0, modelName: 'Gemini 4 Neon', lastUserInput: 'test' },
+    { home, now: now + 1, fetchFn: async () => { throw Error('unexpected request'); } });
+  const text = blocked.injectSteps[0].errorMessage.userMessage;
+  assert.match(text, /手动锁定 Claude 池.*本轮暂停/);
+  assert.match(text, /Gemini.*自动/);
+  assert.doesNotMatch(text, /仍有可用额度/);
 });

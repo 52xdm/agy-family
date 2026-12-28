@@ -10,6 +10,7 @@ import {
 } from '../../core/src/index.mjs';
 
 import { isHostedUsageSource } from '../../core/src/usage-sources.mjs';
+import { signalTime, syncTrigger } from '../../core/src/device-activity.mjs';
 import { captureUnconfirmed, pruneReplayRecords, reconcileReplayTotals } from './replay-totals.mjs';
 import { cancelPendingSync, pendingScope, withClientConfigLock } from './pending-sync.mjs';
 
@@ -28,6 +29,7 @@ const MEMBERSHIP_RESET_FILES = [
   'last-reminder.json',
   'last-version-reminder.json',
   'lock-state.json',
+  'hook-check.json',
   'last-sync-error.json',
   'last-member-quota-push.json',
   'last-idle-coverage-push.json',
@@ -566,6 +568,22 @@ export function removeClientMembership(home = homedir(), selector = '', { all = 
     );
   }
   return outcome;
+}
+
+export function noteHookCheck(stateDir, now) {
+  // Never let diagnostic I/O interrupt the real check, including when the
+  // policy is read from cache. Do not persist any part of the hook payload.
+  try { writeJsonAtomic(join(stateDir, 'hook-check.json'), { at: now }, 0o600); } catch {}
+}
+
+export function syncDiagnostics(stateDir, cfg, trigger, now) {
+  const policy = readJsonSafe(join(stateDir, 'lock-state.json'));
+  const matches = policy?.lock && policy.url === cfg.url && (!cfg.memberId || policy.memberId === cfg.memberId);
+  return {
+    trigger: syncTrigger(trigger),
+    preInvocationAt: signalTime(readJsonSafe(join(stateDir, 'hook-check.json'))?.at, now),
+    policyReceivedAt: matches ? signalTime(policy.checkedAt, now) : null,
+  };
 }
 
 // Keep `lock-state.json` fresh whenever ANY sync succeeds (CLI, Stop drain-pending, or /family sync),

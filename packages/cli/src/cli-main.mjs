@@ -100,6 +100,7 @@ import {
   writeClientMemberships,
   writeJsonAtomic,
   writeLockStateFromSyncResult,
+  syncDiagnostics,
 } from './client-state.mjs';
 import { formatCliVersionNotice, isVersionBlockedError, recordVersionBlockResult } from './version-notice.mjs';
 import {
@@ -747,6 +748,7 @@ async function uploadUsage({
   automatic = false,
   requests,
   trustHosted = false,
+  trigger = 'manual',
   multiLabel = '',
   assertCurrent,
 } = {}) {
@@ -808,6 +810,7 @@ async function uploadUsage({
     persistCache: !dryRun,
   });
 
+  payload.diagnostics = syncDiagnostics(stateDir, cfg, trigger, payload.syncedAt);
   if (probe?.requested && !probe.captured) delete payload.subscriptionQuota;
   if (!scan.supported) {
     throw new Error('Local SQLite reader unavailable. Please use Node.js >= 22.13.');
@@ -1094,7 +1097,7 @@ async function performJoin({ rawInvite, noHook = false, force = false }) {
     );
   }
 
-  await runSyncOnce({ cfg: next, dryRun: false, fullSync: true });
+  await runSyncOnce({ cfg: next, dryRun: false, fullSync: true, trigger: 'join' });
   if (!noHook) {
     console.log('Tip: Type "/family" inside Antigravity IDE or agy CLI anytime.');
   }
@@ -1504,7 +1507,8 @@ async function main() {
             requests,
           }).catch(() => {});
         }
-        return runSyncOnce({ cfg, quiet: true, automatic: true, requests, assertCurrent });
+        const trigger = process.env.AGY_FAMILY_WAKE_REASON === 'stop' ? 'stop' : 'retry';
+        return runSyncOnce({ cfg, quiet: true, automatic: true, requests, assertCurrent, trigger });
       },
     });
     return;
@@ -1799,6 +1803,7 @@ async function main() {
           try {
             await runSyncOnce({
               cfg: targetCfg,
+              trigger: watch ? 'watch' : 'manual',
               dryRun,
               fullSync: isFirst && fullSync,
               quiet,
@@ -2538,6 +2543,7 @@ async function main() {
       'last-payload.json',
       'last-reminder.json',
       'lock-state.json',
+      'hook-check.json',
       'last-version-reminder.json',
       'version-reminder.json',
       'scan-cache.json',

@@ -72,6 +72,8 @@ import {
   updateMembershipRecord,
   writeJsonAtomic,
   writeLockStateFromSyncResult,
+  noteHookCheck,
+  syncDiagnostics,
 } from './client-state.mjs';
 import {
   assessClientVersion,
@@ -1421,6 +1423,7 @@ export async function handlePreInvocation(
             now,
             allowNetwork: true,
           });
+          noteHookCheck(mDir, now);
           return { mCfg, mLastRes, mLockSnap };
         }),
       );
@@ -1455,6 +1458,7 @@ export async function handlePreInvocation(
     const lastRes = readJsonSafe(lastResPath);
 
     const lockSnap = await resolveCurrentLockSnapshot({ cfg, lastRes, lockStatePath, fetchFn, now, allowNetwork: true });
+    noteHookCheck(stateDir, now);
     if (doesLockApplyToModel(lockSnap?.lock, payload.modelName, now, lockSnap)) {
       const personal = await isSurfaceOnPersonalAccount({ cfg, payload, hookEmailHash, home, now });
       if (!personal) {
@@ -1992,6 +1996,7 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
     refreshPersonalQuota: false,
     freshSystemCredential: true,
   });
+  payload.diagnostics = syncDiagnostics(stateDir, cfg, 'slash', payload.syncedAt);
   if (!scan.supported) {
     throw new Error('Local SQLite reader unavailable (requires Node.js >= 22.13).');
   }

@@ -66,6 +66,7 @@ import {
   roundUsd,
 } from '../stats.mjs';
 import { acceptedCoverage, invalidateWeeklyBaselines, recordCoveredWatermarks, recordPoolChanges } from '../usage-coverage.mjs';
+import { coverageWrite } from '../device-activity.mjs';
 import { sendDedupedAlert } from '../webhooks.mjs';
 import { matchesNativeFork, nativeForkUpgrade } from '../native-fork-upgrade.mjs';
 
@@ -1083,13 +1084,6 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       rollbackFindings.length > 0 && isMaterialRollback && !allRollbacksPastHour ? rollbackFindings.length : 0;
 
     const usageThroughAt = blockingRollbackCount ? null : scanThrough;
-    if (usageThroughAt !== null) {
-      writeStmts.push({
-        sql: `INSERT INTO device_sync_coverage (member_id, device_id, through_at) VALUES (?, ?, ?)
-              ON CONFLICT(member_id, device_id) DO UPDATE SET through_at=MAX(through_at, excluded.through_at)`,
-        params: [member.id, deviceId, usageThroughAt],
-      });
-    }
     let masterQuotaUpdated = false;
     if (normSubQuota) {
       // Never allow member sync payloads to spoof `source: "manual"` and bypass observedAt monotonic guards.
@@ -1135,6 +1129,12 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
           masterQuotaUpdated = true;
         }
       }
+    }
+
+    if (usageThroughAt !== null) {
+      writeStmts.push(coverageWrite({
+        memberId: member.id, deviceId, through: usageThroughAt, now, body, accountStatus, quota: normSubQuota,
+      }));
     }
 
     // Keep the event key for existing integrations. Receiving usage during a

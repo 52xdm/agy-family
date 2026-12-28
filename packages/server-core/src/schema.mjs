@@ -25,7 +25,8 @@ export const MAX_FAMILY_MEMBERS = 6;
 // 2026-12-21.1 = weekly_pool_snapshots table for pre-reset per-pool usage snapshots & inverse rebalancing.
 // 2026-12-25.1 = quota_pool_changes.cycle_floor_at (#60) and member_tokens additional device invites (#57).
 // 2026-12-26.1 = earlier hourly observations for mid-hour quota resets (#60).
-export const SCHEMA_VERSION = '2026-12-26.1';
+// 2026-12-28.1 = independent device activity timestamps (#68).
+export const SCHEMA_VERSION = '2026-12-28.1';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
 export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
 export const DEVICES_BACKFILLED_KEY = 'devices_backfilled_v1';
@@ -188,6 +189,12 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     member_id TEXT NOT NULL,
     device_id TEXT NOT NULL,
     through_at INTEGER NOT NULL,
+    scan_at INTEGER,
+    uploaded_at INTEGER,
+    sync_trigger TEXT,
+    pre_invocation_at INTEGER,
+    policy_received_at INTEGER,
+    quota_at INTEGER,
     PRIMARY KEY (member_id, device_id)
   )`,
   `CREATE TABLE IF NOT EXISTS quota_pool_changes (
@@ -310,6 +317,14 @@ export const DEFAULT_SETTINGS = Object.freeze({
 });
 
 const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
+  ['device_sync_coverage', [
+    ['scan_at', 'ALTER TABLE device_sync_coverage ADD COLUMN scan_at INTEGER'],
+    ['uploaded_at', 'ALTER TABLE device_sync_coverage ADD COLUMN uploaded_at INTEGER'],
+    ['sync_trigger', 'ALTER TABLE device_sync_coverage ADD COLUMN sync_trigger TEXT'],
+    ['pre_invocation_at', 'ALTER TABLE device_sync_coverage ADD COLUMN pre_invocation_at INTEGER'],
+    ['policy_received_at', 'ALTER TABLE device_sync_coverage ADD COLUMN policy_received_at INTEGER'],
+    ['quota_at', 'ALTER TABLE device_sync_coverage ADD COLUMN quota_at INTEGER'],
+  ]],
   ['usage_buckets', [
     ['native_forks_fixed', 'ALTER TABLE usage_buckets ADD COLUMN native_forks_fixed INTEGER NOT NULL DEFAULT 0'],
     ['quota_checkpoints', 'ALTER TABLE usage_buckets ADD COLUMN quota_checkpoints TEXT'],

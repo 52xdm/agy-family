@@ -1439,6 +1439,19 @@ export const STYLES_BASE = `  :root {
     border-radius: 5px;
     background: var(--canvas-soft);
   }
+  .device-activity {
+    flex: 0 0 auto;
+    width: 100%;
+    min-width: 0;
+    color: var(--muted);
+    font: 11px/1.5 var(--font-sans, system-ui);
+    overflow-wrap: anywhere;
+  }
+  .device-activity summary { cursor: pointer; color: var(--ink); padding: 3px 0; }
+  .device-activity dl { display: grid; gap: 3px 18px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr)); margin: 5px 0; }
+  .device-activity dl div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px; }
+  .device-activity dd { color: var(--body); font-family: var(--font-mono); margin: 0; }
+  .device-activity p { margin: 4px 0; }
   .admin-dev-ip {
     color: var(--ink);
     font-weight: 500;

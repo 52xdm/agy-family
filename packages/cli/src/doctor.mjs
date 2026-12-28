@@ -22,7 +22,8 @@ import {
   statusLineChainPath,
 } from '../../core/src/index.mjs';
 import { loadSqliteSync } from '../../core/src/quiet-sqlite-warning.mjs';
-import { readClientMemberships, resolveMembershipStateDir } from './client-state.mjs';
+import { readClientMemberships, resolveMembershipStateDir, syncDiagnostics } from './client-state.mjs';
+import { signalTime } from '../../core/src/device-activity.mjs';
 import { readHostsRegistry } from './host.mjs';
 import { inspectPendingSyncQueue, readLastSyncError } from './pending-sync.mjs';
 import { manageHostedPlugins } from './hosted-plugin.mjs';
@@ -186,6 +187,8 @@ export async function runFamilyDoctor({
     const activeErr = resolveActiveSyncError(home, stateDir);
     const lastRes = readJsonSafe(join(stateDir, 'last-result.json'));
     const lockSnap = readJsonSafe(join(stateDir, 'lock-state.json'));
+    const sent = readJsonSafe(join(stateDir, 'last-payload.json'));
+    const schedule = readJsonSafe(join(stateDir, 'sync-schedule.json'));
     const expectedHash = normalizeSha256Hex(m.expectedEmailHash || '');
     const compare = hash => {
       if (!expectedHash) return 'unbound';
@@ -256,6 +259,11 @@ export async function runFamilyDoctor({
       accountStatus,
       accountBySource,
       lastSyncedAt: Number(lastRes?.localSavedAt || lastRes?.syncedAt || 0) || null,
+      diagnostics: {
+        ...syncDiagnostics(stateDir, m, sent?.diagnostics?.trigger, now),
+        collectedAt: signalTime(sent?.syncedAt, now),
+        uploadedAt: signalTime(schedule?.lastCompletedAt, now),
+      },
       locked: Boolean(lockSnap?.lock?.locked),
       blockedByMinVersion: Boolean(lastRes?.blockedByMinVersion),
       pendingQueue: queueState,
@@ -321,6 +329,10 @@ export function formatDoctorReport(report) {
           m.lastSyncError ? `错误: ${m.lastSyncError.message}` : '',
         ].filter(Boolean);
         lines.push(`    - ${parts.join(' · ')}`);
+        const d = m.diagnostics || {};
+        const when = at => at ? new Date(at).toISOString() : '未知';
+        lines.push(`      最近采集 ${when(d.collectedAt)}（${d.trigger || '来源未知'}） · 成功上传 ${when(d.uploadedAt)}`);
+        lines.push(`      请求前检查 ${when(d.preInvocationAt)} · 收到策略 ${when(d.policyReceivedAt)}`);
       }
     }
   }

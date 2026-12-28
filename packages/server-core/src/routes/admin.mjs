@@ -59,6 +59,7 @@ import {
   sanitizeLockReason,
   syncServerPricingCache,
 } from '../stats.mjs';
+import { deviceDiagnostics } from '../device-activity.mjs';
 import { deviceCoverageSql, invalidateWeeklyBaselines, recordCoveredWatermarks, recordPoolChanges } from '../usage-coverage.mjs';
 import { dispatchWebhook, sendDedupedAlert, validateWebhookUrl } from '../webhooks.mjs';
 
@@ -268,6 +269,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         lastSeenAt: d.last_seen_at || null,
         firstSeenAt: d.first_seen_at || null,
         usageThroughAt: d.through_at || null,
+        diagnostics: deviceDiagnostics(d),
       });
       devicesByMember.set(d.member_id, list);
     }

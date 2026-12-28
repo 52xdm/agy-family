@@ -692,6 +692,7 @@ async function loadMemberDetail(memberId, opts) {
             '<div class="dev-sync-line mono">' + esc(dev.usageThroughAt
               ? (lang === 'zh' ? '用量已同步至 ' : 'Synced through ') + fmtBoardTime(dev.usageThroughAt)
               : (lang === 'zh' ? '用量同步进度未知' : 'Usage coverage unknown')) + '</div>' +
+            renderDeviceActivity(dev) +
           '</div>';
         }).join('') + '</div>'
       : d.versionReports?.length ? '' : '<div class="detail-empty-slot">' + esc(lang === 'zh' ? '暂无已上报设备' : 'No devices reported') + '</div>';

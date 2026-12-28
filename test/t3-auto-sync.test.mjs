@@ -371,3 +371,26 @@ test('ACP registrations are local, honor --no-hook and preserve an existing regi
   assert.deepEqual(readAcpProfiles(home), []);
   assert.ok(existsSync(join(data, 'conversations', 'session.db')));
 });
+
+test('#68: a CLI join, a checked Stop and a manual sync expose distinct signals without any Hook input', async t => {
+  const { home, email, native, invoke, trigger } = await nativeAcp(t);
+  const latest = () => readJson(join(home, '.config', 'agy-family', 'last-payload.json')).diagnostics;
+  assert.equal(latest().trigger, 'join');
+  assert.equal(latest().preInvocationAt, null);
+  await trigger('PreInvocation', native, { invocationNum: 0, email, lastUserInput: 'private fixture prompt' });
+  addStep(native, 321);
+  await trigger('Stop', native);
+  const stop = latest();
+  assert.equal(stop.trigger, 'stop');
+  assert.ok(stop.preInvocationAt > 0 && stop.policyReceivedAt > 0);
+  assert.deepEqual(Object.keys(stop).sort(), ['policyReceivedAt', 'preInvocationAt', 'trigger']);
+  await invoke('sync', '--no-probe');
+  assert.equal(latest().trigger, 'manual');
+  assert.equal(latest().preInvocationAt, stop.preInvocationAt);
+  const doctor = JSON.parse((await invoke('doctor', '--offline', '--json')).stdout);
+  const signals = doctor.checks.find(c => c.id === 'memberships').memberships[0].diagnostics;
+  assert.equal(signals.trigger, 'manual');
+  assert.equal(signals.preInvocationAt, stop.preInvocationAt);
+  assert.ok(signals.collectedAt && signals.uploadedAt && signals.policyReceivedAt);
+  assert.doesNotMatch(JSON.stringify(signals), /fixture prompt|@|[\/\\]/);
+});

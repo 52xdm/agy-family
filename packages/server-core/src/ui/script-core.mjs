@@ -490,6 +490,32 @@ function fmtBoardTime(ms, offsetMin = boardTzOffsetMin) {
   const iso = d.toISOString();
   return iso.slice(5, 10).replace('-', '/') + ' ' + iso.slice(11, 16);
 }
+function renderDeviceActivity(device) {
+  const zh = lang === 'zh';
+  const unknown = zh ? '未知' : 'Unknown';
+  const d = device.diagnostics || {};
+  const triggers = {
+    stop: zh ? 'Stop 钩子' : 'Stop hook', manual: zh ? '手动同步' : 'Manual sync',
+    slash: '/family', watch: 'sync --watch', join: zh ? '加入家庭组' : 'Join',
+    retry: zh ? '队列重试' : 'Queue retry',
+  };
+  const trigger = Object.hasOwn(triggers, d.trigger) ? triggers[d.trigger] : unknown;
+  const rows = [
+    [zh ? '用量截至' : 'Usage through', device.usageThroughAt],
+    [zh ? '最近采集' : 'Last scan', d.collectedAt],
+    [zh ? '成功上传' : 'Last upload', d.uploadedAt],
+    [zh ? '提交的已核验读数' : 'Verified quota reading', d.quotaAt],
+    [zh ? '请求前检查' : 'Pre-invocation check', d.preInvocationAt],
+    [zh ? '收到策略' : 'Policy received', d.policyReceivedAt],
+  ];
+  return '<details class="device-activity"><summary>' +
+    esc((zh ? '设备诊断 · 触发方式 ' : 'Device activity · Trigger ') + trigger) + '</summary>' +
+    '<dl>' + rows.map(([name, at]) => '<div><dt>' + esc(name) + '</dt><dd>' + esc(fmtBoardTime(at) || unknown) + '</dd></div>').join('') +
+    '</dl><p>' + esc(zh
+      ? '检查和策略时间由客户端在下次同步时报告。在线和同步间隔都不能证明拦截正在运行。'
+      : 'Checks and policy receipts are reported on the next sync. Presence and sync intervals do not confirm enforcement.') +
+    '</p></details>';
+}
 function fmtBoardClock(ms) {
   return new Date(Number(ms) + boardTzOffsetMin * 60_000).toISOString().slice(11, 19);
 }
@@ -928,6 +954,7 @@ function renderGuideBody() {
       '<div style="color:var(--body);margin-top:6px;line-height:1.6">复制家庭组管理员发来的 1 行命令在终端执行（需 Node.js ≥ 22.13），即可同时托管本机 <strong>Antigravity 桌面版 IDE + agy CLI</strong>，开启对话级自动同步并全局注册 <code>/family</code> 零 Token 指令：</div>' +
       '<div class="code-block mono">npm i -g agy-family &amp;&amp; agy-family join "agyfam://join?d=..."</div>' +
       '<div style="color:var(--muted);font-size:11.5px;margin-top:6px">在桌面 IDE 或 CLI 对话框随时输入 <code>/family</code>、<code>/family 7d</code>、<code>/family open</code>、<code>/family sync</code>、<code>/family audit</code>（0 Token 消耗）。</div></div>' +
+      '<div class="guide-card"><strong>检查自动同步</strong><p>Stop 在对话结束时排队，<code>sync --watch</code> 仅在进程运行时轮询。T3 与独立 ACP 插件只触发同步。新会话开始时，支持 PreInvocation 的原生客户端才检查策略。展开设备诊断查看最近记录，或运行 <code>agy-family doctor --offline</code>。</p></div>' +
       '<div class="guide-card"><strong>账号识别与隐私</strong>' +
       '<div style="color:var(--body);margin-top:6px;line-height:1.6">客户端可能从本机凭据中读取身份信息，查询额度时可能调用官方 <code>agy</code>。绑定家庭邮箱后，会排除已识别的其他账号用量。<strong>对话、代码、文件路径和 Google 凭据不会上传到看板。</strong>用 <code>agy-family sync --dry-run</code> 可预览上报内容。</div></div>';
   } else {
@@ -948,6 +975,7 @@ function renderGuideBody() {
       '<div style="color:var(--body);margin-top:6px;line-height:1.6">Run the 1-line command from your family manager (requires Node.js ≥ 22.13) to cover both <strong>Antigravity Desktop IDE and agy CLI</strong>, enable per-turn delta sync, and register <code>/family</code> everywhere:</div>' +
       '<div class="code-block mono">npm i -g agy-family &amp;&amp; agy-family join "agyfam://join?d=..."</div>' +
       '<div style="color:var(--muted);font-size:11.5px;margin-top:6px">Type <code>/family</code>, <code>/family 7d</code>, <code>/family open</code>, <code>/family sync</code>, or <code>/family audit</code> anytime in IDE or CLI with 0 tokens.</div></div>' +
+      '<div class="guide-card"><strong>Check automatic sync</strong><p>Stop queues uploads after turns. <code>sync --watch</code> polls while running. T3 and custom ACP plugins only trigger sync. Native clients supporting PreInvocation check policy before a new turn. See device activity or run <code>agy-family doctor --offline</code>.</p></div>' +
       '<div class="guide-card"><strong>Account checks and privacy</strong>' +
       '<div style="color:var(--body);margin-top:6px;line-height:1.6">The client may read identity information from local credentials and run the official <code>agy</code> CLI to check quota. Binding a family email excludes usage identified as belonging to other accounts. <strong>Chats, code, file paths and Google credentials stay off the board.</strong> Preview a sync with <code>agy-family sync --dry-run</code>.</div></div>';
   }

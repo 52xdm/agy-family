@@ -318,7 +318,8 @@ export async function recordCoveredWatermarks(db, board, { skipPools = null, cha
   }
 }
 
-export const deviceCoverageSql = `SELECT d.*, c.through_at FROM member_devices d LEFT JOIN device_sync_coverage c
+export const deviceCoverageSql = `SELECT d.*, c.through_at, c.scan_at, c.uploaded_at, c.sync_trigger,
+  c.pre_invocation_at, c.policy_received_at, c.quota_at FROM member_devices d LEFT JOIN device_sync_coverage c
   ON c.member_id=d.member_id AND c.device_id=d.device_id ORDER BY d.last_seen_at DESC`;
 
 export function assessQuotaWindows({ quota, changes, devices, members, buckets, classify, costOf, displayCostOf = null, now, quotasMap = null, quotasByPool = null }) {

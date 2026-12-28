@@ -8,6 +8,7 @@ import { safeVersion } from '../../../core/src/version-recovery.mjs';
 import { ARCHIVED_DEVICE_ID, resolveEffectiveMinClientVersion, runBatchRead } from '../http-utils.mjs';
 import { compareSemverStr } from '../quota-alerts.mjs';
 import { MAX_FAMILY_MEMBERS } from '../schema.mjs';
+import { deviceDiagnostics } from '../device-activity.mjs';
 import { deviceCoverageSql } from '../usage-coverage.mjs';
 import { sendDedupedAlert } from '../webhooks.mjs';
 import {
@@ -678,6 +679,7 @@ export async function buildBoardPayload(
       lastSeenAt: Number(kd.last_seen_at) || null,
       firstSeenAt: Number(kd.first_seen_at) || null,
       usageThroughAt: Number(kd.through_at) || null,
+      diagnostics: deviceDiagnostics(kd),
     }));
 
     return {
@@ -1338,6 +1340,7 @@ export async function buildMemberDetailPayload(
         deviceId: tag,
         deviceTag: tag,
         usageThroughAt: Number(meta?.through_at) || null,
+        diagnostics: deviceDiagnostics(meta),
         platform: meta?.platform || '',
         clientKind: meta?.client_kind || '',
         clientVersion: meta?.client_version || '',

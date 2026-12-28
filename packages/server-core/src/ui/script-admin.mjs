@@ -339,6 +339,7 @@ async function loadAdmin() {
                 '<span style="color:var(--muted)">' + esc(fmtAgo(dv.lastSeenAt)) + '</span>' +
                 '<button type="button" class="admin-dev-del" data-act="delete-device" data-id="' + esc(m.id) + '" data-dev-id="' + esc(dv.deviceId) + '" data-dev-label="' + esc(devLabel) + '" data-member-name="' + esc(m.name) + '" aria-label="' + esc(delAria) + '">' + esc(delLabel) + '</button>' +
               '</span>' +
+              renderDeviceActivity(dv) +
             '</div>';
           }).join('') + '</div>'
         : '';

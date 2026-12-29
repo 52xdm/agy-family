@@ -70,6 +70,8 @@
 
 ## 快速上手（需 Node.js ≥ 22.13）
 
+**升级到 v0.7.32**　在受影响的设备上运行 `agy-family update`，再运行 `agy-family sync --no-probe`。待传任务会由新版接管。如果用 v0.7.31 或更早的版本启动了 `agy-family sync --watch`，请用原参数重启一次。成员无需重新加入。管理员更新原看板后即可启用版本记录和告警修复，相对 v0.7.31 无新增数据库迁移。
+
 **升级到 v0.7.31**　旧版 Antigravity IDE 停传或 macOS 上 Homebrew 更新 Node 后 Hook 失效时，在该设备运行 `agy-family update`，再运行 `agy-family sync`。已启用的 Hook 会跟随更新。用 npm 手动安装的用户可运行 `agy-family hook on` 刷新命令。只要稳定路径指向当前 Node，就会优先使用该路径。
 
 成员无需重新加入或部署。使用 Cloudflare Workers 的管理员如需修复 Webhook 投递，请更新原 Worker。相对 v0.7.30 无新增数据库迁移。

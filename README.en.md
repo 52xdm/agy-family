@@ -70,6 +70,8 @@ Beyond transparent tracking and Webhook alerts, `agy-family` can **automatically
 
 ## Quick Start (Node.js ≥ 22.13)
 
+**Upgrading to v0.7.32** — Run `agy-family update` and `agy-family sync --no-probe` on affected devices. The updated CLI takes over queued uploads. Restart any `agy-family sync --watch` process started with v0.7.31 or earlier once, using the same options. Members keep their enrollment. Update the board to apply the version reporting and alert fixes. No new database migration is required from v0.7.31.
+
 **Upgrading to v0.7.31** — On devices affected by stalled original IDE uploads or Homebrew Node upgrades, run `agy-family update` followed by `agy-family sync`. The updater refreshes enabled hooks. After a manual npm installation, use `agy-family hook on` to refresh commands. On macOS, a stable Homebrew path is used only when it resolves to the current Node binary.
 
 Members keep their enrollment without deploying a board. Cloudflare Workers managers should update the existing Worker for the webhook delivery fix. There are no new database migrations since v0.7.30.

@@ -169,6 +169,14 @@ agy-family sync --dry-run --no-probe
 
 设备在线表示近期有联系。同步间隔控制上报频率，`Stop` 依赖对话结束事件，`sync --watch` 依赖常驻进程。用 `agy-family doctor --offline` 在对应设备核对最近记录。只有执行 `PreInvocation` 的入口支持发送前拦截，单独的 `Stop` 插件只负责同步。
 
+#### 升级后仍显示旧版本
+
+在受影响的设备上运行 `agy-family --version` 和 `agy-family sync --no-probe`。升级时，新版会接管已启用的 Stop 同步队列，保留待传用量。可以用 `agy-family doctor --offline` 检查队列。请保留本地账本和队列文件。
+
+如果 `agy-family sync --watch` 是用 v0.7.31 或更早的版本启动的，升级后请用原参数重启一次。新版启动的常驻同步会在下次定时同步时加载更新。
+
+同一设备刚用新版完成前台同步后，看板可能收到旧版后台进程的迟到上报。符合条件的首次上报仅作普通记录。重复回退或手动降级仍会告警，最低版本要求始终生效。
+
 #### 旧版 IDE 在线但用量不再更新
 
 v0.7.27 至 v0.7.30 可能把旧版 IDE 的用量留在本机。更新后，当桌面端没有有效登录时，客户端使用 `Antigravity/User/globalStorage/state.vscdb` 的账号核对 `~/.gemini/antigravity/conversations`。独立的 `Antigravity IDE` 只核对 `antigravity-ide` 的会话。两端登录不同账号时，各自核算。

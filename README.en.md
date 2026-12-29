@@ -169,6 +169,14 @@ Expand **Device activity** under a member to compare usage coverage, the last co
 
 Online status indicates recent contact. The sync interval controls upload frequency. `Stop` needs a turn to finish, and `sync --watch` needs a running process. Run `agy-family doctor --offline` on the device to inspect local activity. Only clients running `PreInvocation` can block before sending. A Stop-only plugin handles uploads.
 
+#### An older version still appears after an upgrade
+
+On the affected device, run `agy-family --version` and `agy-family sync --no-probe`. The updated CLI takes over pending Stop uploads when hooks are enabled. Check the queue with `agy-family doctor --offline`. Keep the local ledger and queue files.
+
+If you started `agy-family sync --watch` with v0.7.31 or earlier, restart it once with the same arguments after upgrading. Watchers started with the updated CLI load subsequent upgrades on the next scheduled sync.
+
+An older background process can report just after a newer foreground sync on the same device. The board records a qualifying first occurrence as informational. Repeated or manual downgrades still raise warnings, and the minimum version remains enforced.
+
 #### Original IDE online with no new usage
 
 Versions 0.7.27 through 0.7.30 could hold back original IDE activity. When the desktop app has no valid login, the updated client checks `~/.gemini/antigravity/conversations` against the account in `Antigravity/User/globalStorage/state.vscdb`. The separate `Antigravity IDE` profile identifies the `antigravity-ide` store independently.

@@ -68,6 +68,7 @@ import {
   clearLastSyncError,
   drainPendingSync,
   hasHttpProxyEnv,
+  installedCliVersion,
   recordLastSyncError,
   supportsNodeUseEnvProxy,
   wakePendingSync,
@@ -732,6 +733,33 @@ function hostedSkipNotice(stats) {
   return `ℹ Skipped ${stats.skippedHostedDbs} unverified hosted DB(s) (${sources.join(', ') || 'hosted'}) under bound-account mode. ${advice}`;
 }
 
+// A previous release's updater invokes the *new* CLI via "hook on". Recover
+// here too so pre-upgrade workers can be replaced even without another turn.
+function recoverPendingSyncs({ targets, noProbe = false } = {}) {
+  const home = homedir();
+  if (!inspectAntigravityIntegration({ home }).hookEnabled) return;
+  for (const cfg of targets ?? readClientMemberships(home).memberships) {
+    try {
+      wakePendingSync({ home, cfg, stateDir: resolveMembershipStateDir(home, cfg),
+        membershipId: cfg.id, cliPath: THIS_CLI_PATH, noProbe, replaceOnly: noProbe });
+    } catch { /* A busy queue must not block other groups or the foreground command. */ }
+  }
+}
+
+// Keep the original watch process as the scheduler after an in-place update.
+// A one-shot child loads the new module graph, never another nested watcher.
+function runUpdatedWatchTick(args) {
+  return new Promise((resolveTick, reject) => {
+    const tick = args.map(arg => arg === '--watch' ? '--watch-tick' : arg);
+    const child = spawn(process.execPath, [THIS_CLI_PATH, ...tick], { stdio: 'inherit', windowsHide: true });
+    child.once('error', reject);
+    child.once('close', (code, signal) => {
+      if (code === 0) resolveTick();
+      else reject(new Error(`Updated sync exited with ${signal || code}.`));
+    });
+  });
+}
+
 function runSyncOnce(options) {
   if (options.dryRun) return uploadUsage(options);
   const home = options.home || homedir();
@@ -761,6 +789,9 @@ async function uploadUsage({
   const checkSession = () => {
     if (!dryRun && cfg?.token) assertCurrentClient(cfg, home);
     assertCurrent?.();
+    if (!dryRun && trigger === 'watch' && installedCliVersion() !== CLI_VERSION) {
+      throw new Error('CLI changed during sync. The next watch tick will use the installed version.');
+    }
   };
   checkSession();
   if (quiet && !dryRun && !assertCurrent) {
@@ -878,6 +909,8 @@ async function uploadUsage({
       assertCurrent: checkSession,
     });
   } catch (err) {
+    // An old in-flight 426 must not block the newly installed client.
+    checkSession();
     if (isVersionBlockedError(err)) {
       recordVersionBlockResult({ home, stateDir, err });
     }
@@ -1498,7 +1531,8 @@ async function main() {
   if (cmd === 'master' && args[1]?.toLowerCase() === 'login') return runQuotaAuthCommand('login', args.slice(2));
 
   if (cmd === 'drain-pending') {
-    const membershipId = args[2] || '';
+    const membershipId = args[2] && args[2] !== '--no-probe' ? args[2] : '';
+    const noProbe = args.includes('--no-probe');
     const resolveDrainCfg = () =>
       inspectAntigravityIntegration().hookEnabled &&
       (membershipId ? getMembershipById(homedir(), membershipId) : getRootMembership(homedir()));
@@ -1507,6 +1541,8 @@ async function main() {
     await drainPendingSync({
       stateDir,
       worker: args[1],
+      cliPath: THIS_CLI_PATH,
+      noProbe,
       getConfig: resolveDrainCfg,
       stage: (cfg, assertCurrent) =>
         withClientSyncLock(
@@ -1528,11 +1564,12 @@ async function main() {
             urlOverride: matchedHost.url,
             adminKeyOverride: matchedHost.adminKey,
             automatic: true,
+            noProbe,
             requests,
           }).catch(() => {});
         }
         const trigger = process.env.AGY_FAMILY_WAKE_REASON === 'stop' ? 'stop' : 'retry';
-        return runSyncOnce({ cfg, quiet: true, automatic: true, requests, assertCurrent, trigger });
+        return runSyncOnce({ cfg, quiet: true, automatic: true, requests, assertCurrent, trigger, noProbe });
       },
     });
     return;
@@ -1546,23 +1583,7 @@ async function main() {
     !['audit', 'join', 'leave', 'uninstall', 'hook', 'update', 'upgrade', 'doctor', 'help', '--help', '-h', '--version', '-v'].includes(cmd) &&
     cmd !== 'hook-run'
   ) {
-    try {
-      if (inspectAntigravityIntegration().hookEnabled) {
-        const { memberships } = readClientMemberships();
-        for (const m of memberships) {
-          const mDir = resolveMembershipStateDir(homedir(), m);
-          if (existsSync(join(mDir, 'pending-sync.db'))) {
-            wakePendingSync({
-              home: homedir(),
-              cfg: m,
-              stateDir: mDir,
-              membershipId: m.id,
-              cliPath: THIS_CLI_PATH,
-            });
-          }
-        }
-      }
-    } catch { /* Recovery must not interrupt the foreground command. */ }
+    try { recoverPendingSyncs(); } catch { /* Recovery must not interrupt the foreground command. */ }
   }
   if (cmd === 'hook-run') {
     await runHookCommand(args[1] || '');
@@ -1660,7 +1681,8 @@ async function main() {
 
   if (cmd === 'sync') {
     const dryRun = args.includes('--dry-run');
-    const watch = args.includes('--watch');
+    const watchTick = args.includes('--watch-tick');
+    const watch = watchTick || args.includes('--watch');
     const recoverLegacyIde = args.includes('--recover-legacy-ide');
     if (recoverLegacyIde && watch) throw new Error('One-time IDE recovery cannot be combined with --watch.');
     const fullSync = args.includes('--full');
@@ -1786,6 +1808,7 @@ async function main() {
       if (recoverLegacyIde && (targets.length !== 1 || !targets[0].expectedEmailHash)) {
         throw new Error('Choose a single email-bound family with --group for legacy IDE recovery.');
       }
+      if ((isFirst || watchTick) && noProbe && !dryRun) recoverPendingSyncs({ targets, noProbe });
       const hostReg = readHostsRegistry();
       if (!dryRun && hostReg.hosts.length >= 2) {
         const froze = withClientConfigLock(homedir(), () => freezeLegacyMasterIfAmbiguous({ hostCount: hostReg.hosts.length }));
@@ -1863,8 +1886,8 @@ async function main() {
       }
     };
 
-    await runTick(true);
-    if (watch && !dryRun) {
+    await runTick(!watchTick);
+    if (watch && !watchTick && !dryRun) {
       let announced = 0;
       const armWatch = () => {
         const liveState = readClientMemberships();
@@ -1879,12 +1902,17 @@ async function main() {
           announced = sec;
           console.log(`Watching local usage every ${sec}s with delta sync (Ctrl+C to stop)...`);
         }
-        setTimeout(() => {
-          runTick(false)
-            .catch((err) => {
-              if (!quiet) console.error(`Sync error: ${err.message}`);
-            })
-            .finally(armWatch);
+        setTimeout(async () => {
+          try {
+            const installed = installedCliVersion();
+            if (!installed) throw new Error('CLI installation incomplete. Will retry next interval.');
+            if (installed === CLI_VERSION) await runTick(false);
+            else await runUpdatedWatchTick(args);
+          } catch (err) {
+            if (!quiet) console.error(`Sync error: ${err.message}`);
+          } finally {
+            armWatch();
+          }
         }, sec * 1000);
       };
       armWatch();
@@ -1903,6 +1931,7 @@ async function main() {
         executable: process.execPath,
         cliPath: THIS_CLI_PATH,
       });
+      recoverPendingSyncs();
       reportHostedPlugins(info);
       console.log(
         `✓ Enabled /family slash command, Stop auto-sync & zero-secret statusLine quota capture:\n  Skill      : ${info.skillFile}\n  Hooks      : ${info.hooksFile}\n  statusLine : active (${tap.chained ? 'chained with existing statusLine' : 'standalone'})`,

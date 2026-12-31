@@ -215,3 +215,29 @@ test('#60: a reset after 130 of 135 syncs counts exactly five new steps on the b
   await mark(null);
   assert.equal((await board()).members[0].subscriptionUsage.gemini.memberSteps, 135);
 });
+
+test('#78: history keeps the completed segment even before the first new request and follows a cleared floor', async t => {
+  const { sync, overview, mark } = await fixture(t);
+  const history = async () => (await overview()).quotaHistory.periods.current.pools.gemini;
+  await sync(5, 100, 0.4);
+  await sync(15, null, 1);
+  assert.equal((await history()).totalSteps, 100);
+  await sync(20, 102, 0.98);
+  await mark(null);
+  assert.equal((await history()).totalSteps, 102);
+  assert.equal((await history()).segmentCount, 1);
+});
+
+test('#78: correcting a manual floor never banks the same steps twice', async t => {
+  const { sync, overview, mark } = await fixture(t);
+  await sync(4, 10, 0.8);
+  await sync(12, 12, 0.78);
+  await sync(30, 15, 0.72);
+  for (const minute of [15, 10, 20, 20, null]) {
+    await mark(minute);
+    const pool = (await overview()).quotaHistory.periods.current.pools.gemini;
+    assert.equal(pool.totalSteps, 15, String(minute));
+    assert.equal(pool.totalTokens, 1_500_000);
+    assert.equal(pool.segmentCount, minute === null ? 1 : 2);
+  }
+});

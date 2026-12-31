@@ -302,7 +302,7 @@ function computeLocalWeekStartMs(now, timezoneOffsetMin = 480) {
 export async function recordWeeklyPoolSnapshots(
   db,
   board,
-  { now = Date.now(), preloadedRows = null } = {},
+  { now = Date.now(), preloadedRows = null, adjustedPools = [] } = {},
 ) {
   let existingRows = Array.isArray(preloadedRows) ? preloadedRows.map((r) => ({ ...r })) : null;
   if (!existingRows) {
@@ -488,14 +488,30 @@ export async function recordWeeklyPoolSnapshots(
         ? Math.max(0, (Number(match.consumed_pct) || 0) - sumPrevBankedConsumed)
         : 0;
       const hasNewExplicitFloor =
-        exactFloorMs > prevCurrentStartMs + 60_000 && exactFloorMs < canonicalResetAt;
+        exactFloorMs > prevCurrentStartMs && exactFloorMs < canonicalResetAt;
       const hasBigStartJumpWithRefill =
         liveCycleStartMs > prevCurrentStartMs + 2 * HOUR_MS &&
         (remainingPct > Number(match?.remaining_pct ?? 100) + 1 || liveConsumedPct < prevLiveConsumedPct - 1);
       const midCycleResetDetected = Boolean(
         match && prevCurrentStartMs > 0 && (hasNewExplicitFloor || hasBigStartJumpWithRefill),
       );
-      if (midCycleResetDetected) {
+      if (match && adjustedPools.includes(poolKey)) {
+        // A manual edit moves the last boundary. The stored whole week
+        // already contains the newly visible suffix, so exclude it once.
+        if (!exactFloorMs) banked.length = 0;
+        else if (exactFloorMs !== prevCurrentStartMs) {
+          banked.pop();
+          while (banked.length && banked.at(-1).sealedAt >= exactFloorMs) banked.pop();
+          const prefix = subtractBankedFromRow(match, [...banked, {
+            memberShares: liveMemberShares, totalUsd: totalDisplayUsd, totalWeightUsd, totalTokens, totalSteps,
+            consumedPct: liveConsumedPct, attributedConsumedPct: liveAttributedConsumedPct,
+            unattributedPct: liveUnattributedPct, pendingCoveragePct: livePendingCoveragePct,
+          }]);
+          prefix.cycleStartMs = banked.at(-1)?.sealedAt || Number(match.cycle_start_ms);
+          prefix.sealedAt = exactFloorMs;
+          if (prefix.totalTokens || prefix.totalSteps || prefix.consumedPct) banked.push(prefix);
+        }
+      } else if (midCycleResetDetected) {
         const prevSeg = subtractBankedFromRow(match, banked);
         if (prevSeg.consumedPct > 0.5 || prevSeg.totalTokens > 0 || prevSeg.totalSteps > 0) {
           prevSeg.sealedAt = liveCycleStartMs;
@@ -1775,9 +1791,13 @@ export function buildAdminQuotaHistory({
   };
 
   // Current in-progress cycle
+  const liveSnapshot = (poolKey, resetAt) => (snapshotRows || []).find(r =>
+    r?.pool === poolKey && r.sealed_at == null &&
+    Math.abs(Number(r.cycle_reset_at) - resetAt) <= SAME_CYCLE_WINDOW_MS);
   const hasPoolLiveActivity = (poolKey) => {
     const poolInfo = board?.summary?.subscriptionPools?.[poolKey] || null;
     if (!poolInfo?.available) return false;
+    if (liveSnapshot(poolKey, poolInfo.resetAt)?.segments_json) return true;
     if (roundPct(Math.max(0, Number(poolInfo.consumedPct) || 0)) > 0) return true;
     const boardMembers = Array.isArray(board?.members) ? board.members : [];
     const boardById = new Map(boardMembers.map((m) => [m.id, m]));
@@ -1795,15 +1815,7 @@ export function buildAdminQuotaHistory({
     const poolInfo = board?.summary?.subscriptionPools?.[poolKey] || null;
     if (!poolInfo?.available || !anyCurrentPoolActive) return buildEmptyPoolHistory();
     const liveResetAt = Number(poolInfo.resetAt) || null;
-    const liveSnapRow = liveResetAt
-      ? (snapshotRows || []).find(
-          (r) =>
-            r &&
-            r.pool === poolKey &&
-            r.sealed_at == null &&
-            Math.abs(Number(r.cycle_reset_at) - liveResetAt) <= SAME_CYCLE_WINDOW_MS,
-        ) || null
-      : null;
+    const liveSnapRow = liveResetAt ? liveSnapshot(poolKey, liveResetAt) : null;
     const bankedSegments = liveSnapRow ? parseSegmentsJson(liveSnapRow.segments_json).banked : [];
     const segmentCount = 1 + bankedSegments.length;
     const bankedSharesById = new Map(sumSegmentMemberShares(bankedSegments).map((s) => [s.id, s]));

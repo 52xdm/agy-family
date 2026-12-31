@@ -1523,7 +1523,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       preloadedSettings: settings,
     });
     if (todayBoard.summary.quotaMode === 'subscription') {
-      await recordWeeklyPoolSnapshots(db, todayBoard, { now });
+      await recordWeeklyPoolSnapshots(db, todayBoard, { now, adjustedPools: targetPools.map(p => p.family) });
     }
     return adminJsonRes({
       ok: true,

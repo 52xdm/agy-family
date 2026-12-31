@@ -1637,7 +1637,15 @@ export const STYLES_BASE = `  :root {
     flex-shrink: 0;
   }
   .callout.show { display: flex; }
-  #coverageBanner { flex-direction: column; align-items: stretch; line-height: 1.5; overflow-wrap: anywhere; }
+  #coverageBanner { position: relative; flex-direction: column; align-items: stretch; line-height: 1.5; overflow-wrap: anywhere; padding-right: 38px; }
+  #coverageBanner > .callout-close {
+    position: absolute; top: 5px; right: 6px; margin: 0; width: 26px; height: 26px;
+    display: grid; place-items: center; padding: 0; border: none; border-radius: var(--r-xs);
+    background: transparent; color: var(--body); font: inherit; cursor: pointer;
+  }
+  #coverageBanner > .callout-close:hover { background: var(--hover); color: var(--ink); }
+  #coverageBanner > .callout-close:focus-visible { outline: 2px solid var(--primary); }
+  #coverageBanner details > summary { min-height: 22px; line-height: 22px; }
   #coverageBanner summary { cursor: pointer; font-weight: 600; }
   #coverageBanner details > div { margin: 6px 0 0 14px; }
   #coverageBanner details span { display: inline-block; max-width: 100%; }

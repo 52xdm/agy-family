@@ -1657,7 +1657,7 @@ function renderAdminQuotaSummaryBar(previewId, previewRaw) {
           histBadge = '<span class="quota-batch-hist-tag mono" title="' + esc(newTip) + '">' + esc(lang === 'zh' ? '新加入' : 'New') + '</span>';
         } else {
           const isRelHist = Boolean(scopeHist.isRelativeOnly);
-          const usedVal = roundQuota1(Number(mh.poolUsedPct) || 0);
+          const usedVal = roundQuota1((Number(mh.poolUsedPct) || 0) / Math.max(1, Number(scopeHist.segmentCount) || 1));
           const shareVal = roundQuota1(Number(mh.usageSharePct) || 0);
           const badgeNum = isRelHist ? shareVal : usedVal;
           const pPrefix = histCtx.key === 'previous'
@@ -1958,7 +1958,7 @@ function applyInverseHistoryToBatchDraft({ active, targetScope, histData, labelZ
       id: m.id,
       excludedZero: draftEffectiveScopePin(m, scKey) === 0,
       neutral: Boolean(scopeHistObj?.byMember?.[m.id]?.neutral),
-      usedPct: Number(scopeHistObj?.byMember?.[m.id]?.poolUsedPct ?? 0),
+      usedPct: Number(scopeHistObj?.byMember?.[m.id]?.poolUsedPct ?? 0) / Math.max(1, Number(scopeHistObj?.segmentCount) || 1),
     }));
     return computeInverseQuotaAllocation(entries, 5);
   };

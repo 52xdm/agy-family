@@ -1047,3 +1047,23 @@ test('weekly_pool_snapshots: mid-cycle resets under the same cycle_reset_at bank
   assert.ok(js.includes('function fmtPoolX'));
   new vm.Script(js);
 });
+
+test('#78: the browser and server normalize multi-round quota drafts on the same basis', () => {
+  const js = renderDashboardJs();
+  const name = 'applyInverseHistoryToBatchDraft';
+  const src = js.match(/^function applyInverseHistoryToBatchDraft\([\s\S]*?^\}/m)[0];
+  const draft = {};
+  const apply = vm.runInNewContext(src + '\n' + name, {
+    computeInverseQuotaAllocation, draftEffectiveScopePin: () => 50, getScopeMeta: () => ({}),
+    setBatchNotice: () => {}, setBatchRawVal: (id, value) => { draft[id] = Number(value); },
+  });
+  const active = [{ id: 'alice' }, { id: 'bob' }];
+  const gemini = { available: true, segmentCount: 3, byMember: { alice: { poolUsedPct: 70 }, bob: { poolUsedPct: 35 } } };
+  apply({ active, targetScope: 'gemini', histData: { available: true, pools: { gemini } } });
+  assert.deepEqual(draft, { alice: 44.2, bob: 55.8 });
+  const format = vm.runInNewContext(js.match(/^function resolvePlanPoolScale\([\s\S]*?^}/m)[0] +
+    '\n' + js.match(/^function fmtPoolX\([\s\S]*?^}/m)[0] + '\n({ resolvePlanPoolScale, fmtPoolX })');
+  assert.equal(format.fmtPoolX(200, format.resolvePlanPoolScale('Google AI Ultra')), '40x');
+  assert.equal(format.fmtPoolX(20, format.resolvePlanPoolScale('Google AI Pro')), '1x');
+  assert.equal(format.resolvePlanPoolScale('Unknown'), null);
+});

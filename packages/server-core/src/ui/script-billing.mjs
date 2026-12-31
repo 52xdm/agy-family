@@ -19,7 +19,7 @@ function billingBreakdown(b, admin = false) {
   const zh = lang === 'zh';
   const cards = b.members.map(m => {
     const name = m.name || (zh ? '已停用成员' : 'Inactive member');
-    const pct = m.sharePct > 0 && m.sharePct < 0.01 ? '<0.01%' : m.sharePct.toFixed(2) + '%';
+    const pct = m.weightUsd > 0 && m.sharePct < 0.01 ? '<0.01%' : m.sharePct.toFixed(2) + '%';
     const pending = !m.devices || m.pendingDevices > 0;
     const coverage = !m.devices ? (zh ? '暂无设备记录' : 'No device records')
       : pending ? (zh ? m.pendingDevices + ' 台待同步' : m.pendingDevices + ' pending')

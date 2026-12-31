@@ -71,6 +71,7 @@ test('#75: tiny weights, equal remainders and zero usage respect minor units and
   assert.ok(bill.members.every(m => m.weightUsd > 0 && m.weightUsd < 0.0001));
   const sorted = [...bill.members].sort((a, b) => a.id < b.id ? -1 : 1);
   assert.deepEqual(sorted.map(m => m.amountMinor), [3334, 3333, 3333]);
+  assert.deepEqual(sorted.map(m => m.sharePct), [33.34, 33.33, 33.33]);
   assert.equal(bill.pendingMembers, 0);
   await configure({ monthlyPlanCurrency: 'JPY' });
   const yen = (await api('board')).billing;

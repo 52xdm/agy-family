@@ -10,6 +10,21 @@ function decimalRate(value) {
   return { coefficient: BigInt(whole + fraction), exponent: Number(exp) - fraction.length };
 }
 
+function allocateUnits(entries, total, units) {
+  const results = [];
+  let left = units;
+  const ranked = entries.map(({ row, weight }, index) => {
+    const numerator = BigInt(units) * weight;
+    results.push(Number(numerator / total));
+    left -= results[index];
+    return { index, id: row.id, remainder: numerator % total };
+  });
+  ranked.sort((a, b) => a.remainder !== b.remainder ? (a.remainder > b.remainder ? -1 : 1)
+    : a.id === b.id ? 0 : a.id < b.id ? -1 : 1);
+  for (let i = 0; i < left; i++) results[ranked[i].index]++;
+  return results;
+}
+
 function distribute(entries, totalMinor) {
   const rates = new Map();
   for (const entry of entries) {
@@ -30,17 +45,13 @@ function distribute(entries, totalMinor) {
     entry.row.amountMinor = 0;
   }
   if (!total) return false;
-  let left = totalMinor;
-  for (const entry of entries) {
-    const numerator = BigInt(totalMinor) * entry.weight;
-    entry.row.amountMinor = Number(numerator / total);
-    entry.remainder = numerator % total;
-    entry.row.sharePct = Number(100_000_000n * entry.weight / total) / 1_000_000;
-    left -= entry.row.amountMinor;
-  }
-  const order = [...entries].sort((a, b) =>
-    a.remainder === b.remainder ? (a.row.id < b.row.id ? -1 : 1) : a.remainder > b.remainder ? -1 : 1);
-  for (let i = 0; i < left; i++) order[i].row.amountMinor++;
+  // Rounded display percentages never feed back into the currency split.
+  const amounts = allocateUnits(entries, total, totalMinor);
+  const basisPoints = allocateUnits(entries, total, 10000);
+  entries.forEach(({ row }, i) => {
+    row.amountMinor = amounts[i];
+    row.sharePct = basisPoints[i] / 100;
+  });
   return true;
 }
 

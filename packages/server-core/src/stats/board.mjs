@@ -1469,10 +1469,10 @@ export async function buildMemberDetailPayload(
   };
 }
 
-function csvCell(val) {
+export function csvCell(val) {
   let s = String(val ?? '');
   // Neutralize Excel / Sheets formula injection (DDE / = + - @ prefixes)
-  if (/^[=+\-@\t\r]/.test(s)) {
+  if (/^(?:\s*[=+\-@]|[\t\r\n])/.test(s)) {
     s = `'${s}`;
   }
   if (/[",\r\n]/.test(s)) return `"${s.replaceAll('"', '""')}"`;

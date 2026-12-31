@@ -33,6 +33,7 @@ import {
 } from '../quota-alerts.mjs';
 import { MAX_FAMILY_MEMBERS, QUOTA_REFRESH_KEY } from '../schema.mjs';
 import { handleQuotaRefresh, readQuotaRefresh } from './quota-refresh.mjs';
+import { handleBillingRoute } from './billing.mjs';
 import {
   buildAdminAuditDiagnostics,
   buildAdminQuotaHistory,
@@ -230,6 +231,9 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
   if (authErr) return authErr;
 
   if (path === '/api/admin/master-quota/refresh') return handleQuotaRefresh(db, request, now);
+  if (path === '/api/admin/billing' || path.startsWith('/api/admin/billing/')) {
+    return handleBillingRoute({ db, request, url, path, now, envDefaults });
+  }
 
   if (request.method === 'GET' && path === '/api/admin/overview') {
     const settings = await loadSettings(db, envDefaults);

@@ -100,3 +100,108 @@ test('#75: a live device without usage coverage is pending, and prices ignore qu
   assert.equal(fresh.pendingMembers, 0);
   assert.equal(fresh.members.find(m => m.name === 'A').amountMinor, 30000);
 });
+
+async function endedPeriod(t) {
+  const fixture = issueBoard(t);
+  const { api, configure, add, sync, now, advance } = fixture;
+  await configure({ ...plan, cycleResetDay: 29 });
+  const a = await add('=Alice');
+  const b = await add('Bob');
+  const at = now();
+  await sync(a, { buckets: [bucket(at, 1_000_000)] });
+  await sync(b, { buckets: [bucket(at, 1_000_000, 'desktop')] });
+  const open = (await api('board')).billing;
+  advance(open.endMs - at);
+  const confirm = (preview, status) => api('admin/billing/confirm', { method: 'POST',
+    body: { startMs: preview.statement.startMs, revision: preview.revision, totalMinor: 42 }, status });
+  return { ...fixture, a, b, at, open, confirm };
+}
+
+test('#75: event-time rollover, late uploads, stale previews and concurrent confirmation', async t => {
+  const { api, db, a, b, sync, at, open, now, advance, confirm } = await endedPeriod(t);
+  assert.equal((await api('board')).billing.hasUsage, false);
+  const before = await api('admin/billing');
+  assert.equal(before.status, 'pending');
+  assert.equal(before.statement.startMs, open.startMs);
+  assert.equal(before.statement.endMs, now());
+  assert.equal(before.statement.pendingMembers, 2);
+  assert.equal(before.statement.members.find(m => m.name === 'Bob').amountMinor, 30000);
+  advance(hour);
+  await sync(b, { buckets: [bucket(at, 3_000_000, 'desktop'), bucket(open.endMs, 2_000_000)] });
+  await confirm(before, 409);
+  const preview = await api('admin/billing');
+  assert.equal(preview.statement.members.find(m => m.name === 'Bob').amountMinor, 45000);
+  assert.equal(preview.statement.pendingMembers, 1);
+  assert.equal((await api('board')).billing.members.find(m => m.name === 'Bob').amountMinor, 60000);
+  const [first, second] = await Promise.all([confirm(preview), confirm(preview)]);
+  assert.equal(first.status, 'confirmed');
+  assert.equal(first.confirmedAt, now());
+  assert.equal(first.needsReview, false);
+  assert.deepEqual(first.statement, preview.statement);
+  assert.deepEqual(first.statement, second.statement);
+  assert.equal((await db.get('SELECT count(*) AS n FROM billing_statements')).n, 1);
+  const saved = await db.get('SELECT * FROM billing_statements');
+  assert.doesNotMatch(JSON.stringify(saved), /device-first|email|token|conversation|prompt/i);
+  advance(day);
+  await sync(a, { buckets: [bucket(at, 5_000_000)] });
+  const late = await api('admin/billing');
+  assert.deepEqual(late.statement, first.statement);
+  assert.equal(late.needsReview, true);
+  assert.equal(late.periods.find(p => p.startMs === open.startMs).needsReview, true);
+  assert.deepEqual((await confirm(preview)).statement, first.statement);
+  assert.equal((await api('board')).billing.members.find(m => m.id === a.member.id).amountMinor, 0);
+  assert.deepEqual(await db.get('SELECT * FROM billing_statements'), saved);
+});
+
+test('#75: only admins can close eligible periods, and frozen exports survive repricing, deletion and disabling', async t => {
+  const { api, a, open, configure, confirm, advance } = await endedPeriod(t);
+  const path = 'admin/billing?startMs=' + open.startMs;
+  const csv = 'admin/billing/export.csv?startMs=' + open.startMs;
+  for (const endpoint of [path, csv, 'admin/billing/confirm']) {
+    const res = await api(endpoint, { raw: true, token: a.token, method: endpoint.endsWith('confirm') ? 'POST' : 'GET' });
+    assert.ok([401, 403].includes(res.status));
+  }
+  assert.equal((await api(csv, { raw: true })).status, 404);
+  await api('admin/billing/confirm', { method: 'POST', body: { startMs: open.endMs }, status: 400 });
+  const preview = await api(path);
+  await confirm({ ...preview, revision: 'forged' }, 409);
+  const frozen = await confirm(preview);
+  const readCsv = async () => {
+    const result = await api(csv, { raw: true });
+    assert.equal(result.status, 200);
+    assert.match(result.headers.get('content-type'), /^text\/csv/);
+    assert.equal(result.headers.get('access-control-allow-origin'), null);
+    return result.text();
+  };
+  const original = await readCsv();
+  assert.match(original, /'=Alice/);
+  assert.match(original, /300\.00/);
+  assert.match(original, /CNY/);
+  advance(10 * day);
+  await configure({ monthlyPlanCost: 1000, monthlyPlanCurrency: 'JPY', customPricing: { 'Gemini 4 Neon': { input: 500, output: 500 } } });
+  assert.equal((await api(path)).needsReview, false);
+  await api('admin/members/' + a.member.id, { method: 'DELETE' });
+  await configure({ billingEnabled: false });
+  const later = await api(path);
+  assert.deepEqual(later.statement, frozen.statement);
+  assert.equal(later.confirmedAt, frozen.confirmedAt);
+  assert.equal(await readCsv(), original);
+});
+
+test('#75: empty, active and overlapping periods cannot be billed twice after a day change', async t => {
+  const { api, configure, confirm, open, advance, sync, a, now } = await endedPeriod(t);
+  await confirm(await api('admin/billing'));
+  await configure({ cycleResetDay: 28 });
+  const changed = await api('admin/billing');
+  assert.ok(changed.periods.every(p => p.status === 'confirmed' || p.endMs <= open.startMs || p.startMs >= open.endMs));
+  await api('admin/billing/confirm', { method: 'POST', body: { startMs: open.startMs - day }, status: 400 });
+  await configure({ cycleResetDay: 29 });
+  advance(32 * day);
+  const empty = await api('admin/billing');
+  assert.equal(empty.statement.hasUsage, false);
+  await confirm(empty, 409);
+  await sync(a, { buckets: [bucket(now() - 7 * day, 100_000)] });
+  const withData = await api('admin/billing');
+  await confirm(withData);
+  assert.equal((await api('admin/billing')).periods.filter(p => p.status === 'confirmed').length, 2);
+});

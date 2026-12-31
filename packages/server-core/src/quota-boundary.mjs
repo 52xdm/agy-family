@@ -41,12 +41,12 @@ export const quotaCheckpointColumn = `CASE WHEN quota_checkpoints IS NOT NULL AN
   UNION SELECT third_party_weekly_reset_at - third_party_weekly_reset_at % 3600000 - ${WEEK} FROM subscription_quotas WHERE third_party_weekly_reset_at % 3600000 != 0
 ) OR bucket_hour_ms IN (
   SELECT boundary - boundary % 3600000 FROM (
-    SELECT cycle_start_ms AS boundary FROM weekly_pool_snapshots
-    UNION ALL SELECT cycle_reset_at FROM weekly_pool_snapshots
+    SELECT cycle_start_ms AS boundary FROM weekly_pool_snapshots WHERE cycle_start_ms % 3600000 != 0
+    UNION ALL SELECT cycle_reset_at FROM weekly_pool_snapshots WHERE cycle_reset_at % 3600000 != 0
     UNION ALL SELECT CASE WHEN json_valid(segments_json)
       THEN CAST(json_extract(segments_json, '$.currentStartMs') AS INTEGER) END
       FROM weekly_pool_snapshots WHERE segments_json IS NOT NULL
-  ) WHERE boundary % 3600000 != 0
+  ) WHERE boundary IS NOT NULL
 )) THEN quota_checkpoints END AS quota_checkpoints`;
 
 const counters = ['input_tokens', 'output_tokens', 'cache_read_tokens', 'thinking_tokens', 'steps'];

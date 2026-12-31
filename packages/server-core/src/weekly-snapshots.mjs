@@ -302,7 +302,7 @@ function computeLocalWeekStartMs(now, timezoneOffsetMin = 480) {
 export async function recordWeeklyPoolSnapshots(
   db,
   board,
-  { now = Date.now(), preloadedRows = null, adjustedPools = [] } = {},
+  { now = Date.now(), preloadedRows = null, adjustedPools = [], raw = null } = {},
 ) {
   let existingRows = Array.isArray(preloadedRows) ? preloadedRows.map((r) => ({ ...r })) : null;
   if (!existingRows) {
@@ -513,6 +513,19 @@ export async function recordWeeklyPoolSnapshots(
         }
       } else if (midCycleResetDetected) {
         const prevSeg = subtractBankedFromRow(match, banked);
+        if (hasNewExplicitFloor && raw?.buckets) {
+          // The upload that first reports a refill may itself advance
+          // cumulative counters. Its observation at the floor belongs to
+          // the segment being closed, not to the new live pool.
+          const naturalStart = canonicalResetAt - 7 * DAY_MS;
+          const startMs = banked.length ? prevCurrentStartMs : Math.max(prevCurrentStartMs, naturalStart);
+          const observed = aggregatePoolBucketsInWindow({
+            buckets: raw.buckets, settings: raw.settings, poolKey, startMs,
+            endMs: exactFloorMs + 1, strictResetCapMs: exactFloorMs + 1,
+            floorAt: startMs === naturalStart ? startMs - 1 : startMs,
+          });
+          supplementSegmentUsage(prevSeg, observed, liveMemberShares);
+        }
         if (prevSeg.consumedPct > 0.5 || prevSeg.totalTokens > 0 || prevSeg.totalSteps > 0) {
           prevSeg.sealedAt = liveCycleStartMs;
           banked.push(prevSeg);
@@ -668,6 +681,26 @@ export async function recordWeeklyPoolSnapshots(
   return { updated, sealed, rows: existingRows };
 }
 
+function supplementSegmentUsage(segment, observed, members) {
+  const saved = new Map(segment.memberShares.map(m => [m.id, m]));
+  for (const m of members) {
+    const sample = observed.byMember.get(m.id);
+    if (!sample) continue;
+    const before = saved.get(m.id);
+    if (sample.tokens <= (before?.tokens || 0) && sample.steps <= (before?.steps || 0)) continue;
+    const row = before || { ...m, poolUsedPct: 0, usageSharePct: 0, tokens: 0, steps: 0, usd: 0, weightUsd: 0 };
+    if (!before) segment.memberShares.push(row);
+    for (const [field, total, value] of [
+      ['tokens', 'totalTokens', sample.tokens], ['steps', 'totalSteps', sample.steps],
+      ['usd', 'totalUsd', roundUsd(sample.displayUsd)], ['weightUsd', 'totalWeightUsd', roundUsd(sample.weightUsd)],
+    ]) {
+      const growth = Math.max(0, value - row[field]);
+      segment[total] += growth;
+      row[field] += growth;
+    }
+  }
+}
+
 function aggregatePoolBucketsInWindow({
   buckets = [],
   memberIdSet = null,
@@ -675,6 +708,7 @@ function aggregatePoolBucketsInWindow({
   startMs,
   endMs,
   strictResetCapMs = null,
+  floorAt = null,
   settings = {},
 }) {
   const byMember = new Map();
@@ -686,7 +720,7 @@ function aggregatePoolBucketsInWindow({
   let totalSteps = 0;
   const startHourFloor = Math.floor(startMs / HOUR_MS) * HOUR_MS;
   const naturalStart = strictResetCapMs != null && startMs === strictResetCapMs - 7 * DAY_MS;
-  const startFloor = startMs > startHourFloor ? startMs - (naturalStart ? 1 : 0) : 0;
+  const startFloor = floorAt ?? (startMs > startHourFloor ? startMs - (naturalStart ? 1 : 0) : 0);
   const resetHourFloor =
     strictResetCapMs != null && Number.isFinite(strictResetCapMs)
       ? Math.floor(strictResetCapMs / HOUR_MS) * HOUR_MS
@@ -1100,6 +1134,7 @@ export function buildAdminQuotaHistory({
           startMs: backfillStartMs,
           endMs: cycleResetAt,
           strictResetCapMs: cycleResetAt,
+          floorAt: hasMultiSegment ? backfillStartMs : null,
           settings,
         })
       : {

@@ -375,6 +375,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     ] = await runBatchRead(db, overviewBatchStmts);
     const weeklySnapRes = await recordWeeklyPoolSnapshots(db, overviewBoard, {
       now,
+      raw: overviewRaw,
       preloadedRows: weeklySnapshotRows,
     });
     const hasOlderLoaded = needOlderHistoryBuckets && Array.isArray(olderHistoryBuckets);
@@ -1404,7 +1405,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       }
       if (todayBoard.summary.quotaMode === 'subscription') {
         await recordCoveredWatermarks(db, todayBoard, { skipPools: flaggedPools, changes: boardRaw.poolChanges });
-        await recordWeeklyPoolSnapshots(db, todayBoard, { now });
+        await recordWeeklyPoolSnapshots(db, todayBoard, { now, raw: boardRaw });
         const dayWin = getPeriodWindow('today', { now, timezoneOffsetMin: settings.timezoneOffsetMin });
         const weekWin = getPeriodWindow('7d', { now, timezoneOffsetMin: settings.timezoneOffsetMin });
         await maybeAlertMemberQuotaThresholds({

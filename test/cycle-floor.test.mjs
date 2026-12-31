@@ -26,12 +26,12 @@ async function fixture(t, firstReset = resetAt) {
     return json;
   };
   const { token, member } = await request('admin/members', { name: 'Manager', email, role: 'manager' });
-  const sync = (minute, steps, remainingFraction, deviceId = 'desktop', claude = null) => {
+  const sync = (minute, steps, remainingFraction, deviceId = 'desktop', claude = null, hourMs = start) => {
     now = start + Math.round(minute * 60_000);
     const weeks = Math.max(0, Math.floor((now - firstReset) / (168 * hour)) + 1);
     const resetTime = new Date(firstReset + weeks * 168 * hour).toISOString();
     const buckets = [];
-    if (steps) buckets.push({ hourMs: start, source: 'cli', model: 'Gemini 4 Neon', inputTokens: steps * 100_000, steps });
+    if (steps) buckets.push({ hourMs, source: 'cli', model: 'Gemini 4 Neon', inputTokens: steps * 100_000, steps });
     if (claude?.steps) buckets.push({ hourMs: start, source: 'cli', model: 'Claude Opus 5.5',
       inputTokens: claude.steps * 100_000, steps: claude.steps });
     return request('sync', {
@@ -240,4 +240,28 @@ test('#78: correcting a manual floor never banks the same steps twice', async t 
     assert.equal(pool.totalTokens, 1_500_000);
     assert.equal(pool.segmentCount, minute === null ? 1 : 2);
   }
+});
+
+test('#78: a growing hourly counter reported together with a refill keeps the whole week exactly once', async t => {
+  const { sync, board, overview } = await fixture(t);
+  await sync(5, 100, 0.4);
+  await sync(15, 102, 1);
+  await sync(20, 105, 0.98);
+  assert.equal((await board()).members[0].subscriptionUsage.gemini.memberSteps, 3);
+  const weekly = (await overview()).quotaHistory.periods.current.pools.gemini;
+  assert.equal(weekly.totalSteps, 105);
+  assert.equal(weekly.segmentCount, 2);
+});
+
+test('#78: a refill on an exact hour excludes its initial reading from later backfills after a weekly rollover', async t => {
+  const { sync, overview, board } = await fixture(t);
+  await sync(55, 100, 0.4);
+  const nextHour = (minute, steps, remaining) => sync(minute, steps, remaining, 'desktop', null, start + hour);
+  await nextHour(60, 2, 1);
+  await nextHour(65, 5, 0.98);
+  assert.equal((await board()).members[0].subscriptionUsage.gemini.memberSteps, 3);
+  assert.equal((await overview()).quotaHistory.periods.current.pools.gemini.totalSteps, 105);
+  await nextHour(54 * 60, 0, 1);
+  await nextHour(54 * 60 + 10, 7, 1);
+  assert.equal((await overview()).quotaHistory.periods.previous.pools.gemini.totalSteps, 107);
 });

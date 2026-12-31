@@ -205,3 +205,49 @@ test('#75: empty, active and overlapping periods cannot be billed twice after a 
   await confirm(withData);
   assert.equal((await api('admin/billing')).periods.filter(p => p.status === 'confirmed').length, 2);
 });
+
+test('#75: dashboard and admin show exclusive dates, exact amounts, pending coverage and a safe frozen view', async () => {
+  const { renderDashboardJs, renderDashboardHtml } = await import('../packages/server-core/src/ui.mjs');
+  const { runInNewContext } = await import('node:vm');
+  const html = renderDashboardHtml();
+  for (const id of ['billingEstimate', 'pane-billing', 'billingEnabled', 'billingPeriod', 'billingConfirm', 'billingExport']) {
+    assert.ok(html.includes('id="' + id + '"'), id);
+  }
+  const js = renderDashboardJs();
+  const src = ['billingDate', 'billingRange', 'billingMoney', 'billingBreakdown'].map(name =>
+    js.match(new RegExp('^function ' + name + '\\([\\s\\S]*?^\\}', 'm'))?.[0]).join('\n');
+  const bill = { startMs: Date.UTC(2026, 11, 18, 16), endMs: Date.UTC(2027, 0, 18, 16),
+    timezoneOffsetMin: 480, totalMinor: 60000, minorDigits: 2, currency: 'CNY', hasUsage: true, pendingMembers: 1,
+    members: [{ name: '<img src="x">', sharePct: 28.571428, amountMinor: 17143, devices: 2, pendingDevices: 1, weightUsd: 1 }] };
+  for (const lang of ['zh', 'en']) {
+    const ui = runInNewContext(src + '\n({billingBreakdown, billingRange})', {
+      lang, esc: value => String(value).replaceAll('<', '&lt;'), fmtMoney: n => '¥' + n.toFixed(2), fmtBoardTime: String,
+    });
+    assert.match(ui.billingRange(bill), /2026-12-19.*2027-01-19.*(不含|exclusive)/);
+    const rows = ui.billingBreakdown(bill);
+    assert.match(rows, /¥171\.43/);
+    assert.match(rows, /28\.57%/);
+    assert.match(rows, /待同步|pending/i);
+    assert.doesNotMatch(rows, /<img/);
+    assert.match(ui.billingBreakdown({ ...bill, hasUsage: false }), /暂无用量，未分摊|No usage/i);
+  }
+});
+
+test('#75: a fresh through-time stays reported for a sync interval, but prior-period data never counts as current coverage', async t => {
+  const { api, configure, sync, add, advance, now } = issueBoard(t);
+  await configure({ ...plan, syncIntervalSeconds: 180 });
+  const a = await add('Alice');
+  await sync(a, { buckets: [bucket(now(), 1_000_000)] });
+  const pending = async () => (await api('board')).billing.pendingMembers;
+  advance(1);
+  assert.equal(await pending(), 0);
+  advance(180_000);
+  assert.equal(await pending(), 1);
+  const { billing } = await api('board');
+  advance(billing.endMs - now() - 10_000);
+  await sync(a);
+  assert.equal(await pending(), 0);
+  advance(10_000);
+  assert.equal(await pending(), 1);
+  assert.equal((await api('admin/billing')).statement.pendingMembers, 1);
+});

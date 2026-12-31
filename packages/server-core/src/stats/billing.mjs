@@ -53,6 +53,9 @@ export function createBillingEstimate({ settings, members, devices, startMs, end
   const all = new Map(members.map(m => [m.id, m]));
   const entries = new Map();
   const through = Math.min(endMs, now);
+  // Allow the configured upload interval only for a live estimate. At
+  // rollover a device must have covered the actual end of the old period.
+  const requiredThrough = now < endMs ? Math.max(startMs, now - settings.syncIntervalSeconds * 1000) : endMs;
   const include = id => {
     if (!entries.has(id)) {
       const m = all.get(id);
@@ -86,7 +89,7 @@ export function createBillingEstimate({ settings, members, devices, startMs, end
       const row = entry.row;
       row.devices++;
       const at = Number(d.through_at) || 0;
-      if (at < Math.min(through, d.retired_at || Infinity)) row.pendingDevices++;
+      if (!at || at < Math.min(requiredThrough, d.retired_at || Infinity)) row.pendingDevices++;
       // Newer scans cannot extend (or invalidate a preview of) a closed period.
       row.throughAt = Math.min(row.throughAt ?? through, at);
     }

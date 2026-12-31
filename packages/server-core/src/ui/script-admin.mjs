@@ -80,6 +80,7 @@ function showInvite(uri, name, opts = {}) {
 
 function setAdminUnlockedState(unlocked) {
   if (!unlocked) {
+    clearBillingHistory();
     clearTimeout(quotaRefreshTimer);
     quotaRefreshState = null;
     panelQuota = null;
@@ -118,6 +119,7 @@ async function loadAdmin() {
   updateAdminHeaderTitle();
 
   document.getElementById('setBoardTitle').value = data.settings.boardTitle || '';
+  setBillingSettings(data.settings);
   const oqaSel = document.getElementById('setOverQuotaAction');
   if (oqaSel) oqaSel.value = ['auto-lock', 'manual-lock', 'notify'].includes(data.settings.overQuotaAction) ? data.settings.overQuotaAction : 'notify';
   const fullSyncChk = document.getElementById('setAutoLockRequireFullSync');
@@ -634,6 +636,7 @@ document.getElementById('newMemberColor').addEventListener('input', (e) => {
 function activateAdminTab(tab) {
   if (typeof closeMinClientVerMenu === 'function') closeMinClientVerMenu(false);
   currentAdminTab = tab;
+  if (tab === 'billing' && hasAdminAuth()) loadBillingHistory();
   if (tab === 'master' && quotaRefreshState) showQuotaRefresh(quotaRefreshState);
   if (tab !== 'master') clearTimeout(quotaRefreshTimer);
   document.querySelectorAll('#adminTabs button').forEach((b) => b.classList.toggle('active', b.getAttribute('data-tab') === tab));

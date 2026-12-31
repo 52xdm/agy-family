@@ -303,6 +303,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   poolTotalCredits: 0,
   monthlyPlanCost: 0,
   monthlyPlanCurrency: 'USD',
+  billingEnabled: false,
   customPricing: null,
   quotaMultipliers: null,
   pricingCache: null,

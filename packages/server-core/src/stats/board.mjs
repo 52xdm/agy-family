@@ -10,6 +10,7 @@ import { compareSemverStr } from '../quota-alerts.mjs';
 import { MAX_FAMILY_MEMBERS } from '../schema.mjs';
 import { deviceDiagnostics } from '../device-activity.mjs';
 import { deviceCoverageSql } from '../usage-coverage.mjs';
+import { createBillingEstimate } from './billing.mjs';
 import { sendDedupedAlert } from '../webhooks.mjs';
 import {
   buildPublicQuotaMultipliersSummary,
@@ -426,6 +427,10 @@ export async function buildBoardPayload(
   };
 
   const price = createBucketPricer(settings);
+  const billing = createBillingEstimate({
+    settings, members: membersRaw, devices: knownDeviceRows, now,
+    startMs: cycleInfo.cycleStartMs, endMs: cycleInfo.nextResetMs,
+  });
   const bucketsByMember = new Map();
   let liveTodayTotalUsd = 0;
   const liveTodayUsdByMember = new Map();
@@ -449,6 +454,10 @@ export async function buildBoardPayload(
       }
     }
 
+    if (billing && raw.bucket_hour_ms >= cycleInfo.cycleStartMs && raw.bucket_hour_ms <= now) {
+      liveParts ??= price(raw);
+      billing.add(raw, liveParts.rate);
+    }
     const src = normalizeUsageSource(b.source);
     if (sourceFilter !== 'all' && src !== sourceFilter) continue;
 
@@ -870,6 +879,7 @@ export async function buildBoardPayload(
       ...(win.poolStarts ? { poolStarts: win.poolStarts } : {}),
     },
     generatedAt: now,
+    billing: billing?.finish() ?? null,
     rules: {
       maxMembers: MAX_FAMILY_MEMBERS,
       quotaMode,

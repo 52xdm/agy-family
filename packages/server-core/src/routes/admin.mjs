@@ -1188,7 +1188,13 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     }
     if (body && body.monthlyPlanCost !== undefined) {
       const n = Number(body.monthlyPlanCost);
-      body.monthlyPlanCost = Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : 0;
+      if (!Number.isFinite(n) || n < 0 || !Number.isSafeInteger(Math.round(n * 100))) {
+        return adminJsonRes({ error: 'Invalid monthlyPlanCost.' }, 400);
+      }
+      body.monthlyPlanCost = Math.round(n * 100) / 100;
+    }
+    if (body?.billingEnabled !== undefined && typeof body.billingEnabled !== 'boolean') {
+      return adminJsonRes({ error: 'Invalid billingEnabled (expected a boolean).' }, 400);
     }
     if (body && body.cycleResetDay !== undefined) {
       const d = Number(body.cycleResetDay);

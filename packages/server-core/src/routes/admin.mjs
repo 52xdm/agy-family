@@ -1190,6 +1190,13 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       const n = Number(body.monthlyPlanCost);
       body.monthlyPlanCost = Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : 0;
     }
+    if (body && body.cycleResetDay !== undefined) {
+      const d = Number(body.cycleResetDay);
+      if (typeof body.cycleResetDay === 'boolean' || Array.isArray(body.cycleResetDay) || !Number.isInteger(d) || d < 1 || d > 31) {
+        return adminJsonRes({ error: '付费账单日须为 1 到 31 之间的整数。' }, 400);
+      }
+      body.cycleResetDay = d;
+    }
     if (body && body.boardAccessMode !== undefined) {
       body.boardAccessMode = body.boardAccessMode === 'cli-only' ? 'cli-only' : 'public';
     }
